@@ -326,6 +326,14 @@ static size_t tans10_compress(const uint8_t *in, size_t N, uint8_t *out, uint8_t
     return hp+48+ts_out;
 }
 
+// 8-byte little-endian read that never goes past `end` (zero-padded instead).
+// The tANS bitstream is read in 64-bit words, so the last word of a lane can
+// overhang by up to 7 bytes; callers must not have to pad the buffer for it.
+static inline uint64_t read_pad8(const uint8_t *p, const uint8_t *end) {
+    uint64_t w=0; if(p>=end) return 0; size_t avail=(size_t)(end-p); if(avail>8) avail=8;
+    memcpy(&w,p,avail); return w;
+}
+
 static void tans10_decompress(const uint8_t *in, size_t N, uint8_t *out) {
     if(in[0]==0xFF){ memset(out, in[1], N); return; }
     uint16_t norm[256]={0}, n_syms=(uint16_t)in[1]+1; size_t pos=2;
@@ -336,13 +344,13 @@ static void tans10_decompress(const uint8_t *in, size_t N, uint8_t *out) {
     for(uint32_t i=0;i<L10;i++){ uint8_t s=ts[i]; uint32_t sub=ns[s]++; uint32_t nb=TLOG10-(bitlen32(sub)-1); tbl[i]=(((sub<<nb)-L10)<<20)|(nb<<16)|s; }
 
     uint8_t *hdrb=(uint8_t*)(in+pos), *lenb=(uint8_t*)(in+pos+16);
-    const uint8_t *cur=in+pos+48, *ptrs[LANES]; uint32_t st[LANES], bp[LANES];
-    for(int l=0;l<LANES;l++){ uint16_t hv; uint32_t lv; memcpy(&hv,hdrb+2*l,2); memcpy(&lv,lenb+4*l,4); ptrs[l]=cur; cur+=lv; st[l]=hv&0x3FF; bp[l]=(hv>>11)&7; }
+    const uint8_t *cur=in+pos+48, *ptrs[LANES], *ends[LANES]; uint32_t st[LANES], bp[LANES];
+    for(int l=0;l<LANES;l++){ uint16_t hv; uint32_t lv; memcpy(&hv,hdrb+2*l,2); memcpy(&lv,lenb+4*l,4); ptrs[l]=cur; cur+=lv; ends[l]=cur; st[l]=hv&0x3FF; bp[l]=(hv>>11)&7; }
     size_t lane_n=N/LANES, step=0;
     while(step+5<=lane_n){
         uint64_t w0,w1,w2,w3,w4,w5,w6,w7;
-        memcpy(&w0,ptrs[0],8); memcpy(&w1,ptrs[1],8); memcpy(&w2,ptrs[2],8); memcpy(&w3,ptrs[3],8);
-        memcpy(&w4,ptrs[4],8); memcpy(&w5,ptrs[5],8); memcpy(&w6,ptrs[6],8); memcpy(&w7,ptrs[7],8);
+        w0=read_pad8(ptrs[0],ends[0]); w1=read_pad8(ptrs[1],ends[1]); w2=read_pad8(ptrs[2],ends[2]); w3=read_pad8(ptrs[3],ends[3]);
+        w4=read_pad8(ptrs[4],ends[4]); w5=read_pad8(ptrs[5],ends[5]); w6=read_pad8(ptrs[6],ends[6]); w7=read_pad8(ptrs[7],ends[7]);
         for(int k=0;k<5;k++){
             uint32_t e0=tbl[st[0]],e1=tbl[st[1]],e2=tbl[st[2]],e3=tbl[st[3]],e4=tbl[st[4]],e5=tbl[st[5]],e6=tbl[st[6]],e7=tbl[st[7]];
             *(uint64_t*)(out+(step+k)*8)=((uint64_t)(uint8_t)e0)|((uint64_t)(uint8_t)e1<<8)|((uint64_t)(uint8_t)e2<<16)|((uint64_t)(uint8_t)e3<<24)|
@@ -357,7 +365,7 @@ static void tans10_decompress(const uint8_t *in, size_t N, uint8_t *out) {
         step+=5;
     }
     if(step<lane_n){
-        uint64_t wins[LANES]; for(int l=0;l<LANES;l++) memcpy(&wins[l],ptrs[l],8);
+        uint64_t wins[LANES]; for(int l=0;l<LANES;l++) wins[l]=read_pad8(ptrs[l],ends[l]);
         while(step<lane_n){
             uint64_t pk=0;
             for(int l=0;l<LANES;l++){ uint32_t e=tbl[st[l]]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(wins[l]>>bp[l],nb); bp[l]+=nb; }

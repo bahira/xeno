@@ -59,8 +59,13 @@ stores on byte buffers, and one signed `int` overflow in the mode-2 decoder
 (`(int32_t)p + unzigzag32(zz)`). They are now `memcpy` and unsigned
 arithmetic; the decoder output is unchanged (the video verifier still reports
 90/90 frames bit-exact). `tans_guard.c` and `v7_guard.c` are Windows-only
-(`windows.h`) and need MinGW; `probe.c` leaks 144000 B by design (ASan leak
-report); `gen_quant.c` is a generator that prints its usage without arguments.
+(`windows.h`) and were run with MinGW: `v7_guard` faults by design (it proves
+the v7 worst case), while `tans_guard` used to fault because the tANS decoder
+read the last 64-bit word of a lane past the exact stream. That over-read is
+fixed (`read_pad8` clamps each word to the lane length), so `tans_guard` now
+decodes from an exact-size guarded page without faulting (`memcmp=OK`).
+`probe.c` leaks 144000 B by design (ASan leak report); `gen_quant.c` is a
+generator that prints its usage without arguments.
 
 One warning line it prints is worth keeping in mind: `v7 worst case: 15424
 exceptions -> needs ~73756 B, buffer in self-test = 33792 B => OVERFLOW`. It is
