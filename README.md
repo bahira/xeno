@@ -31,8 +31,23 @@ xeno p w.bf16    # pack BF16 weights with v7 (75%), u to unpack
 `cli/xeno_cli.c` is the `.xeno` v1 container: FNV-1a-64 checksum, explicit
 modes (auto / elf / bf16 / fp32).
 
-## Library
+## Verified here (WSL Ubuntu, 2 cores, gcc 13.3)
 
+The CLI builds with the documented command and every round-trip is bit-exact:
+
+```
+README.md     2350 -> 1457 o (62.00%) mode 4 (bwt-lzp)
+screen.mp4  526595 -> 525904 o (99.87%) mode 4
+reference.wav  19500 -> 18110 o (92.87%) mode 2 (int32-AR)
+```
+
+`xeno t`, `xeno c`/`d` and `xeno i` all agree, and the decompressed bytes equal
+the originals. On these three files, however, the built-in comparison shows
+XENO is **larger** than miniz -9 (ratio XENO/miniz 0.91x, 0.92x, 0.86x). That is
+the CLI's own `xeno b` output, on small real inputs; it does not demonstrate a
+win over deflate here.
+
+## Library
 `core/xeno_core.h` is header-only C99, zero dependencies. `core/xeno_cross.h`
 is the cross-platform v7 subset (Windows + Linux) exported as
 `xeno_compress_bf16` / `xeno_decompress_bf16` for ctypes, C++, Rust or Unreal.
