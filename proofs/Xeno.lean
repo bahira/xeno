@@ -17,6 +17,15 @@ theorem unzigzag_zigzag (x : Int) : unzigzag (zigzag x) = x := by
   unfold zigzag unzigzag
   split <;> split <;> omega
 
+theorem zigzag_unzigzag (z : Nat) : zigzag (unzigzag z) = z := by
+  unfold zigzag unzigzag
+  split <;> split <;> omega
+
+theorem zigzag_injective : Function.Injective zigzag := by
+  intro a b h
+  have := congrArg unzigzag h
+  simpa [unzigzag_zigzag] using this
+
 theorem zigzag_nonneg (x : Int) (h : x ≥ 0) : zigzag x = (2 * x).toNat := by
   simp [zigzag, h]
 
