@@ -47,6 +47,16 @@ XENO is **larger** than miniz -9 (ratio XENO/miniz 0.91x, 0.92x, 0.86x). That is
 the CLI's own `xeno b` output, on small real inputs; it does not demonstrate a
 win over deflate here.
 
+The test harness (`tests/harness.c`, `gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp
+-I../core`) runs here with **0 FAILURE(S)**: auto-router fuzz and structured
+round-trips, modes 1-5 edge cases, BF16 v6/v7 round-trips (`memcmp=OK`).
+
+One warning line it prints is worth keeping in mind: `v7 worst case: 15424
+exceptions -> needs ~73756 B, buffer in self-test = 33792 B => OVERFLOW`. It is
+an arithmetic check, not a crash: a v7 block can expand to ~2.25x its input in
+the worst case, so callers must size buffers with the codec's worst case (as the
+CLI does with `n*3`), not `2*n + margin`.
+
 ## Library
 `core/xeno_core.h` is header-only C99, zero dependencies. `core/xeno_cross.h`
 is the cross-platform v7 subset (Windows + Linux) exported as
