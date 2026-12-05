@@ -306,7 +306,7 @@ static size_t tans10_compress(const uint8_t *in, size_t N, uint8_t *out, uint8_t
 
     out[0]=0x01; out[1]=(uint8_t)(n_syms-1); size_t hp=2;
     for(int s=0;s<256;s++) if(norm[s]){ out[hp++]=(uint8_t)s; out[hp++]=(uint8_t)(norm[s]&0xFF); out[hp++]=(uint8_t)(norm[s]>>8); }
-    uint16_t *hdrs=(uint16_t*)(out+hp); uint32_t *lens=(uint32_t*)(out+hp+16); uint8_t *so=out+hp+48;
+    uint8_t *hdrb=out+hp, *lenb=out+hp+16; uint8_t *so=out+hp+48;
     size_t lane_n=N/LANES, ts_out=0;
     for(int l=0;l<LANES;l++){
         uint32_t st=L10; uint64_t bb=0; int bc=0; uint32_t rp=0;
@@ -320,7 +320,8 @@ static size_t tans10_compress(const uint8_t *in, size_t N, uint8_t *out, uint8_t
         uint32_t ibp=0, sl=0;
         if(bc>0){ so[ts_out+sl++]=(uint8_t)((bb<<(8-bc))&0xFF); ibp=(uint32_t)(8-bc); }
         for(int32_t k=(int32_t)rp-1;k>=0;k--) so[ts_out+sl++]=scratch[k];
-        hdrs[l]=(uint16_t)(((st-L10)&0x3FF)|((ibp&7u)<<11)); lens[l]=sl; ts_out+=sl;
+        uint16_t hv=(uint16_t)(((st-L10)&0x3FF)|((ibp&7u)<<11)); uint32_t lv=(uint32_t)sl;
+        memcpy(hdrb+2*l,&hv,2); memcpy(lenb+4*l,&lv,4); ts_out+=sl;
     }
     return hp+48+ts_out;
 }
@@ -334,13 +335,14 @@ static void tans10_decompress(const uint8_t *in, size_t N, uint8_t *out) {
     uint32_t ns[256], tbl[L10]; for(int s=0;s<256;s++) ns[s]=norm[s];
     for(uint32_t i=0;i<L10;i++){ uint8_t s=ts[i]; uint32_t sub=ns[s]++; uint32_t nb=TLOG10-(bitlen32(sub)-1); tbl[i]=(((sub<<nb)-L10)<<20)|(nb<<16)|s; }
 
-    const uint16_t *hdrs=(const uint16_t*)(in+pos); const uint32_t *lens=(const uint32_t*)(in+pos+16);
+    uint8_t *hdrb=(uint8_t*)(in+pos), *lenb=(uint8_t*)(in+pos+16);
     const uint8_t *cur=in+pos+48, *ptrs[LANES]; uint32_t st[LANES], bp[LANES];
-    for(int l=0;l<LANES;l++){ ptrs[l]=cur; cur+=lens[l]; st[l]=hdrs[l]&0x3FF; bp[l]=(hdrs[l]>>11)&7; }
+    for(int l=0;l<LANES;l++){ uint16_t hv; uint32_t lv; memcpy(&hv,hdrb+2*l,2); memcpy(&lv,lenb+4*l,4); ptrs[l]=cur; cur+=lv; st[l]=hv&0x3FF; bp[l]=(hv>>11)&7; }
     size_t lane_n=N/LANES, step=0;
     while(step+5<=lane_n){
-        uint64_t w0=*(const uint64_t*)ptrs[0], w1=*(const uint64_t*)ptrs[1], w2=*(const uint64_t*)ptrs[2], w3=*(const uint64_t*)ptrs[3];
-        uint64_t w4=*(const uint64_t*)ptrs[4], w5=*(const uint64_t*)ptrs[5], w6=*(const uint64_t*)ptrs[6], w7=*(const uint64_t*)ptrs[7];
+        uint64_t w0,w1,w2,w3,w4,w5,w6,w7;
+        memcpy(&w0,ptrs[0],8); memcpy(&w1,ptrs[1],8); memcpy(&w2,ptrs[2],8); memcpy(&w3,ptrs[3],8);
+        memcpy(&w4,ptrs[4],8); memcpy(&w5,ptrs[5],8); memcpy(&w6,ptrs[6],8); memcpy(&w7,ptrs[7],8);
         for(int k=0;k<5;k++){
             uint32_t e0=tbl[st[0]],e1=tbl[st[1]],e2=tbl[st[2]],e3=tbl[st[3]],e4=tbl[st[4]],e5=tbl[st[5]],e6=tbl[st[6]],e7=tbl[st[7]];
             *(uint64_t*)(out+(step+k)*8)=((uint64_t)(uint8_t)e0)|((uint64_t)(uint8_t)e1<<8)|((uint64_t)(uint8_t)e2<<16)|((uint64_t)(uint8_t)e3<<24)|
@@ -355,11 +357,11 @@ static void tans10_decompress(const uint8_t *in, size_t N, uint8_t *out) {
         step+=5;
     }
     if(step<lane_n){
-        uint64_t wins[LANES]; for(int l=0;l<LANES;l++) wins[l]=*(const uint64_t*)ptrs[l];
+        uint64_t wins[LANES]; for(int l=0;l<LANES;l++) memcpy(&wins[l],ptrs[l],8);
         while(step<lane_n){
             uint64_t pk=0;
             for(int l=0;l<LANES;l++){ uint32_t e=tbl[st[l]]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(wins[l]>>bp[l],nb); bp[l]+=nb; }
-            *(uint64_t*)(out+step*8)=pk; step++;
+            memcpy(out+step*8,&pk,8); step++;
         }
     }
 }
@@ -380,8 +382,8 @@ static size_t encode_mode2_i32_ar(const int32_t *x, size_t n_ints, uint8_t *out,
         lanes[0][idx]=zz&0xFF; lanes[1][idx]=(zz>>8)&0xFF; lanes[2][idx]=(zz>>16)&0xFF; lanes[3][idx]=(zz>>24)&0xFF;
     }
     for(size_t idx=res_n;idx<pad_n;idx++) for(int p=0;p<4;p++) lanes[p][idx]=0;
-    uint32_t *psz=(uint32_t*)(out+20); size_t pos=36;
-    for(int p=0;p<4;p++){ size_t sz=tans10_compress(lanes[p],pad_n,out+pos,scratch); psz[p]=(uint32_t)sz; pos+=sz; }
+    size_t pos=36;
+    for(int p=0;p<4;p++){ size_t sz=tans10_compress(lanes[p],pad_n,out+pos,scratch); uint32_t s32=(uint32_t)sz; memcpy(out+20+4*p,&s32,4); pos+=sz; }
     memset(out+pos,0,16); return pos;
 }
 
@@ -389,13 +391,13 @@ static void decode_mode2_i32_ar(const uint8_t *in, size_t n_ints, int32_t *x_out
     int32_t qa,qb,qc; memcpy(&qa,in,4); memcpy(&qb,in+4,4); memcpy(&qc,in+8,4); memcpy(&x_out[0],in+12,4); memcpy(&x_out[1],in+16,4);
     size_t res_n=n_ints-2, pad_n=(res_n+7)&~7ULL;
     uint8_t *lanes[4]={work, work+pad_n, work+2*pad_n, work+3*pad_n};
-    const uint32_t *psz=(const uint32_t*)(in+20); size_t pos=36;
-    for(int p=0;p<4;p++){ tans10_decompress(in+pos,pad_n,lanes[p]); pos+=psz[p]; }
+    const uint8_t *pszb=in+20; size_t pos=36;
+    for(int p=0;p<4;p++){ uint32_t psz; memcpy(&psz,pszb+4*p,4); tans10_decompress(in+pos,pad_n,lanes[p]); pos+=psz; }
     for(size_t i=2;i<n_ints;i++){
         size_t idx=i-2;
         uint32_t zz=(uint32_t)lanes[0][idx]|((uint32_t)lanes[1][idx]<<8)|((uint32_t)lanes[2][idx]<<16)|((uint32_t)lanes[3][idx]<<24);
         int64_t p=((int64_t)qa*x_out[i-1]+(int64_t)qb*x_out[i-2]+qc+128)>>8;
-        x_out[i]=(int32_t)p+unzigzag32(zz);
+        x_out[i]=(int32_t)((uint32_t)(int32_t)p+(uint32_t)unzigzag32(zz));
     }
 }
 
@@ -417,8 +419,8 @@ static size_t encode_mode5_f32_ar(const float *x, size_t n_floats, uint8_t *out,
         lanes[0][idx]=zz&0xFF; lanes[1][idx]=(zz>>8)&0xFF; lanes[2][idx]=(zz>>16)&0xFF; lanes[3][idx]=(zz>>24)&0xFF;
     }
     for(size_t idx=res_n;idx<pad_n;idx++) for(int p=0;p<4;p++) lanes[p][idx]=0;
-    uint32_t *psz=(uint32_t*)(out+20); size_t pos=36;
-    for(int p=0;p<4;p++){ size_t sz=tans10_compress(lanes[p],pad_n,out+pos,scratch); psz[p]=(uint32_t)sz; pos+=sz; }
+    size_t pos=36;
+    for(int p=0;p<4;p++){ size_t sz=tans10_compress(lanes[p],pad_n,out+pos,scratch); uint32_t s32=(uint32_t)sz; memcpy(out+20+4*p,&s32,4); pos+=sz; }
     memset(out+pos,0,16); return pos;
 }
 
@@ -426,8 +428,8 @@ static void decode_mode5_f32_ar(const uint8_t *in, size_t n_floats, float *x_out
     float a,b,c; memcpy(&a,in,4); memcpy(&b,in+4,4); memcpy(&c,in+8,4); memcpy(&x_out[0],in+12,4); memcpy(&x_out[1],in+16,4);
     size_t res_n=n_floats-2, pad_n=(res_n+7)&~7ULL;
     uint8_t *lanes[4]={work, work+pad_n, work+2*pad_n, work+3*pad_n};
-    const uint32_t *psz=(const uint32_t*)(in+20); size_t pos=36;
-    for(int p=0;p<4;p++){ tans10_decompress(in+pos,pad_n,lanes[p]); pos+=psz[p]; }
+    const uint8_t *pszb=in+20; size_t pos=36;
+    for(int p=0;p<4;p++){ uint32_t psz; memcpy(&psz,pszb+4*p,4); tans10_decompress(in+pos,pad_n,lanes[p]); pos+=psz; }
     for(size_t i=2;i<n_floats;i++){
         float pred=canon_pred(fmaf(a,x_out[i-1],fmaf(b,x_out[i-2],c)));
         size_t idx=i-2;

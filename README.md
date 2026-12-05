@@ -51,6 +51,17 @@ The test harness (`tests/harness.c`, `gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp
 -I../core`) runs here with **0 FAILURE(S)**: auto-router fuzz and structured
 round-trips, modes 1-5 edge cases, BF16 v6/v7 round-trips (`memcmp=OK`).
 
+The remaining test files were built under ASan+UBSan too: `test_tans`,
+`test_nan` and `test_nan2`..`test_nan7` all pass with **zero sanitizer
+reports** after fixing the undefined behaviour UBSan found in
+`tests/xeno_full_suite.c`: unaligned `uint16_t`/`uint32_t`/`uint64_t` loads and
+stores on byte buffers, and one signed `int` overflow in the mode-2 decoder
+(`(int32_t)p + unzigzag32(zz)`). They are now `memcpy` and unsigned
+arithmetic; the decoder output is unchanged (the video verifier still reports
+90/90 frames bit-exact). `tans_guard.c` and `v7_guard.c` are Windows-only
+(`windows.h`) and need MinGW; `probe.c` leaks 144000 B by design (ASan leak
+report); `gen_quant.c` is a generator that prints its usage without arguments.
+
 One warning line it prints is worth keeping in mind: `v7 worst case: 15424
 exceptions -> needs ~73756 B, buffer in self-test = 33792 B => OVERFLOW`. It is
 an arithmetic check, not a crash: a v7 block can expand to ~2.25x its input in
