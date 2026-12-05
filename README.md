@@ -105,6 +105,29 @@ core v7 demo 32 MiB     : 24.03 MiB | Enc 1.41 GB/s | Dec 21.24 GB/s | memcmp OK
 
 Throughput is machine-dependent; ratios and `memcmp` are not.
 
+## Independent reproduction of the paper's numbers
+
+The mathematics in the foundations document was checked exhaustively, not
+taken on trust:
+
+- `phi`/`phi⁻¹`: exact on all 2³² bit patterns, and monotone over all
+  4,278,190,080 finite float patterns (0 counterexamples).
+- ZigZag: exact on all 2³² int32 values.
+- AR(2) on a pure cosine and AR(4) on two harmonics: max residual ~1e-11.
+- The 5-step tANS window: 7 + 5·11 = 62 < 64, so one 64-bit read suffices.
+- Top-K exponent coverage on N(0,0.02) BF16: Top-7 97.88% (paper 97.86%),
+  Top-15 99.984% (paper 99.9861%) - sampling noise.
+- `usecase_blackbox_pde.c` against this core: Blackbox 25.24% (paper 25.11%),
+  PDE 82.89% (paper 81.07%), both `memcmp=OK`.
+
+Not reproduced here: the fused v7 GEMV was **slower** than a plain AVX2 BF16
+GEMV on this 2-core machine, both at 8 MiB (0.61x) and 128 MiB (0.63x, 2.6 vs
+4.2 GB/s). The paper reports v7 at 88.5% of raw speed on 8 cores. The decode
+ALU does not hide behind DRAM with only 2 cores, so that speed claim is
+core-count dependent and is not confirmed here. The very high figures
+(113 GB/s, 66.22%, 5928 MiB/s) could not be reproduced on this hardware.
+
+
 ## Repository map
 
 - `core/` - the engine (header-only), the cross-platform v7 API
