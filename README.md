@@ -67,6 +67,13 @@ decodes from an exact-size guarded page without faulting (`memcmp=OK`).
 `probe.c` leaks 144000 B by design (ASan leak report); `gen_quant.c` is a
 generator that prints its usage without arguments.
 
+Two more tests were made runnable and pass here. `vid_test` includes
+`xeno_video.c` from the xeno-video repo and reads a raw RGB stream: 12 frames
+(64x48), `memcmp exact sur toutes les trames`, exit 0. `corpus_test` only needed
+a `corpus/` directory, generated locally (real Python sources where present,
+synthetic dna/image/telemetry/trajectory/logs): all 7 files round-trip `OK`
+(`3,660,640 -> 1,162,186 B, 31.75%`), exit 0.
+
 One warning line it prints is worth keeping in mind: `v7 worst case: 15424
 exceptions -> needs ~73756 B, buffer in self-test = 33792 B => OVERFLOW`. It is
 an arithmetic check, not a crash: a v7 block can expand to ~2.25x its input in
