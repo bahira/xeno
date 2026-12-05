@@ -785,7 +785,7 @@ int main(void) {
     for(int i=0;i<BLK_ELEMS;i++) w7[i]=(uint16_t)(((118+(i%16))<<7)|(i&0x7F)); // inclut 1 exception volontaire!
     uint8_t lut16[16]={0}; __m256i vl[15];
     for(int k=0;k<15;k++){ lut16[k]=(uint8_t)(118+k); vl[k]=_mm256_set1_epi8((char)lut16[k]); }
-    uint8_t cblk[BLK_ELEMS*2+1024];
+    uint8_t cblk[BLK_ELEMS*5 + 64]; // worst case of one v7 block, not 2*n+margin
     size_t bsz = encode_v7_block_avx2(w7, cblk, lut16, vl);
     decode_v7_block_avx2(cblk, wrec7);
     float x[2048], y_fused[8]={0}, y_ref[8]={0};
