@@ -53,7 +53,8 @@ static size_t pack_bf16(const uint8_t *in, size_t raw, uint8_t *out) {
     for (size_t i = 0; i < sp; i++) cnt[(w[i] >> 7) & 0xFF]++;
     uint8_t lut[16] = {0}; __m256i vl[15];
     for (int k = 0; k < 15; k++) { int b = 0; for (int s = 1; s < 256; s++) if (cnt[s] > cnt[b]) b = s; lut[k] = (uint8_t)b; vl[k] = _mm256_set1_epi8((char)b); cnt[b] = 0; }
-    size_t st = XENO_V7_BLK * 2 + 4096;
+    // worst case of one v7 block: header + nibbles + mantissa/sign + 3 B per exception
+    size_t st = 64 + XENO_V7_BLK / 2 + XENO_V7_BLK + 3 * XENO_V7_BLK;
     uint8_t *tmp = malloc(nblk * st); size_t *sz = malloc(nblk * sizeof(size_t));
     for (size_t b = 0; b < nblk; b++) sz[b] = xeno_v7_enc_blk(w + b * XENO_V7_BLK, tmp + b * st, lut, vl);
     uint32_t nb = (uint32_t)nblk; memcpy(out, &nb, 4); size_t pos = 4;
@@ -109,7 +110,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "elf")) mode = XM_ELF; else if (!strcmp(argv[2], "bf16")) mode = XM_BF16; else if (!strcmp(argv[2], "fp32")) mode = XM_FP32;
         size_t n; uint8_t *in = readf(argv[3], &n);
         if (mode == XM_AUTO && n >= 4 && !memcmp(in, "\x7F""ELF", 4)) mode = XM_ELF;
-        uint8_t *out = malloc(n * 2 + 65536);
+        uint8_t *out = malloc(n * 3 + 65536);
         double t0 = xeno_now_sec();
         size_t p = compress_mode(mode, in, n, out + sizeof(XenoHeader));
         double t1 = xeno_now_sec();
@@ -133,7 +134,7 @@ int main(int argc, char **argv) {
     } else if (argv[1][0] == 't' && argc == 3) {
         size_t n; uint8_t *in = readf(argv[2], &n);
         uint8_t mode = (n >= 4 && !memcmp(in, "\x7F""ELF", 4)) ? XM_ELF : XM_AUTO;
-        uint8_t *c = malloc(n * 2 + 65536), *r = malloc(n + 64);
+        uint8_t *c = malloc(n * 3 + 65536), *r = malloc(n + 64);
         size_t p = compress_mode(mode, in, n, c);
         decompress_mode(mode, c, p, n, r);
         int ok = n == 0 || !memcmp(in, r, n);

@@ -54,8 +54,16 @@ round-trips, modes 1-5 edge cases, BF16 v6/v7 round-trips (`memcmp=OK`).
 One warning line it prints is worth keeping in mind: `v7 worst case: 15424
 exceptions -> needs ~73756 B, buffer in self-test = 33792 B => OVERFLOW`. It is
 an arithmetic check, not a crash: a v7 block can expand to ~2.25x its input in
-the worst case, so callers must size buffers with the codec's worst case (as the
-CLI does with `n*3`), not `2*n + margin`.
+the worst case, so callers must size buffers with the codec's worst case, not
+`2*n + margin`.
+
+That warning was a **real bug in `cli/xeno_cli.c`**: `xeno_cli c bf16` on 300 KB of
+random bytes aborted with `munmap_chunk(): invalid pointer`, and ASAN pinned it as
+a heap-buffer-overflow in `xeno_v7_enc_blk` called from `pack_bf16`. The per-block
+scratch was `XENO_V7_BLK*2 + 4096` (36,864 B) against a worst case of ~73,756 B,
+and the container buffer was `n*2 + 65536`. Both are now sized from the worst
+case (`64 + BLK/2 + BLK + 3*BLK` and `n*3 + 65536`); all modes round-trip under
+ASAN with zero errors.
 
 ## Library
 `core/xeno_core.h` is header-only C99, zero dependencies. `core/xeno_cross.h`
