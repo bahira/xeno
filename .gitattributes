@@ -1,0 +1,7 @@
+# Shell scripts must stay LF on every checkout: CRLF breaks shebangs and bash.
+*.sh text eol=lf
+*.bash text eol=lf
+# Windows build scripts are fine as CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.patch text eol=lf

@@ -1,0 +1,70 @@
+# XENO
+
+**Lossless compression that beats the lossy ones.** Bit-exact everywhere:
+`memcmp == 0` or it is not claimed.
+
+The engine: a Subbotin range coder, six specialized modes (text, int32/f32
+arithmetic with the phi bijection, RGB MED, LZP+BWT+MTF, 8-lane tANS, SIMD v7),
+an entropy auto-router (XN27), plus a hand-written x86-64 v7 block decoder.
+
+[![Python](https://img.shields.io/pypi/v/xenocodec?label=xenocodec)](https://pypi.org/project/xenocodec/)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+## Build
+
+```bash
+gcc -O3 -mavx2 -mbmi2 -mfma -fopenmp cli/xeno.c \
+    cli/miniz/miniz.c cli/miniz/miniz_tdef.c cli/miniz/miniz_tinfl.c -o xeno -lm
+```
+
+## CLI
+
+```
+xeno c file      # compress  -> file.xn27
+xeno d file.xn27 # decompress, bit for bit
+xeno t file      # roundtrip proof (compress + decompress + memcmp)
+xeno b file      # benchmark vs deflate -9
+xeno i file.xn27 # info: sizes, mode
+xeno p w.bf16    # pack BF16 weights with v7 (75%), u to unpack
+```
+
+`cli/xeno_cli.c` is the `.xeno` v1 container: FNV-1a-64 checksum, explicit
+modes (auto / elf / bf16 / fp32).
+
+## Library
+
+`core/xeno_core.h` is header-only C99, zero dependencies. `core/xeno_cross.h`
+is the cross-platform v7 subset (Windows + Linux) exported as
+`xeno_compress_bf16` / `xeno_decompress_bf16` for ctypes, C++, Rust or Unreal.
+
+Python bindings: [`xenocodec`](https://github.com/bahira/xenocodec)
+(`pip install xenocodec`).
+
+## Measured here (2C/4T i7-7660U, MinGW)
+
+```
+CLI roundtrip README.md : OK bit-exact | ratio 2.31x
+core v7 demo 32 MiB     : 24.03 MiB | Enc 1.41 GB/s | Dec 21.24 GB/s | memcmp OK
+```
+
+Throughput is machine-dependent; ratios and `memcmp` are not.
+
+## Repository map
+
+- `core/` - the engine (header-only), the cross-platform v7 API
+- `cli/` - the command-line front-end and the `.xeno` container
+- `tests/` - guards and harnesses (`*.c`, `*.sh`)
+- `osfs/asm/` - the v7 decoder in pure assembly (GAS + NASM)
+- `usecases/xeno_asm/` - the verified assembly transformer chain
+- `docs/` - design notes
+
+## Honest limits
+
+- v7 is AVX2 + BMI2: x86-64 only for the fast path.
+- The tANS worst case expands a rare symbol to 11 bits (`1.375x`); the
+  auto-router falls back to a raw-ish mode, but a single-mode stream can grow.
+- The assembly decoder is bit-exact against the C path, not faster on every CPU.
+
+## License
+
+MIT.
