@@ -6,7 +6,10 @@ REBUILD=0; LOGS=0
 for a in "$@"; do case $a in --rebuild) REBUILD=1;; --logs) LOGS=1;; esac; done
 mkdir -p bin
 LOGDIR="${TMPDIR:-/tmp}/xeno_repro"; mkdir -p "$LOGDIR"
-EXT=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXT=".exe";; esac
+EXT=""; POSIX_DEF="-D_POSIX_C_SOURCE=200809L"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXT=".exe";; esac
+# hybrid shells can report Linux while gcc targets Windows: trust the compiler
+case "$(gcc -dumpmachine 2>/dev/null)" in *mingw*|*msys*|*windows*|*w64*) EXT=".exe";; esac
 CPU=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs)
 [ -z "$CPU" ] && CPU=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
 echo "XENO-2765 reproducible benchmark | CPU: ${CPU:-unknown} | CPU-only, no GPU"
@@ -41,7 +44,7 @@ build_run() { # name src exe
   local exe="bin/$3$EXT"
   if [ "$REBUILD" = 1 ] || [ ! -x "$exe" ]; then
     echo "[build] $exe ..."
-    gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -std=c99 -Icore "$2" -o "$exe" -lm || {
+    gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -std=c99 $POSIX_DEF -Icore "$2" -o "$exe" -lm || {
       BAD=$((BAD+1)); ROWS+=$(printf '%-26s %-6s' "$1" BUILD-FAIL)$'\n'; return; }
   fi
   echo "[run]   $exe ..."
@@ -54,16 +57,17 @@ build_run "XPv4 CPU (in-RAM)"       benchmarks/bench_xpv4_cpu.c      bench_xpv4_
 build_run "XPv4 mmap 1M/2M"         benchmarks/bench_xpv4_mmap.c     bench_xpv4_mmap
 build_run "Vocab Horizon LM-head"   benchmarks/bench_vocab_horizon.c bench_vocab_horizon
 
-PY=$(command -v python3 || command -v python)
+# Windows-target gcc needs the Windows Python to load the DLL
+if [ -n "$EXT" ]; then PY=$(command -v python || command -v py || command -v python3); else PY=$(command -v python3 || command -v python); fi
 LIB="core/libxeno_xpv4.so"; [ -n "$EXT" ] && LIB="core/xeno_xpv4.dll"
 DLL_OK=1
 if [ "$REBUILD" = 1 ] || [ ! -f "$LIB" ]; then
   echo "[build] $LIB ..."
-  gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -std=c99 -shared -fPIC -Icore core/xeno_xpv4_dll.c -o "$LIB" -lm || DLL_OK=0
+  gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -std=c99 $POSIX_DEF -shared -fPIC -Icore core/xeno_xpv4_dll.c -o "$LIB" -lm || DLL_OK=0
 fi
 if [ "$DLL_OK" = 0 ]; then
   BAD=$((BAD+1)); ROWS+=$(printf '%-26s %-6s' "xeno_py XPv4 (Python)" "BUILD-FAIL")$'\n'
-elif [ -n "$PY" ]; then
+elif [ -n "$PY" ] && "$PY" -c "import pytest" 2>/dev/null; then
   echo "[run]   $PY tests/test_xeno_py_xpv4.py ..."
   t0=$(date +%s)
   "$PY" tests/test_xeno_py_xpv4.py > "$LOGDIR/test_xeno_py_xpv4.log" 2>&1; rc=$?

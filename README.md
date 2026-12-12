@@ -1,11 +1,11 @@
-<div align="center">
+﻿<div align="center">
 
 # ⚡ XENO × SuperSpear (`v0.9.1`)
 
 [![CI](https://github.com/bahira/xeno-2765/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-2765/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/xenocodec.svg)](https://pypi.org/project/xenocodec/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25120890.svg)](https://doi.org/10.5281/zenodo.25120890)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25120889.svg)](https://doi.org/10.5281/zenodo.25120889)
 
 **Bit-exact lossless compression, 1M-token exact retrieval & pure-C SIMD training/inference (`memcmp == 0`).**
 Zero accuracy loss. Zero hidden asterisks. Full negative controls published.
@@ -560,6 +560,27 @@ bin\xeno.exe d model.bin.xn27     # restored, bit for bit
 bin\xeno.exe b model.bin          # XENO vs deflate (miniz -9), honest numbers
 bin\xeno.exe p weights.u16        # pack BF16 v7 (75%), u to unpack — bit-exact
 ```
+
+## Quickstart / Reproduce in 5 minutes
+
+Linux (or WSL/macOS) with `gcc`, `cmake`, `make` and `python3`:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   # add -G Ninja if ninja is installed
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+bash bench_repro.sh --rebuild                    # XPv4 CPU + mmap + Vocab Horizon + xeno_py
+python -m pytest tests/ xeno_py/tests -q         # Python suite (needs numpy, pytest, torch)
+```
+
+Or in Docker (no local toolchain needed):
+
+```bash
+docker build -t xeno-2765 .                     # builds + runs ctest inside the image
+docker run --rm xeno-2765                       # CPU benchmark harness
+```
+
+Conda users: `conda env create -f environment.yml && conda activate xeno-2765`.
 
 ## The engines
 

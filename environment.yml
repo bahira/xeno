@@ -1,0 +1,22 @@
+# Conda environment for XENO-2765 (C build + Python suite).
+#   conda env create -f environment.yml
+#   conda activate xeno-2765
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
+#   ctest --test-dir build --output-on-failure
+#   python -m pytest tests/ xeno_py/tests -q
+name: xeno-2765
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.9
+  - cmake>=3.18
+  - make
+  - gcc_linux-64        # x86_64 Linux only; drop on other platforms
+  - openmp              # libgomp, for -fopenmp
+  - numpy
+  - pytest
+  - scikit-build-core>=0.9
+  - setuptools>=68
+  - pip
+  - pip:
+      - torch>=2.1     # only needed for the PyTorch bindings (xenocodec)
