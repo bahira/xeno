@@ -41,6 +41,8 @@ critical engine; the INT8 idea is proven as a validated prototype first.
       `topk_i8`), exactness 400/400, no regression, committed
 - [x] M7 - XPV4 benchmarks + exactness test wired into CMake/ctest, CHANGELOG
       updated, documented 1M figure (1.50x), committed
+- [x] M8 - full regression: complete build + all **23/23 ctest tests pass**
+      (134 s) after the header changes, committed
 
 Remaining: M1 finishes on its own (network sweep). Integration speed at small N
 is noise-dominated; the clear win is the 1M prototype (2.30x).
