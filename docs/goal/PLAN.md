@@ -37,9 +37,11 @@ critical engine; the INT8 idea is proven as a validated prototype first.
 - [x] M3 - exactness: 0 mismatch (uniform/clustered/gaussian, gamma 0 and 1)
 - [x] M4 - bandwidth win: 2.30x vs SIMD brute, 3.56x fewer key bytes (1M x 64)
 - [x] M5 - documented in `docs/OPT_XPV4_FINDINGS.md`, committed
+- [x] M6 - integrated additively into `core/xeno_xpv4.h` (`build_i8` + parallel
+      `topk_i8`), exactness 400/400, no regression, committed
 
-Remaining: M1 finishes on its own (network sweep); INT8 integration into the
-engine is the follow-up once M1's exactness baseline is green.
+Remaining: M1 finishes on its own (network sweep). Integration speed at small N
+is noise-dominated; the clear win is the 1M prototype (2.30x).
 
 ## Constraints
 

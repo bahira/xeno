@@ -91,3 +91,31 @@ Not yet integrated into `core/xeno_xpv4.h`: the prototype is proven exact and
 faster in isolation. Integration is the next step, and it needs the engine's own
 0-miss suite to stay green before it can be trusted.
 
+## Integration into the engine (2026-12-12)
+
+Added additively to `core/xeno_xpv4.h`:
+
+- `xeno_xpv4_build_i8(idx)` builds an **opt-in** INT8 tier (int8 keys + per-row
+  scale + sum|k|). Default memory is unchanged until it is called; the tier costs
+  `n*d_pad` bytes + `8n` bytes.
+- `xeno_xpv4_topk_i8(...)` scans the tier, keeps survivors of the rigorous bound,
+  re-ranks them exactly on the FP32 keys, and **falls back to `xeno_xpv4_topk`**
+  if the tier was not built. It is OpenMP-parallel (per-thread heaps, merged) -
+  pruning by a thread's k-th best is safe, so exactness holds.
+
+Verified:
+
+- **Exactness** (`tests/test_topk_i8.c`): topk vs topk_i8, gamma 0 and 1, mixed
+  clustered/uniform, 400 checks -> **0 mismatches**.
+- **No regression**: the full `bench_xpv4_cpu` correctness suite still reports
+  `ALL CORRECTNESS TESTS PASSED (0 MISSES)` after the header changes.
+- **Speed** at N=262144, min over runs: topk(parallel) 5 ms vs topk_i8(parallel)
+  3 ms -> ~1.67x, but **noise-dominated** (runs ranged 0.28x-2.33x on this loaded
+  machine). The reproducible figure is the isolated 1M prototype: **2.30x**.
+
+Honest reading: the integration is exact and safe (opt-in, no regression), but
+its speed advantage at 262K is modest and hard to measure reliably here. The
+clear win is on the 1M bandwidth-bound case. It is not a 100x - the isotropic
+scan is memory-bound and this only reads ~3.5x fewer bytes.
+
+
