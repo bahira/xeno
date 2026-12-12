@@ -12,13 +12,13 @@ Zero accuracy loss. Zero hidden asterisks. Full negative controls published.
 
 *Real Qwen2.5-0.5B BF16: **66.40%** storage · **72.54%** live RAM (`290/290` exact) · **1M XPv4 `0.129 ms` (`1,085×`)** · **152K Vocab `4.59×`** · **SSA KV `7.54×`** · **Pure-C Trainer `2,304 tok/s`** · **T4 CUDA GEMV `2.85×` (`222 GB/s` VRAM, `320 GB/s` equiv.)***
 
-`v0.9.1` `C99` `AVX2 / AVX-512` `CUDA sm_75+` `x86_64 asm (+ Arm64 scalar)` `Zero-Aware tANS-11` `XPv4 1M` `100M-Bitbucket` `GIGA-1B` `36Q Kronecker` `Vocab Horizon` `PyTorch CPU` `llama.cpp` `21/21 CTest CI ✓` `7/7 CI jobs ✓`
+`v0.9.1` `C99` `AVX2 / AVX-512` `CUDA sm_75+` `x86_64 asm (+ Arm64 scalar)` `Zero-Aware tANS-11` `XPv4 1M` `100M-Bitbucket` `GIGA-1B` `36Q Kronecker` `Vocab Horizon` `PyTorch CPU` `llama.cpp` `23/23 CTest CI ✓` `10/10 CI jobs ✓`
 
 </div>
 
 ---
 
-> **At a glance (`v0.9.1`)** · **7/7 CI jobs GREEN** (`ubuntu-gcc`, `ubuntu-clang`, `windows-mingw64` `-Werror`, `PyTorch/xeno_py`, `CLI/OSFS/NASM`, `GitHub Pages`) · **21/21 CTest suites + ASAN/UBSAN PASS** · **290/290 real Qwen2.5-0.5B BF16 tensors verified `memcmp == 0`** · **6 standalone CUDA kernels** in `core/cuda/` · **100% reproducible via [`bench_repro.sh`](bench_repro.sh)**.
+> **At a glance (`v0.9.1`)** · **10/10 CI jobs GREEN** (`ubuntu-gcc`, `ubuntu-clang`, `windows-mingw64` `-Werror`, `PyTorch/xeno_py`, `CLI/OSFS/NASM`, `GitHub Pages`) · **23/23 CTest suites + ASAN/UBSAN PASS** · **290/290 real Qwen2.5-0.5B BF16 tensors verified `memcmp == 0`** · **6 standalone CUDA kernels** in `core/cuda/` · **100% reproducible via [`bench_repro.sh`](bench_repro.sh)**.
 
 ## Scope: what XENO is (and is not)
 
@@ -171,7 +171,7 @@ not a fair fight. Oodle is proprietary with no public CLI, so it is not benchmar
 
 ## XENO-SPEAR Unified Suite (`v0.9.1`, CMake + CTest + PyTorch + CUDA)
 
-Unified C99/AVX2/AVX-512/FMA/OpenMP build (`CMakeLists.txt`, `pyproject.toml`, `.github/workflows/ci-xeno-spear.yml`) combining **XENO-BF16 v0.9** (9 adaptive bit-exact modes including **Mode `0x07` Top7-3Bit 4-op AVX2** + **Mode `0x06` NF12 shift-nibble** + **Mode `0x08` 2-bit 4-value palette** + **64-elem tail sub-blocks** + **fused in-register `batch=1` GEMV** + **`vmovntdq` NT unpack** + **zero-aware tANS-11 5-lane GPR storage**), **SuperSpear** zero-`libm` algebraic kernels (`SiLU`, `GELU`, `RoPE`, `RMSNorm`, `Softmax`, **Dual-Slot Pareto `exp(x)`**, **DeepSeek mHC `4×4` Sinkhorn-Knopp**, FP64 `Exp2` PMT), **`LoopKV v2`**, **`libxeno_exact`**, **`libxeno_xpv4_codex` (Codex v8.0 + Scale Engines)**, **`Vocab Horizon`**, **Pure-C Trainer**, and standalone **`core/cuda/`**. Verified **21/21 CTest suites PASS** under **GCC 13**, **Clang 18**, **Windows MinGW64** (`-Wall -Wextra -Werror`) & **ASAN/UBSAN**:
+Unified C99/AVX2/AVX-512/FMA/OpenMP build (`CMakeLists.txt`, `pyproject.toml`, `.github/workflows/ci-xeno-spear.yml`) combining **XENO-BF16 v0.9** (9 adaptive bit-exact modes including **Mode `0x07` Top7-3Bit 4-op AVX2** + **Mode `0x06` NF12 shift-nibble** + **Mode `0x08` 2-bit 4-value palette** + **64-elem tail sub-blocks** + **fused in-register `batch=1` GEMV** + **`vmovntdq` NT unpack** + **zero-aware tANS-11 5-lane GPR storage**), **SuperSpear** zero-`libm` algebraic kernels (`SiLU`, `GELU`, `RoPE`, `RMSNorm`, `Softmax`, **Dual-Slot Pareto `exp(x)`**, **DeepSeek mHC `4×4` Sinkhorn-Knopp**, FP64 `Exp2` PMT), **`LoopKV v2`**, **`libxeno_exact`**, **`libxeno_xpv4_codex` (Codex v8.0 + Scale Engines)**, **`Vocab Horizon`**, **Pure-C Trainer**, and standalone **`core/cuda/`**. Verified **23/23 CTest suites PASS** under **GCC 13**, **Clang 18**, **Windows MinGW64** (`-Wall -Wextra -Werror`) & **ASAN/UBSAN**:
 
 | Module / Suite | Artifact | Ratio (`memcmp == 0`) | Measured Result (`v0.9.1`) |
 |---|---|---|---|
@@ -188,7 +188,7 @@ Unified C99/AVX2/AVX-512/FMA/OpenMP build (`CMakeLists.txt`, `pyproject.toml`, `
 | Combo #1–#3 & HFT Tail | `usecases/part3/{llm_edge,fintech_hft,symbolic_physics}/` | **9.29%** HFT · **48.31%** physics · **21.54%** delta | FFN **1.66×** (8T), HFT **5.56–6.08×** (`rel_err=3.41e-11`), Surface **2.99×** vs Δ-ULP |
 | `.xeno` `mmap` Fuzz + PyTorch `xenocodec 0.9.0` | `tests/test_xeno_mmap_fuzz.c`, `bindings/python/xenocodec/` | **66.4–72.5%** | **5054/5054** fuzzing (POSIX+Win32), `pack_bf16_storage`, `spear_mhc_sinkhorn` (**`7.15×`**), `spear_exp_pareto_{fast,prec}`, `xeno` CLI PASS |
 
-Build & run all **21** CTest suites + 1-command CPU repro harness:
+Build & run all **23** CTest suites + 1-command CPU repro harness:
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXENO_WARNINGS_AS_ERRORS=ON
 cmake --build build --parallel
@@ -600,7 +600,7 @@ Open hardware/elevated-privilege work is tracked in [v0.5 — hardware & robustn
 - [x] **Pure-assembly v7 & NASM `llm.asm`** ([`integrations/llm.asm/`](integrations/llm.asm/README.md)) — byte-exact vs upstream F32 path
 - [x] **`xeno_py` + Native XPv4 + `mmap` + `bench_repro.sh`** — `VectorDB(xpv4)` **`898.53×`** (`0` misses), `mmap` **`314×`**, `152K` Vocab Horizon **`4.59×`**
 - [x] **Unified-4K router ([#12](https://github.com/bahira/xeno-2765/issues/12)), RoPE-KV ([#16](https://github.com/bahira/xeno-2765/issues/16)), real `.safetensors` ([#14](https://github.com/bahira/xeno-2765/issues/14)) & HF `Qwen4-35B-A3B` 33/33 ([#29](https://github.com/bahira/xeno-2765/issues/29))** — all closed & verified
-- [x] **Codex v8.0 + Unprecedented Scale Engines (`100M-Bitbucket`, `GIGA-1B`, `36Q`, `KV-Rank`) + Pure-C Trainer + 6 CUDA kernels** — verified (`21/21` CTest, ASAN/UBSAN clean)
+- [x] **Codex v8.0 + Unprecedented Scale Engines (`100M-Bitbucket`, `GIGA-1B`, `36Q`, `KV-Rank`) + Pure-C Trainer + 6 CUDA kernels** — verified (`23/23` CTest, ASAN/UBSAN clean)
 - [x] **Real `Qwen2.5-0.5B` Self-Speculative ([#13](https://github.com/bahira/xeno-2765/issues/13)), Joint `K+V` Rank & `xenocodec 0.9.0` Wheel** — Prompt-Lookup `Mode 0x07` **`1.85×`** vs PyTorch BF16 (`95%` accept, `24/24` exact; Layer-Skip neg-ctrl `0.34×`; **re-measured 2026-12-09: `1.83–4.74×`, `+0 B`, parity asserted** — [`benchmarks/RESULTS_SELFSPEC_CPU.md`](benchmarks/RESULTS_SELFSPEC_CPU.md)), Joint `K+V` causal XPv4 (`47.4%` KV RAM, `LogitCos=0.9936`), `wheel` + `sdist` (`9/9` CTest) PASS
 - [ ] **Windows ProjFS VFS** ([#10](https://github.com/bahira/xeno-2765/issues/10)) — blocked: requires elevated Windows Admin + `projectedfslib.h`
 - [ ] **GPU WGSL execution** ([#11](https://github.com/bahira/xeno-2765/issues/11)) — logic verified in C (`max|dy|=1.19e-7`); needs physical WebGPU/GPU run (`core/cuda/` covers NVIDIA `sm_75+`)
