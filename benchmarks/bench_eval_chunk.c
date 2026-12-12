@@ -34,7 +34,7 @@ int main(void) {
             acc += scores[r & (len - 1)];
         }
         clock_t t1 = clock();
-        if (acc == 12345.0f) printf(""); /* keep the loop */
+        if (acc == 12345.0f) puts("unreachable"); /* keep the loop from being optimised out */
         double ns = (double)(t1 - t0) * 1e9 / ((double)CLOCKS_PER_SEC * (double)reps);
         if (ns < best) best = ns;
     }

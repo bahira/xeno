@@ -285,6 +285,9 @@ if(XENO_BUILD_BENCHMARKS)
     )
     target_include_directories(bench_eval_chunk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
     target_link_libraries(bench_eval_chunk PRIVATE xeno_compile_opts)
+    if(XENO_HAS_OPENMP)
+        target_link_libraries(bench_eval_chunk PRIVATE OpenMP::OpenMP_C)
+    endif()
 
     # exits non-zero on an exactness failure, so it doubles as a ctest check
     add_executable(bench_int8_prefilter

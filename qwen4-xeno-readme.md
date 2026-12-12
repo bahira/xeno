@@ -20,9 +20,9 @@ tags:
 **Codec:** XENO × SuperSpear `v0.9.1` · [github.com/bahira/xeno-2765](https://github.com/bahira/xeno-2765) · [Release v0.9.1](https://github.com/bahira/xeno-2765/releases/tag/v0.9.1)
 
 - **100% lossless (`sha256` & `memcmp == 0` verified per tensor):** NOT a lossy quantization (zero perplexity loss, bit-identical BF16 payload).
-- **Direct streaming load — NO `.safetensors` disk unpacking required:** load `.xnt` shards straight into PyTorch / Hugging Face `transformers` memory via `mmap` tensor-by-tensor SIMD decompression (`0 bytes` of extra unpacked `.safetensors` written to SSD).
+- **Direct streaming load — YES: no `.safetensors` disk unpacking required:** load `.xnt` shards straight into PyTorch / Hugging Face `transformers` memory via `mmap` tensor-by-tensor SIMD decompression (`0 bytes` of extra unpacked `.safetensors` written to SSD).
   The loader now decodes **in place** into the destination `torch.bfloat16` tensors (no NumPy staging copy, no 3× full-size copies) — see [Streaming load performance](#streaming-load-performance).
-- **Compressed-RAM CPU compute & `v0.9.1` suite (optional):** the upstream [`xeno-2765`](https://github.com/bahira/xeno-2765) C99/AVX2/AVX-512 engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54%`** live RAM, zero-aware `tANS-11` **`66.40%`** storage, Prompt-Lookup Self-Speculative **`1.85×`** on CPU, `XPv4` 1M–4.19M retrieval, `XENO-OS` lazy VFS, `21/21` CTest + `7/7` CI jobs) supports computing directly from compressed BF16 weights without materializing full uncompressed weight matrices.
+- **Compressed-RAM CPU compute & `v0.9.1` suite (optional):** the upstream [`xeno-2765`](https://github.com/bahira/xeno-2765) C99/AVX2/AVX-512 engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54%`** live RAM, zero-aware `tANS-11` **`66.40%`** storage, Prompt-Lookup Self-Speculative **`1.85×`** on CPU, `XPv4` 1M–4.19M retrieval, `XENO-OS` lazy VFS, `23/23` CTest) supports computing directly from compressed BF16 weights without materializing full uncompressed weight matrices.
 - **Stock GPU engines (`vLLM`, `SGLang`, `Ollama`):** standard third-party GPU engines that do not yet integrate `xeno` natively can either stream-load via `load_xnt_into_model()` or optionally rebuild standard `.safetensors` shards on disk.
 
 ## Abstract
@@ -45,7 +45,7 @@ and report.
 | `model-NNNNN-of-00033.safetensors.xnt` | one `XNT1` container per source shard | **33/33 published** |
 | `qwen4_xnt.py` | pack, `mmap` streaming loader (`iter_xnt_tensors`, `load_xnt_into_model`), benchmark, optional `.safetensors` unpack | included |
 | tokenizer, config, processor and index | unchanged from the source repository | included |
-| Uncompressed `.safetensors` | **not required** - streamed or rebuilt on demand | optional |
+| Uncompressed `.safetensors` | **not required** — streamed or rebuilt on demand | optional |
 
 > Want upcoming models compressed faster? Sponsor GPU runtime on [Ko-fi](https://ko-fi.com/bahira) →
 
@@ -53,7 +53,7 @@ and report.
 - **Lossless:** `sha256` recorded per tensor and checked at pack time; `load_xnt_into_model(..., verify=True)` re-checks any shard on load.
 - **Zero-disk loading:** shard-by-shard `mmap` + SIMD decode into RAM/VRAM.
 - **Portable Arm64 path:** the codec now has a scalar fallback for Arm64 hosts (DGX Spark / Grace): same bytes, bit-exact, slower than the AVX2 kernels. AVX2 is used automatically on x86_64.
-- **Compressed-RAM CPU compute (optional):** the upstream `xeno-2765` engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54 %`** live RAM, zero-aware `tANS-11` **`66.40 %`** storage, `XPv4`, `XENO-OS` lazy VFS, `21/21` CTest + `7/7` CI jobs) can compute from compressed BF16 weights without materializing full matrices.
+- **Compressed-RAM CPU compute (optional):** the upstream `xeno-2765` engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54 %`** live RAM, zero-aware `tANS-11` **`66.40 %`** storage, `XPv4`, `XENO-OS` lazy VFS, `23/23` CTest) can compute from compressed BF16 weights without materializing full matrices.
 - **Stock GPU engines (`vLLM`, `SGLang`, `Ollama`):** stream-load via `load_xnt_into_model()`, or rebuild standard shards on disk (§7).
 
 ## 2. Quick start on your GPU

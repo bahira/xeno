@@ -144,16 +144,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install pytest & numpy
+      - name: Install pytest, numpy & CPU torch
         run: |
           python -m pip install --upgrade pip
           pip install numpy pytest
-      - name: Pure-Python tests (no compiled library)
+          # CPU-only torch: the tests below import torch; the full GPU/compiled
+          # suite runs in ci-xeno-spear.yml, this job checks version compat.
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Python tests (torch, no compiled library)
         env:
           PYTHONPATH: bindings/python
         run: |
-          # The full suite (shared libraries + torch) runs in ci-xeno-spear.yml.
-          # Only the tests that need no compiled artifact are run here;
-          # xeno_py/tests/test_xeno_py.py skips itself when torch is absent.
+          # xeno_py/tests/test_xeno_py.py skips itself when the compiled
+          # xeno_spear_v3 library is absent, which is expected here.
           python -m pytest tests/test_qwen4_xnt_generic.py tests/test_qwen4_xnt_stream.py \
             tests/test_xeno_inf.py xeno_py/tests/test_xeno_py.py -q --maxfail=1
