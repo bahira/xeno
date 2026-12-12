@@ -37,7 +37,9 @@ static void *al(int n) {
 #if defined(_WIN32)
     return _aligned_malloc(n, ALIGN);
 #else
-    void *p = NULL; posix_memalign(&p, ALIGN, n); return p;
+    void *p = NULL;
+    if (posix_memalign(&p, ALIGN, (size_t)n) != 0) return NULL;
+    return p;
 #endif
 }
 static void fr(void *p) {
