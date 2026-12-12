@@ -81,3 +81,4 @@ xeno_py/dist/
 # xeno-lang is its own repo: https://github.com/bahira/xeno-lang
 xeno-lang/
 dist/
+build-mingw/
