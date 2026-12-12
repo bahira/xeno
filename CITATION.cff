@@ -3,7 +3,7 @@ message: "If you use XENO in your work, please cite it as below."
 title: "XENO: lossless BF16 compression and compressed-RAM inference"
 type: software
 license: MIT
-doi: 10.5281/zenodo.25120889
+doi: 10.5281/zenodo.25122211
 repository-code: "https://github.com/bahira/xeno-2765"
 url: "https://bahira.github.io/xeno-2765/"
 authors:
