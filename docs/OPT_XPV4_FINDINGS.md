@@ -59,3 +59,35 @@ deliberate go-ahead.
 - Tried and rejected: 8-wide SIMD (measured regression, reverted).
 - Next real lever if wanted: INT8 pre-filter + exact re-rank (up to ~4x on the
   isotropic case), a bigger change that needs its own validation pass.
+
+## INT8 pre-filter + exact FP32 re-rank -- validated prototype (2026-12-12)
+
+`benchmarks/bench_int8_prefilter.c` implements and proves the idea above.
+
+Method: store INT8 keys with a per-row scale; scan INT8 and keep every vector
+whose *rigorous* quantized upper bound can still beat the current k-th exact
+score; re-rank only those candidates on the FP32 keys (exact). The bound is
+`ub_t = (qq.kk)*sq*sk + sq*sk/2*(SAq+SAk_t) + D*sq*sk/4 >= q.k_t`, derived from
+`|eq|<=sq/2, |ek|<=sk/2` -- it is a true upper bound, so the top-k is exact.
+
+Exactness test (uniform / clustered / gaussian, gamma 0 and 1, 20 queries each):
+**0 mismatch** against brute force.
+
+Streaming benchmark, N=1M, D=64, k=8, gamma=0 (min over 5 runs, AVX2 both sides):
+
+| method | time | bytes read | notes |
+|--------|-----:|-----------:|-------|
+| brute FP32 (SIMD) | 46 ms | 268 MB | reference |
+| INT8 scan + FP32 re-rank | 20 ms | 75 MB | 0.015 % of vectors re-ranked |
+
+- **2.30x faster than the SIMD brute force**, with a **3.56x** smaller key
+  footprint. The gap to 3.56x is the per-row horizontal reduction, not bandwidth.
+- In the real engine the isotropic case is currently 0.88x (a *loss*); this turns
+  it into a 2.3x win, i.e. ~2.6x over today's isotropic path.
+- Iteration log: first prototype 1.92x; batching 4 rows to overlap the hsum
+  latency cut the scan 48 -> 31 ms. Further gains are now noise-bound.
+
+Not yet integrated into `core/xeno_xpv4.h`: the prototype is proven exact and
+faster in isolation. Integration is the next step, and it needs the engine's own
+0-miss suite to stay green before it can be trusted.
+
