@@ -116,3 +116,21 @@ gcc -O3 -mavx2 -mfma -fopenmp -I core benchmarks/bench_v7e_decode.c -o /tmp/benc
 cd xeno_py && python -m build --wheel --no-isolation
 python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl numpy && /tmp/v/bin/python -c "import xeno_py"
 ```
+
+## 5. Mise à jour vérifiée (2026-12-12)
+
+État re-mesuré aujourd'hui sur cette machine, après les changements de la session :
+
+| point | état vérifié |
+|---|---|
+| Suite Python (`pytest tests/ xeno_py/tests`) | **45 passed** en 42 s (le plan ci-dessus en citait 28 ; il y en a plus depuis) |
+| Build C complet + `ctest` | **23/23 tests passent** (134 s), y compris `test_xpv4_codex_v8` 17/17 et `test_xpv4_unprecedented` 4/4 |
+| XPv4 INT8 pre-filter | intégré en **opt-in** (`xeno_xpv4_build_i8` + `xeno_xpv4_topk_i8`), 400/400 exact vs `topk`, 1.50x à N=1M ; benchmarks branchés au CMake - voir `docs/OPT_XPV4_FINDINGS.md` |
+| Balayage 33 shards HF | en cours, 0 mismatch SHA-256 jusqu'ici |
+| Push du site `rabdelaal.github.io` | **bloqué** : ce shell n'a les credentials GitHub que du compte `bahira`, pas de `rabdelaal` |
+
+Toujours ouvert / conditionnel :
+
+- **Wheel macOS / arm64** (§3.3) : non fait. Un job `macos-latest` échouerait tel quel sur les runners Apple Silicon (flags `-mavx2 -mbmi2 -mfma`) : il faut d'abord valider le fallback de `setup.py` sur arm64. À faire seulement si un wheel macOS est visé.
+- **#10 ProjFS** et **#11 WGSL** : inchangés, bloqués matériellement (admin + SDK / GPU réel).
+- **Décodeur v7e** (§3.1) : le facteur suivant demande un profileur matériel et probablement une autre famille d'entropie (tANS) - recherche, pas une tâche déterministe.
