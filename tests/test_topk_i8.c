@@ -45,7 +45,7 @@ int main(void) {
 
     /* ---- timing at a larger N: parallel topk vs serial topk_i8 ---- */
     {
-        const uint32_t M = 262144;
+        const uint32_t M = 1u << 20;
         float *L = (float *)malloc((size_t)M * D * sizeof(float));
         for (uint32_t t = 0; t < M; t++)
             for (uint32_t j = 0; j < D; j++) L[(size_t)t * D + j] = (float)rand() / (float)RAND_MAX - 0.5f;

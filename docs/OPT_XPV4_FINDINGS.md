@@ -112,6 +112,10 @@ Verified:
 - **Speed** at N=262144, min over runs: topk(parallel) 5 ms vs topk_i8(parallel)
   3 ms -> ~1.67x, but **noise-dominated** (runs ranged 0.28x-2.33x on this loaded
   machine). The reproducible figure is the isolated 1M prototype: **2.30x**.
+- **Speed** at N=1048576 (min over 6 runs): topk 21 ms vs topk_i8 14 ms ->
+  **1.50x** (range 1.0-1.5x). Lower than the 2.30x prototype because the engine's
+  `topk` already prunes and runs 4 threads well; `topk_i8` still reads 3.56x
+  fewer key bytes but adds the per-row bound arithmetic.
 
 Honest reading: the integration is exact and safe (opt-in, no regression), but
 its speed advantage at 262K is modest and hard to measure reliably here. The

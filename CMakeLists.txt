@@ -196,6 +196,17 @@ add_executable(test_xpv4_unprecedented
 target_link_libraries(test_xpv4_unprecedented PRIVATE xeno_xpv4_codex xeno_compile_opts)
 add_test(NAME xpv4_unprecedented_engines COMMAND test_xpv4_unprecedented)
 
+# Header-only INT8 pre-filter exactness test (core/xeno_xpv4.h)
+add_executable(test_topk_i8
+    tests/test_topk_i8.c
+)
+target_include_directories(test_topk_i8 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_topk_i8 PRIVATE xeno_compile_opts)
+if(XENO_HAS_OPENMP)
+    target_link_libraries(test_topk_i8 PRIVATE OpenMP::OpenMP_C)
+endif()
+add_test(NAME xpv4_topk_i8_exactness COMMAND test_topk_i8)
+
 add_test(
     NAME v6_mcp_xenocc_bridge
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/codegen/mcp_xenocc_bridge.py"
