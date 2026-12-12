@@ -75,7 +75,8 @@ static int build_idx(Idx *ix, const float *K, int n, int d) {
         int8_t *dst = ix->kq + (size_t)t * d_pad;
         for (int j = 0; j < d; j++) {
             int v = (int)lrintf(k[j] / sk);
-            if (v > 127) v = 127; if (v < -127) v = -127;
+            if (v > 127) v = 127;
+            if (v < -127) v = -127;
             dst[j] = (int8_t)v; sa += v < 0 ? -v : v;
         }
         for (int j = d; j < d_pad; j++) dst[j] = 0;
@@ -96,7 +97,8 @@ static void prep_query(QQ *q, const float *Q, int d, int d_pad) {
     int32_t sa = 0;
     for (int j = 0; j < d; j++) {
         int v = (int)lrintf(Q[j] / sq);
-        if (v > 127) v = 127; if (v < -127) v = -127;
+        if (v > 127) v = 127;
+            if (v < -127) v = -127;
         q->qq[j] = (int8_t)v; q->q16[j] = (int16_t)v; sa += v < 0 ? -v : v;
     }
     for (int j = d; j < d_pad; j++) { q->qq[j] = 0; q->q16[j] = 0; }

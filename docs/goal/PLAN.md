@@ -39,6 +39,8 @@ critical engine; the INT8 idea is proven as a validated prototype first.
 - [x] M5 - documented in `docs/OPT_XPV4_FINDINGS.md`, committed
 - [x] M6 - integrated additively into `core/xeno_xpv4.h` (`build_i8` + parallel
       `topk_i8`), exactness 400/400, no regression, committed
+- [x] M7 - XPV4 benchmarks + exactness test wired into CMake/ctest, CHANGELOG
+      updated, documented 1M figure (1.50x), committed
 
 Remaining: M1 finishes on its own (network sweep). Integration speed at small N
 is noise-dominated; the clear win is the 1M prototype (2.30x).

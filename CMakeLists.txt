@@ -268,6 +268,34 @@ if(XENO_BUILD_BENCHMARKS)
     target_link_libraries(bench_hft_fused_tail PRIVATE xeno_compile_opts)
     add_test(NAME v4_hft_fused_tail COMMAND bench_hft_fused_tail)
 
+    # --- XPv4 native CPU benchmark + microbenchmarks ---
+    # bench_xpv4_cpu includes core/xeno_xpv4.h (the header with XENO_XPV4_CHUNK)
+    # and links the xpv4 engine shared library.
+    add_executable(bench_xpv4_cpu
+        benchmarks/bench_xpv4_cpu.c
+    )
+    target_include_directories(bench_xpv4_cpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+    target_link_libraries(bench_xpv4_cpu PRIVATE xeno_xpv4_codex xeno_compile_opts)
+    if(XENO_HAS_OPENMP)
+        target_link_libraries(bench_xpv4_cpu PRIVATE OpenMP::OpenMP_C)
+    endif()
+
+    add_executable(bench_eval_chunk
+        benchmarks/bench_eval_chunk.c
+    )
+    target_include_directories(bench_eval_chunk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+    target_link_libraries(bench_eval_chunk PRIVATE xeno_compile_opts)
+
+    # exits non-zero on an exactness failure, so it doubles as a ctest check
+    add_executable(bench_int8_prefilter
+        benchmarks/bench_int8_prefilter.c
+    )
+    target_link_libraries(bench_int8_prefilter PRIVATE xeno_compile_opts)
+    if(XENO_HAS_OPENMP)
+        target_link_libraries(bench_int8_prefilter PRIVATE OpenMP::OpenMP_C)
+    endif()
+    add_test(NAME xpv4_int8_prefilter_exact COMMAND bench_int8_prefilter)
+
     # --- v5 Next Steps ---
     add_executable(bench_progressive_tiers
         benchmarks/spear/bench_progressive_tiers.c

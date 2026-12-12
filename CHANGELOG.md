@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- XPv4 INT8 pre-filter tier (opt-in): `xeno_xpv4_build_i8` +
+  `xeno_xpv4_topk_i8`, an exact top-k that scans 1-byte/coord keys with a
+  rigorous per-row upper bound and re-ranks survivors on the FP32 keys.
+  400/400 exact vs `xeno_xpv4_topk` (gamma 0/1), 1.50x at N=1M (min over runs),
+  3.56x fewer key bytes. Default memory is unchanged unless the tier is built.
+- `tests/test_topk_i8.c` (exactness) and the XPV4 benchmarks are now CMake
+  targets; `docs/OPT_XPV4_FINDINGS.md` records what was measured, what was
+  rejected (8-wide SIMD, 0.78x) and why 100x is unreachable on isotropic data.
+- `benchmarks/RESULTS_XPV4_NATIVE_MINGW.md`: the native C kernel compiled and
+  measured on this machine (codex_v8 17/17 and unprecedented 4/4 pass; Top-8 is
+  10-15x on clustered data at 99.9 % pruned, but 0.58-1.23x on isotropic).
+
 ## 0.9.1 (2026-12-12)
 
 - Mode `0x08`: 2-bit index into a 4-value full-bf16 palette (73 B / 256
