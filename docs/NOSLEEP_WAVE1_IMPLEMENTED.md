@@ -1,0 +1,11 @@
+# NoSleepAllPerfect Wave 1 — Implemented (Quick Wins 1-10)
+- QW-01: Multi-tier cache (ETag/Last-Modified + localStorage + IndexedDB offline snapshot & 304/403/429 fallback)
+- QW-02: Japanese Cyberpunk Sentinel HUD & character badge (cyan #00f5ff, magenta #ff2a85, amber #ffb800)
+- QW-03: Low-end PC governor (capped DPR, freeze on hidden tab, 3D focus mode H)
+- QW-04: Zero-key public GitHub poller (/users/bahira/events + /users/bahira/repos) with jittered backoff
+- QW-05: 3D event animations (Commit beam, Issue radar beacon, Milestone supernova, PR/release warp)
+- QW-06: Mobile 100dvh layout + collapsible drawers + 1-tap 3D mode
+- QW-07: Screen Wake Lock + procedural Web Audio synthesizer
+- QW-08: URL ?pulse= & postMessage callback receiver
+- QW-09: Built-in Edge-Case Self-Test runner
+- QW-10: Quick JSON snapshot export & task note draft helper
