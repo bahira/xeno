@@ -29,11 +29,12 @@ jobs:
 
       - name: Run (raw logs kept)
         run: |
+          set -o pipefail   # a missing binary must fail the job, not be hidden by tee
           mkdir -p /tmp/bench-results
           export OMP_NUM_THREADS="$(nproc)"
           for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter; do
             echo "=== $t ==="
-            ./build-bench/$t 2>&1 | tee "/tmp/bench-results/$t.txt"
+            ./build-bench/bin/$t 2>&1 | tee "/tmp/bench-results/$t.txt"
           done
 
       - name: Machine fingerprint (comparisons across days need this)
@@ -78,6 +79,7 @@ jobs:
             git checkout -B bench-data origin/bench-data
           else
             git checkout --orphan bench-data
+            git rm -rf --cached . >/dev/null   # keep only runs/ in the index, not the whole repo
           fi
           mkdir -p "runs/${{ github.run_id }}"
           cp -r /tmp/bench-results/* "runs/${{ github.run_id }}/"
