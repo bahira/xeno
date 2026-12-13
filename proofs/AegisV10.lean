@@ -217,6 +217,8 @@ theorem rans_reciprocal_div_exact (F x : Nat) (hF : 0 < F)
     | succ f' => simp [Nat.succ_mul]
   have hr_sum_lt : rem * S + x * (M * F - S) < F * S := by omega
   have h_q1S : (q + 1) * S = q * S + S := by rw [Nat.add_mul, Nat.one_mul]
+  have h_rhs : F * ((q + 1) * S) = F * (q * S) + F * S := by
+    rw [Nat.add_mul, Nat.one_mul]
   have hF_hi : F * (x * M) < F * ((q + 1) * S) := by
     rw [hF_xm, h_rhs]
     exact Nat.add_lt_add_left hr_sum_lt (F * (q * S))
