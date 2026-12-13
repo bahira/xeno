@@ -7,7 +7,7 @@ the compressed data to inference, retrieval and exact-arithmetic kernels.
 It is not a quantization. Decompressed weights are the original ones, so there is no
 perplexity loss to trade against. It does not edit, abliterate or refuse-tune models.
 
-[![CI](https://github.com/bahira/xeno-2765/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-2765/actions/workflows/ci.yml)
+[![CI](https://github.com/bahira/xeno/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/xenocodec.svg)](https://pypi.org/project/xenocodec/)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25120889.svg)](https://doi.org/10.5281/zenodo.25120889)
 
