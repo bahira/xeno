@@ -20,7 +20,7 @@ tags:
 **Codec:** XENO × SuperSpear `v0.9.1` · [github.com/bahira/xeno-2765](https://github.com/bahira/xeno-2765) · [Release v0.9.1](https://github.com/bahira/xeno-2765/releases/tag/v0.9.1)
 
 - **100% lossless (`sha256` & `memcmp == 0` verified per tensor):** NOT a lossy quantization (zero perplexity loss, bit-identical BF16 payload).
-- **Direct streaming load — YES: no `.safetensors` disk unpacking required:** load `.xnt` shards straight into PyTorch / Hugging Face `transformers` memory via `mmap` tensor-by-tensor SIMD decompression (`0 bytes` of extra unpacked `.safetensors` written to SSD).
+- **Direct streaming load — supported:** `.xnt` shards load straight into PyTorch / Hugging Face `transformers` memory via `mmap` and tensor-by-tensor SIMD decompression, with `0 bytes` unpacked to `.safetensors` on disk.
   The loader now decodes **in place** into the destination `torch.bfloat16` tensors (no NumPy staging copy, no 3× full-size copies) — see [Streaming load performance](#streaming-load-performance).
 - **Compressed-RAM CPU compute & `v0.9.1` suite (optional):** the upstream [`xeno-2765`](https://github.com/bahira/xeno-2765) C99/AVX2/AVX-512 engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54%`** live RAM, zero-aware `tANS-11` **`66.40%`** storage, Prompt-Lookup Self-Speculative **`1.85×`** on CPU, `XPv4` 1M–4.19M retrieval, `XENO-OS` lazy VFS, `23/23` CTest + `10/10` CI jobs) supports computing directly from compressed BF16 weights without materializing full uncompressed weight matrices.
 - **Stock GPU engines (`vLLM`, `SGLang`, `Ollama`):** standard third-party GPU engines that do not yet integrate `xeno` natively can either stream-load via `load_xnt_into_model()` or optionally rebuild standard `.safetensors` shards on disk.
