@@ -80,7 +80,7 @@ and Freivalds <code>F<sub>2<sup>61</sup>&minus;1</sub></code> cryptographic veri
   <li><a href="core/cuda/README.md">Standalone CUDA Kernels (<code>core/cuda/</code>)</a><span>6 auditable <code>.cu</code> sources (<code>xeno_xpv4_dp4a.cu</code>, <code>Top7-3Bit</code> v2.1, <code>__dp4a</code> exact, Qwen Top15, H&ouml;lder KV, Wave3D)</span></li>
   <li><a href="benchmarks/RESULTS_TRAIN_C.md">Pure-C Transformer Trainer &amp; Inference (Zero PyTorch)</a><span>Manual backward (<code>gradcheck</code> 920 elems <code>cos=0.999998</code>) + fused AdamW+repack: <code>2,304 tok/s</code> train, <code>223 tok/s</code> gen</span></li>
   <li><a href="docs/research/FRONTIER_ARCHITECTURES_2026.md">2026 Frontier Architectures &amp; Synergies</a><span>NF12 Mode <code>0x06/0x07</code>, DeepSeek mHC, LoopLM/Ouro/LoopMax, SubQ/SSA, Plato&rsquo;s Key &amp; real Qwen2.5-0.5B</span></li>
-  <li><a href="https://github.com/bahira/xeno-2765/releases/tag/v0.9.1">Release v0.9.1</a><span>Full release notes, Codex v8.0 + Scale engines, <code>bench_repro.sh</code>, <code>xenocodec 0.9.0</code> &amp; reproducible one-liners</span></li>
+  <li><a href="https://github.com/bahira/xeno/releases/tag/v0.9.1">Release v0.9.1</a><span>Full release notes, Codex v8.0 + Scale engines, <code>bench_repro.sh</code>, <code>xenocodec 0.9.0</code> &amp; reproducible one-liners</span></li>
 </ul>
 
 <h2>Papers</h2>
@@ -110,13 +110,13 @@ and Freivalds <code>F<sub>2<sup>61</sup>&minus;1</sub></code> cryptographic veri
 
 <h2>Code and tracking</h2>
 <ul class="links">
-  <li><a href="https://github.com/bahira/xeno-2765">GitHub repository</a><span>source, 21 CTest suites, benchmarks</span></li>
+  <li><a href="https://github.com/bahira/xeno">GitHub repository</a><span>source, 21 CTest suites, benchmarks</span></li>
   <li><a href="bench_repro.sh">1-Command CPU Repro Harness (<code>bench_repro.sh</code> / <code>.ps1</code>)</a><span>XPv4 CPU (<b>240&times;</b>), XPv4 <code>mmap</code> (<b>314&times;</b> RAM cut), Vocab Horizon 152K LM-head (<b>4.59&times;</b>, 0 misses) &amp; <code>xeno_py</code> (<b>898.5&times;</b>)</span></li>
   <li><a href="docs/research/PAPERS_PDF_42_JEWELS_AUDIT.md">42-PDF Audit + Unprecedented Scale Engines + Real <code>Qwen2.5</code> Validations</a><span>CTest #21 + Joint <code>K+V</code> Rank, Issue #13 Self-Spec (<b>1.85&times;</b> vs BF16, <code>24/24</code> exact), <code>xenocodec 0.9.0</code> wheel</span></li>
   <li><a href="docs/CPU_OPTIMAL_MASTER_PLAN.md">CPU-Optimal Master Plan</a><span>unified Kaby Lake / AVX2 blueprint across 36 papers &amp; GROUNDED/OMEGA</span></li>
-  <li><a href="https://github.com/bahira/xeno-2765/releases/tag/v0.9.1">Releases</a><span>v0.9.1 release notes &amp; reproducible one-liners</span></li>
-  <li><a href="https://github.com/bahira/xeno-2765/issues">Issues</a><span>2 hardware/elevated-only open issues (#10, #11)</span></li>
-  <li><a href="https://github.com/bahira/xeno-2765/milestones">Milestones</a><span>M8 Integration &amp; Reproducibility closed &middot; open v0.5 hardware items</span></li>
+  <li><a href="https://github.com/bahira/xeno/releases/tag/v0.9.1">Releases</a><span>v0.9.1 release notes &amp; reproducible one-liners</span></li>
+  <li><a href="https://github.com/bahira/xeno/issues">Issues</a><span>2 hardware/elevated-only open issues (#10, #11)</span></li>
+  <li><a href="https://github.com/bahira/xeno/milestones">Milestones</a><span>M8 Integration &amp; Reproducibility closed &middot; open v0.5 hardware items</span></li>
   <li><a href="README.md">README</a><span>direct use cases, full numbers table &amp; public-corpus shootout</span></li>
 </ul>
 
