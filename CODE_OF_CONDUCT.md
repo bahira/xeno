@@ -62,7 +62,7 @@ Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the maintainer, Romain Abdel-Aal ([@bahira](https://github.com/bahira)
 on GitHub):
 
-- by opening an issue at <https://github.com/bahira/xeno-2765/issues> when the
+- by opening an issue at <https://github.com/bahira/xeno/issues> when the
   report is not sensitive, or
 - by contacting the maintainer privately through GitHub when the report must
   stay confidential.
