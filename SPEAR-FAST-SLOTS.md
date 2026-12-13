@@ -185,9 +185,9 @@ fused C AVX2+FMA kernels (`gcc -O3 -mavx2 -mfma -Wall -Wextra`), benchmarked aga
 | `temp_softmax.fast` | 46.16 | **1.29** | **35.87x** | 4.363e-2 | 6.386e-2 |
 | `logsumexp2.fast` | 179.01 | **1.12** | **159.47x** | 2.023e-1 | 6.230e-1 |
 
-Cross-repo bridge checks run in the same session (`superspear` <-> `XENO-2765`):
+Cross-repo bridge checks run in the same session (`superspear` <-> `XENO`):
 - `superspear/scripts/xpv4-index-demo.mjs`: 90 real SPEAR formulas (`SCORE_EXACT=true`, rank 1 at 5% noise); 65,536 clustered mutants -> **65.0x fewer dot products** (`1,008 / 65,536`, `63 / 4,096` chunks) at 5% and 10% noise, `SCORE_EXACT=true`.
-- `superspear/scripts/xeno-ledger.mjs`: 91/91 ledger JSON files bit-exact round-trip (`sha256` verified) with `XENO-2765/bin/xeno.exe`: `2,953,233 B -> 114,483 B` (**3.88%**) vs `deflate -9` `135,578 B` (4.59%) -> **1.18x smaller than deflate-9**.
+- `superspear/scripts/xeno-ledger.mjs`: 91/91 ledger JSON files bit-exact round-trip (`sha256` verified) with `XENO/bin/xeno.exe`: `2,953,233 B -> 114,483 B` (**3.88%**) vs `deflate -9` `135,578 B` (4.59%) -> **1.18x smaller than deflate-9**.
 
 Takeaway: rational `.fast` forms (`sigmoid.fast`, `temp_softmax.fast`) and branchless `silu.pw8`
 offer the best accuracy/speed operating points in fused C/AVX2 (11x-65x faster than scalar `libm`

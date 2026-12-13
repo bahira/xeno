@@ -1,7 +1,7 @@
-# XENO-2765 reproducible Linux build (CMake + CTest + CPU benchmarks).
-# Build: docker build -t xeno-2765 .
-# Run:   docker run --rm xeno-2765            # CPU benchmark harness
-#        docker run --rm xeno-2765 ctest --test-dir build --output-on-failure
+# XENO reproducible Linux build (CMake + CTest + CPU benchmarks).
+# Build: docker build -t xeno .
+# Run:   docker run --rm xeno            # CPU benchmark harness
+#        docker run --rm xeno ctest --test-dir build --output-on-failure
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

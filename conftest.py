@@ -1,4 +1,4 @@
-"""pytest bootstrap for the xeno-2765 repo.
+"""pytest bootstrap for the xeno repo.
 
 Why this file exists
 --------------------

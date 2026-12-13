@@ -4,8 +4,8 @@ title: "XENO: lossless BF16 compression and compressed-RAM inference"
 type: software
 license: MIT
 doi: 10.5281/zenodo.25122211
-repository-code: "https://github.com/bahira/xeno-2765"
-url: "https://bahira.github.io/xeno-2765/"
+repository-code: "https://github.com/bahira/xeno"
+url: "https://bahira.github.io/xeno/"
 authors:
   - family-names: "Abdel-Aal"
     given-names: "Romain"

@@ -1,11 +1,11 @@
 {
-  "name": "xeno-2765",
+  "name": "xeno",
   "owner": "bahira",
   "visibility": "public",
   "role": "Bit-exact lossless BF16 compression (Top7-3Bit, NF12, Zero-Aware tANS-11), fused GEMV & SuperSpear SIMD kernels",
   "test_cmd": "pytest -q",
   "public_urls": {
-    "github_pages": "https://bahira.github.io/xeno-2765/",
+    "github_pages": "https://bahira.github.io/xeno/",
     "huggingface": "https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO"
   },
   "key_files": ["pyproject.toml", "core/bf16/", "core/exact/", ".github/workflows/bridge-callback.yml"]

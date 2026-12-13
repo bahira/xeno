@@ -1,4 +1,4 @@
-# XENO-2765 - 1-command reproducible CPU-only benchmark harness (Windows)
+# XENO - 1-command reproducible CPU-only benchmark harness (Windows)
 #   powershell -ExecutionPolicy Bypass -File bench_repro.ps1 [-Rebuild] [-Verbose]
 # Compiles missing binaries (gcc required), runs 4 verification suites, prints a summary.
 param([switch]$Rebuild, [switch]$ShowLogs)
@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $logDir | Out-Null
 $total = [Diagnostics.Stopwatch]::StartNew()
 
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
-Write-Host "XENO-2765 reproducible benchmark | CPU: $cpu | CPU-only, no GPU" -ForegroundColor Cyan
+Write-Host "XENO reproducible benchmark | CPU: $cpu | CPU-only, no GPU" -ForegroundColor Cyan
 
 $benches = @(
   @{ Name='XPv4 CPU (in-RAM)';   Src='benchmarks/bench_xpv4_cpu.c';      Exe='bin/bench_xpv4_cpu.exe' },
@@ -78,7 +78,7 @@ if (-not $dllOk) {
 
 $total.Stop()
 Write-Host ""
-Write-Host "================ XENO-2765 VERIFIED SUMMARY ================" -ForegroundColor Cyan
+Write-Host "================ XENO VERIFIED SUMMARY ================" -ForegroundColor Cyan
 $results | Format-Table Suite, Status, Misses, Time, Headline -AutoSize | Out-Host
 $bad = @($results | Where-Object { $_.Status -ne 'PASS' }).Count
 Write-Host ("Total wall time: {0:N1}s | logs: {1}" -f $total.Elapsed.TotalSeconds, $logDir)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# XENO-2765 - 1-command reproducible CPU-only benchmark harness (Linux/macOS/WSL/MSYS)
+# XENO - 1-command reproducible CPU-only benchmark harness (Linux/macOS/WSL/MSYS)
 #   bash bench_repro.sh [--rebuild] [--logs]
 cd "$(dirname "$0")" || exit 1
 REBUILD=0; LOGS=0
@@ -12,7 +12,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXT=".exe";; esac
 case "$(gcc -dumpmachine 2>/dev/null)" in *mingw*|*msys*|*windows*|*w64*) EXT=".exe";; esac
 CPU=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs)
 [ -z "$CPU" ] && CPU=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
-echo "XENO-2765 reproducible benchmark | CPU: ${CPU:-unknown} | CPU-only, no GPU"
+echo "XENO reproducible benchmark | CPU: ${CPU:-unknown} | CPU-only, no GPU"
 START=$(date +%s)
 BAD=0; ROWS=""
 
@@ -77,7 +77,7 @@ else
 fi
 
 echo
-echo "================ XENO-2765 VERIFIED SUMMARY ================"
+echo "================ XENO VERIFIED SUMMARY ================"
 printf '%-26s %-6s %-7s %-7s %s\n' Suite Status Misses Time Headline
 printf '%s' "$ROWS"
 echo "Total wall time: $(( $(date +%s) - START ))s | logs: $LOGDIR"

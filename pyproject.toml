@@ -26,9 +26,9 @@ classifiers = [
 dependencies = ["torch>=2.1"]
 
 [project.urls]
-Homepage = "https://bahira.github.io/xeno-2765/"
-Repository = "https://github.com/bahira/xeno-2765"
-Issues = "https://github.com/bahira/xeno-2765/issues"
+Homepage = "https://bahira.github.io/xeno/"
+Repository = "https://github.com/bahira/xeno"
+Issues = "https://github.com/bahira/xeno/issues"
 
 [project.scripts]
 xeno = "xenocodec.cli:main"
