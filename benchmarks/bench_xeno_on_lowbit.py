@@ -7,6 +7,8 @@ nn.Linear weight matrix and builds four representations per matrix:
   (b) 4-bit symmetric per-row, dequantized -> XENO ratio vs raw BF16
   (c) 2-bit symmetric per-row, dequantized -> XENO ratio vs raw BF16
   (d) the raw quantized codes (int8)       -> XENO size vs plain bit-packing
+      plus (d') the bit-packed codes reinterpreted as uint16, to test fairly
+      whether XENO can beat packing at all.
 
 Quantizer definitions (exact, so the numbers are reproducible):
   4-bit: s = absmax_row / 8 ; q = clip(rint(w/s), -8, 7) ; dequant = q*s
@@ -21,7 +23,6 @@ n*2/8 (2-bit) bytes.
 This measures COMPRESSION ONLY. It makes no accuracy / perplexity claim.
 """
 import time
-from pathlib import Path
 
 import numpy as np
 import xeno_py.xeno_py as xp
@@ -32,8 +33,8 @@ L2 = np.array([-1.5, -0.5, 0.5, 1.5], dtype=np.float32)
 
 
 def to_bf16(w):
-    """2-D float32 numpy weight -> uint16 BF16 array (C-contiguous)."""
-    a = np.ascontiguousarray(w, dtype=np.float32)
+    """2-D float32 numpy weight -> flat uint16 BF16 array (codec needs 1-D input)."""
+    a = np.ascontiguousarray(w, dtype=np.float32).ravel()
     return xp.bf16.f32_to_bf16(a)
 
 
@@ -56,10 +57,27 @@ def quant2(w):
     """Per-row symmetric 2-bit with levels [-1.5,-0.5,0.5,1.5]. Returns (dequant_f32, codes_uint8 0..3)."""
     absmax = np.abs(w).max(axis=1, keepdims=True)
     s = np.where(absmax > 0, absmax / 1.5, 1.0).astype(np.float32)
-    # levels are spaced by 1.0 => nearest index = round(x + 1.5) clipped to [0,3]
-    idx = np.clip(np.rint(w / s + 1.5), 0, 3).astype(np.uint8)
+    # exact nearest level (argmin over the 4 levels): ties go to the lower level
+    idx = np.argmin(np.abs((w / s)[..., None] - L2), axis=-1).astype(np.uint8)
     deq = L2[idx] * (absmax / 1.5)  # true scale: zero rows -> 0
     return deq, idx
+
+
+def pack_codes(c, bits):
+    """Bit-pack a uint8 code array (values 0..2**bits-1) MSB-first into bytes,
+    pad to an even length, and reinterpret as uint16 (the codec's input unit)."""
+    c = c.ravel()
+    if bits == 4:
+        if c.size % 2:
+            c = np.append(c, 0)
+        packed = ((c[0::2] << 4) | c[1::2]).astype(np.uint8)
+    else:  # 2-bit
+        if c.size % 4:
+            c = np.append(c, np.zeros(4 - c.size % 4, dtype=c.dtype))
+        packed = ((c[0::4] << 6) | (c[1::4] << 4) | (c[2::4] << 2) | c[3::4]).astype(np.uint8)
+    if packed.size % 2:
+        packed = np.append(packed, 0)
+    return packed.view(np.uint16), packed.size
 
 
 def main():
@@ -80,8 +98,8 @@ def main():
         n=0,
         raw_bf16=0,          # n * 2  (raw BF16 bytes for a/b/c)
         xeno_a=0, xeno_b=0, xeno_c=0,
-        code4_xeno=0, code4_u16=0, code4_theory=0,
-        code2_xeno=0, code2_u16=0, code2_theory=0,
+        code4_xeno=0, code4_u16=0, code4_theory=0, code4_packed=0, code4_packed_bytes=0,
+        code2_xeno=0, code2_u16=0, code2_theory=0, code2_packed=0, code2_packed_bytes=0,
     )
     checked = False
 
@@ -97,13 +115,18 @@ def main():
         b = to_bf16(d4)
         c = to_bf16(d2)
 
-        c4u, c2u = c4.astype(np.uint16), c2.astype(np.uint16)
+        c4u, c2u = c4.astype(np.uint16).ravel(), c2.astype(np.uint16).ravel()
         sb, pb, ob = xeno_bytes(a)
         s4w, p4w, o4w = xeno_bytes(b)
         s2w, p2w, o2w = xeno_bytes(c)
         # code streams fed to the BF16 codec as uint16 (values 0..15 / 0..3)
         s4c, p4c, o4c = xeno_bytes(c4u)
         s2c, p2c, o2c = xeno_bytes(c2u)
+        # fairer test: bit-packed codes reinterpreted as uint16 (can XENO beat packing?)
+        pk4, nb4 = pack_codes(c4, 4)
+        pk2, nb2 = pack_codes(c2, 2)
+        s4p, _, _ = xeno_bytes(pk4)
+        s2p, _, _ = xeno_bytes(pk2)
 
         n = a.size
         acc["n"] += n
@@ -114,9 +137,13 @@ def main():
         acc["code4_xeno"] += s4c
         acc["code4_u16"] += c4.size * 2
         acc["code4_theory"] += c4.size // 2
+        acc["code4_packed"] += s4p
+        acc["code4_packed_bytes"] += nb4
         acc["code2_xeno"] += s2c
         acc["code2_u16"] += c2.size * 2
         acc["code2_theory"] += c2.size // 4
+        acc["code2_packed"] += s2p
+        acc["code2_packed_bytes"] += nb2
 
         if not checked:
             # one-time honesty check: every representation must round-trip losslessly
@@ -151,6 +178,10 @@ def main():
     print(f"    {'':<34} {acc['code4_xeno']/MIB:9.2f} MiB  vs uint16 code stream {acc['code4_u16']/MIB:9.2f} MiB  ratio {acc['code4_xeno']/acc['code4_u16']:6.3f}")
     row("(d) 2-bit codes (int8 0..3)", acc["code2_xeno"], acc["code2_theory"], "2-bit bit-pack")
     print(f"    {'':<34} {acc['code2_xeno']/MIB:9.2f} MiB  vs uint16 code stream {acc['code2_u16']/MIB:9.2f} MiB  ratio {acc['code2_xeno']/acc['code2_u16']:6.3f}")
+
+    print("\n== XENO on ALREADY bit-packed codes (fair 'can it beat packing' test) ==")
+    row("(d') 4-bit packed -> XENO", acc["code4_packed"], acc["code4_packed_bytes"], "packed 4-bit")
+    row("(d') 2-bit packed -> XENO", acc["code2_packed"], acc["code2_packed_bytes"], "packed 2-bit")
 
 
 if __name__ == "__main__":
