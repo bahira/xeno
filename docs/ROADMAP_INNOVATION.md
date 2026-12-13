@@ -12,7 +12,7 @@ with the reason).
 | Intel Haswell: AVX2/FMA, **no AVX-512** | AVX-512 VNNI kernels can be compiled/CI-checked, never run here |
 | **No GPU** (Intel iGPU only) | all CUDA work is unverifiable locally; T4 notebooks are syntax-validated only |
 | ~2 physical cores, shared noisy host | effects under ~10% on the full path are not measurable; use min over runs |
-| No lean/lake installed (elan attempt still pending) | Lean proofs are written, not type-checked |
+| No lean/lake installed (elan attempt still pending) | Lean 4.36.0 installed on 2026-12-13 (`~/.elan`); proofs can now be type-checked |
 | HF access + gated models | only models already cached can be loaded (Qwen2.5-0.5B*) |
 
 ## Top 10 - entry blockers
@@ -71,7 +71,7 @@ with the reason).
 | 40 | Weight signing + supply chain (sigstore / minisign) | NOT DONE |
 | 41 | libFuzzer fuzzing of the codec | NOT DONE |
 | 42 | Differential tests vs the Python reference decoder | PARTIAL (bit-exact checks exist) |
-| 43 | Lean proof of the decoder roundtrip (`Init`-only) | NOT DONE (Lean not installed) |
+| 43 | Lean proof of the decoder roundtrip (`Init`-only) | PARTIAL (Lean 4.36 installed 2026-12-13; the Aegis V10 proof did NOT compile as pasted - 5 errors - corrected version being type-checked) |
 | 44 | CI benchmarks with regression budgets | NOT DONE |
 | 45 | Model-card generator from measurements | NOT DONE |
 | 46 | Static docs site | NOT DONE |
