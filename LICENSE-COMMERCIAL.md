@@ -1,4 +1,4 @@
-# Commercial License — XENO-2765
+# Commercial License — XENO
 
 Dual-licensed: Open Source (AGPLv3) or Commercial License for proprietary/enterprise production.
 - Express BF16/AVX2 Audit: 99 EUR
