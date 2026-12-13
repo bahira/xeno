@@ -71,7 +71,7 @@ with the reason).
 | 40 | Weight signing + supply chain (sigstore / minisign) | NOT DONE |
 | 41 | libFuzzer fuzzing of the codec | NOT DONE |
 | 42 | Differential tests vs the Python reference decoder | PARTIAL (bit-exact checks exist) |
-| 43 | Lean proof of the decoder roundtrip (`Init`-only) | PARTIAL (Lean 4.36 installed 2026-12-13; the Aegis V10 proof did NOT compile as pasted - 5 errors - corrected version being type-checked) |
+| 43 | Lean proof of the decoder roundtrip (`Init`-only) | DONE (`proofs/AegisV10.lean`: slack, AABB-L2, obstacle, nulling, 1T==8T fold, Mersenne 2^61-1 and the 48-bit rANS reciprocal division all type-checked in CI by `lean.yml`, Lean v4.36.0) |
 | 44 | CI benchmarks with regression budgets | NOT DONE |
 | 45 | Model-card generator from measurements | NOT DONE |
 | 46 | Static docs site | NOT DONE |
