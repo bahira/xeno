@@ -82,3 +82,6 @@ xeno_py/dist/
 xeno-lang/
 dist/
 build-mingw/
+
+# benchmark run logs (noisy, regenerated)
+*_run.log
