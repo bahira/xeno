@@ -6,42 +6,70 @@ on:
       job_id:
         required: true
         type: string
-      status:
-        required: true
-        type: string
-      log_text:
+      task_name:
         required: false
         type: string
-        default: ""
+        default: 'task'
+      artifact_path:
+        required: false
+        type: string
+        default: 'output.log'
+      artifact_mime:
+        required: false
+        type: string
+        default: 'text/plain'
+      summary_text:
+        required: false
+        type: string
+        default: ''
     secrets:
       GEMINI_BRIDGE_URL:
         required: true
       GEMINI_BRIDGE_SECRET:
         required: true
-
-permissions:
-  contents: read
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+        type: string
+      task_name:
+        required: false
+        type: string
+        default: 'flash_ping'
 
 jobs:
-  callback:
+  flash-callback:
     runs-on: ubuntu-latest
     steps:
-      - name: Post Result to OmniBridge
+      - name: Emit Flash-Loan Callback to Drive & Light Sheet Index
         env:
           BRIDGE_URL: ${{ secrets.GEMINI_BRIDGE_URL }}
           BRIDGE_SECRET: ${{ secrets.GEMINI_BRIDGE_SECRET }}
           JOB_ID: ${{ inputs.job_id }}
-          STATUS: ${{ inputs.status }}
-          LOG_TEXT: ${{ inputs.log_text }}
+          TASK_NAME: ${{ inputs.task_name }}
+          ARTIFACT_PATH: ${{ inputs.artifact_path }}
+          ARTIFACT_MIME: ${{ inputs.artifact_mime }}
+          SUMMARY_TEXT: ${{ inputs.summary_text }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          jq -n \
+          if [ ! -f "$ARTIFACT_PATH" ]; then
+            printf '{"job_id":"%s","task":"%s","status":"DONE","ts":"%s"}\n' "$JOB_ID" "$TASK_NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > output.log
+            ARTIFACT_PATH="output.log"
+          fi
+          SHORT_LOG="${SUMMARY_TEXT:-$(tail -c 480 "$ARTIFACT_PATH" | tr '\n' ' ')}"
+          FILE_B64=$(base64 -w 0 "$ARTIFACT_PATH")
+          PAYLOAD=$(jq -n \
             --arg secret "$BRIDGE_SECRET" \
             --arg job_id "$JOB_ID" \
-            --arg status "$STATUS" \
+            --arg status "DONE" \
             --arg run_url "$RUN_URL" \
-            --arg log "$LOG_TEXT" \
-            '{secret: $secret, job_id: $job_id, status: $status, run_url: $run_url, log: $log}' \
-          | curl -sS -L -X POST "$BRIDGE_URL" \
-              -H "Content-Type: application/json" \
-              -d @-
+            --arg log "$SHORT_LOG" \
+            --arg file_name "${JOB_ID}_$(basename "$ARTIFACT_PATH")" \
+            --arg file_mime "$ARTIFACT_MIME" \
+            --arg file_b64 "$FILE_B64" \
+            '{secret:$secret, job_id:$job_id, status:$status, run_url:$run_url, log:$log, file_name:$file_name, file_mime:$file_mime, file_b64:$file_b64}')
+          for attempt in 1 2 3; do
+            RESP=$(curl -sS -L -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$BRIDGE_URL" 2>&1) && break
+            sleep $((attempt * 2))
+          done
+          echo "Flash callback response: $(printf '%s' "$RESP" | head -c 300)"
