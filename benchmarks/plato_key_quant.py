@@ -54,7 +54,7 @@ def quant_levels(bits: int, absmax: torch.Tensor) -> torch.Tensor:
     """
     n = 2 ** bits
     k = torch.arange(n, dtype=absmax.dtype, device=absmax.device)
-    return absmax[..., None] * (2 * k + 1 - n) / (n - 1)
+    return absmax * (2 * k + 1 - n) / (n - 1)   # [out, 1] * [n] -> [out, n]
 
 
 @torch.no_grad()
