@@ -178,6 +178,7 @@ theorem rans_reciprocal_div_exact (F x : Nat) (hF : 0 < F)
   have hMF_ge : S ≤ M * F := by
     have h := Nat.div_add_mod (S + F - 1) F
     rw [hM] at h
+    rw [Nat.mul_comm F M] at h   -- omega does not know commutativity
     have hmod := Nat.mod_lt (S + F - 1) hF
     omega
   have hr : M * F = S + (M * F - S) := (Nat.add_sub_of_le hMF_ge).symm
@@ -188,6 +189,7 @@ theorem rans_reciprocal_div_exact (F x : Nat) (hF : 0 < F)
   have hx_eq : x = q * F + rem := by
     have := Nat.div_add_mod x F
     rw [hq, hrem] at this
+    rw [Nat.mul_comm q F]   -- omega does not know commutativity
     omega
   have hrem_lt : rem < F := by
     rw [← hrem]; exact Nat.mod_lt x hF
@@ -199,13 +201,14 @@ theorem rans_reciprocal_div_exact (F x : Nat) (hF : 0 < F)
       _ = x * M := by rw [← hx_eq]
   have hF_xm : F * (x * M) = F * (q * S) + (rem * S + x * (M * F - S)) := by
     calc F * (x * M) = x * (M * F) := by rw [Nat.mul_comm F (x * M), Nat.mul_assoc]
-      _ = x * (S + (M * F - S)) := by rw [hr]
+      _ = x * (S + (M * F - S)) := congrArg (fun t => x * t) hr
       _ = x * S + x * (M * F - S) := Nat.mul_add x S (M * F - S)
       _ = (q * F + rem) * S + x * (M * F - S) := by rw [hx_eq]
       _ = q * F * S + rem * S + x * (M * F - S) := by rw [Nat.add_mul]
       _ = F * (q * S) + (rem * S + x * (M * F - S)) := by
-        rw [Nat.add_assoc, Nat.mul_assoc q F S, Nat.mul_comm q (F * S), ← Nat.mul_assoc F q S,
-            Nat.mul_comm (F * q) S, Nat.mul_assoc F q S]
+        have hk : q * F * S = F * (q * S) := by
+          rw [Nat.mul_assoc, Nat.mul_comm F S, ← Nat.mul_assoc, Nat.mul_comm]
+        rw [hk, Nat.add_assoc]
   have hrem_le : rem ≤ F - 1 := by omega
   have hremS_le : rem * S ≤ (F - 1) * S := Nat.mul_le_mul_right S hrem_le
   have hFS : (F - 1) * S + S = F * S := by
@@ -214,13 +217,14 @@ theorem rans_reciprocal_div_exact (F x : Nat) (hF : 0 < F)
     | succ f' => simp [Nat.succ_mul]
   have hr_sum_lt : rem * S + x * (M * F - S) < F * S := by omega
   have h_q1S : (q + 1) * S = q * S + S := by rw [Nat.add_mul, Nat.one_mul]
-  have hF_hi : F * (x * M) < F * ((q + 1) * S) := by omega
+  have hF_hi : F * (x * M) < F * ((q + 1) * S) := by
+    rw [hF_xm, h_rhs]
+    exact Nat.add_lt_add_left hr_sum_lt (F * (q * S))
   have hhi : x * M < (q + 1) * S :=
     (Nat.mul_lt_mul_left hF).mp hF_hi
   have hrem_xM : x * M - q * S < S := by omega
   have h_decomp : x * M = S * q + (x * M - q * S) := by
     rw [Nat.mul_comm S q]; omega
   rw [h_decomp, Nat.mul_add_div hS_pos, Nat.div_eq_of_lt hrem_xM, Nat.add_zero]
-  exact hq
 
 end XenoAegis
