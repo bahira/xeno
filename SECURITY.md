@@ -16,7 +16,7 @@ not patched. Check `pyproject.toml` / `CHANGELOG.md` for the current version.
 ## Reporting a vulnerability
 
 **Preferred:** open a private security advisory at
-<https://github.com/bahira/xeno-2765/security/advisories/new>.
+<https://github.com/bahira/xeno/security/advisories/new>.
 
 Please do **not** open a public issue for a vulnerability before a fix is
 available. Include:
