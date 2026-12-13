@@ -48,7 +48,7 @@ with the reason).
 | 22 | Exact floating-free oracle in tests (Freivalds F_{2^61-1}) | DONE in `xeno-u`; PARTIAL in xeno-2765 |
 | 23 | Vocab Horizon as a standalone package (4.59x measured) | PARTIAL (engine only) |
 | 24 | WebAssembly decoder (browser demo) | NOT DONE |
-| 25 | Multi-platform wheels with prebuilt native code | PARTIAL (`publish-pypi.yml` exists; coverage unverified) |
+| 25 | Multi-platform wheels with prebuilt native code | PARTIAL (`publish-pypi.yml` builds wheels on `ubuntu-latest` only - no Windows/macOS/arm64 wheel; the Windows native build is verified locally) |
 
 ## 26-50 - depth and ecosystem
 
