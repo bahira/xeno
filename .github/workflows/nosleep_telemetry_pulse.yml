@@ -1,0 +1,55 @@
+name: NoSleepAllPerfect Telemetry Pulse
+
+on:
+  push:
+  issues:
+    types: [opened, edited, closed, reopened]
+  milestone:
+    types: [created, closed, opened, edited]
+  pull_request:
+    types: [opened, closed, synchronize]
+  release:
+    types: [published, created]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Bridge Job ID'
+        required: false
+        default: 'PULSE'
+
+concurrency:
+  group: nosleep-pulse-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  emit-telemetry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Emit Event Pulse to Omni-Bridge
+        env:
+          BRIDGE_URL: ${{ secrets.GEMINI_BRIDGE_URL }}
+          BRIDGE_SECRET: ${{ secrets.GEMINI_BRIDGE_SECRET }}
+        run: |
+          python3 - << 'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+          event = os.environ.get('GITHUB_EVENT_NAME', 'push')
+          repo = os.environ.get('GITHUB_REPOSITORY', 'bahira/xeno-2765')
+          sha = os.environ.get('GITHUB_SHA', '')[:7]
+          ref = os.environ.get('GITHUB_REF_NAME', 'main')
+          actor = os.environ.get('GITHUB_ACTOR', 'bahira')
+          ts = datetime.now(timezone.utc).isoformat()
+          pulse = {'ts': ts, 'event': event, 'repo': repo, 'sha': sha, 'ref': ref, 'actor': actor, 'source': 'github_actions_webhook'}
+          print('NOSLEEP_PULSE|' + json.dumps(pulse))
+          url = os.environ.get('BRIDGE_URL', '')
+          secret = os.environ.get('BRIDGE_SECRET', '')
+          if url and secret:
+              payload = json.dumps({'secret': secret, 'job_id': os.environ.get('INPUT_JOB_ID', 'LIVE-PULSE'), 'status': 'DONE', 'output': json.dumps(pulse)}).encode()
+              req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      print('Bridge callback HTTP:', r.status)
+              except Exception as e:
+                  print('Bridge callback warning:', e)
+          PY
