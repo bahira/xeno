@@ -17,12 +17,12 @@ tags:
 
 **Author:** Romain Abdel-Aal · **Date:** December 2026
 **Base model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0, Qwen team)
-**Codec:** XENO × SuperSpear `v0.9.1` · [github.com/bahira/xeno-2765](https://github.com/bahira/xeno-2765) · [Release v0.9.1](https://github.com/bahira/xeno-2765/releases/tag/v0.9.1)
+**Codec:** XENO × SuperSpear `v0.9.1` · [github.com/bahira/xeno](https://github.com/bahira/xeno) · [Release v0.9.1](https://github.com/bahira/xeno/releases/tag/v0.9.1)
 
 - **100% lossless (`sha256` & `memcmp == 0` verified per tensor):** NOT a lossy quantization (zero perplexity loss, bit-identical BF16 payload).
 - **Direct streaming load — supported:** `.xnt` shards load straight into PyTorch / Hugging Face `transformers` memory via `mmap` and tensor-by-tensor SIMD decompression, with `0 bytes` unpacked to `.safetensors` on disk.
   The loader now decodes **in place** into the destination `torch.bfloat16` tensors (no NumPy staging copy, no 3× full-size copies) — see [Streaming load performance](#streaming-load-performance).
-- **Compressed-RAM CPU compute & `v0.9.1` suite (optional):** the upstream [`xeno-2765`](https://github.com/bahira/xeno-2765) C99/AVX2/AVX-512 engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54%`** live RAM, zero-aware `tANS-11` **`66.40%`** storage, Prompt-Lookup Self-Speculative **`1.85×`** on CPU, `XPv4` 1M–4.19M retrieval, `XENO-OS` lazy VFS, `23/23` CTest + `10/10` CI jobs) supports computing directly from compressed BF16 weights without materializing full uncompressed weight matrices.
+- **Compressed-RAM CPU compute & `v0.9.1` suite (optional):** the upstream [`xeno`](https://github.com/bahira/xeno) C99/AVX2/AVX-512 engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54%`** live RAM, zero-aware `tANS-11` **`66.40%`** storage, Prompt-Lookup Self-Speculative **`1.85×`** on CPU, `XPv4` 1M–4.19M retrieval, `XENO-OS` lazy VFS, `23/23` CTest + `10/10` CI jobs) supports computing directly from compressed BF16 weights without materializing full uncompressed weight matrices.
 - **Stock GPU engines (`vLLM`, `SGLang`, `Ollama`):** standard third-party GPU engines that do not yet integrate `xeno` natively can either stream-load via `load_xnt_into_model()` or optionally rebuild standard `.safetensors` shards on disk.
 
 ## Abstract
@@ -53,7 +53,7 @@ and report.
 - **Lossless:** `sha256` recorded per tensor and checked at pack time; `load_xnt_into_model(..., verify=True)` re-checks any shard on load.
 - **Zero-disk loading:** shard-by-shard `mmap` + SIMD decode into RAM/VRAM.
 - **Portable Arm64 path:** the codec now has a scalar fallback for Arm64 hosts (DGX Spark / Grace): same bytes, bit-exact, slower than the AVX2 kernels. AVX2 is used automatically on x86_64.
-- **Compressed-RAM CPU compute (optional):** the upstream `xeno-2765` engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54 %`** live RAM, zero-aware `tANS-11` **`66.40 %`** storage, `XPv4`, `XENO-OS` lazy VFS, `23/23` CTest + `10/10` CI jobs) can compute from compressed BF16 weights without materializing full matrices.
+- **Compressed-RAM CPU compute (optional):** the upstream `xeno` engine (`XenoV3Linear` `Mode 0x07` **`72.47–72.54 %`** live RAM, zero-aware `tANS-11` **`66.40 %`** storage, `XPv4`, `XENO-OS` lazy VFS, `23/23` CTest + `10/10` CI jobs) can compute from compressed BF16 weights without materializing full matrices.
 - **Stock GPU engines (`vLLM`, `SGLang`, `Ollama`):** stream-load via `load_xnt_into_model()`, or rebuild standard shards on disk (§7).
 
 ## 2. Quick start on your GPU
@@ -121,7 +121,7 @@ overhead ≈ 12 % of the legacy time.
 > **0.35 vs 0.16 GB/s per core**, `memcmp == 0`, +0.06 pt of ratio. The table above
 > was measured on the previous format, so the `0.152 GB/s` line no longer describes
 > what `pack` produces today; reproduction and negative results in
-> [`benchmarks/RESULTS_V7E_MULTISTREAM.md`](https://github.com/bahira/xeno-2765/blob/main/benchmarks/RESULTS_V7E_MULTISTREAM.md).
+> [`benchmarks/RESULTS_V7E_MULTISTREAM.md`](https://github.com/bahira/xeno/blob/main/benchmarks/RESULTS_V7E_MULTISTREAM.md).
 
 **Threading rule:** `xeno_decompress_bf16_best` already contains
 `#pragma omp parallel for` over the 16 384-element blocks. When the codec is
@@ -154,7 +154,7 @@ The loader reduces *disk* footprint to 75.38 GB; it does not shrink the weights 
 
 This release is meant to be **replicated on hardware we do not own**. If you have a GPU,
 please try it and open a **Discussion** on this page (or an issue on
-[github.com/bahira/xeno-2765](https://github.com/bahira/xeno-2765/issues)) with:
+[github.com/bahira/xeno](https://github.com/bahira/xeno/issues)) with:
 
 ```
 GPU / VRAM:
@@ -237,5 +237,5 @@ que l'AR (0 % d'acceptation) — documenté comme contrôle négatif, pas comme 
 ## 11. Attribution and links
 
 - **Base model weights and tokenizer:** the Qwen team (`Qwen/Qwen4-35B-A3B`, Apache-2.0). See `LICENSE`.
-- **XENO × SuperSpear engine, C99/AVX2 kernels and benchmarks:** [github.com/bahira/xeno-2765](https://github.com/bahira/xeno-2765)
+- **XENO × SuperSpear engine, C99/AVX2 kernels and benchmarks:** [github.com/bahira/xeno](https://github.com/bahira/xeno)
 - **Support:** [ko-fi.com/bahira](https://ko-fi.com/bahira)
