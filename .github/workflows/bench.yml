@@ -1,0 +1,93 @@
+name: Benchmarks
+
+# Stable, free benchmark stats: runs on a clean GitHub runner instead of a
+# noisy laptop, keeps the raw logs, and pushes them to the `bench-data` branch
+# (never to main, so it cannot conflict with normal work or retrigger CI).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"   # every Monday 03:00 UTC
+
+permissions:
+  contents: write
+
+concurrency:
+  group: benches
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the benchmark targets
+        run: |
+          cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-bench --parallel "$(nproc)" --target bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter
+
+      - name: Run (raw logs kept)
+        run: |
+          mkdir -p /tmp/bench-results
+          export OMP_NUM_THREADS="$(nproc)"
+          for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter; do
+            echo "=== $t ==="
+            ./build-bench/$t 2>&1 | tee "/tmp/bench-results/$t.txt"
+          done
+
+      - name: Machine fingerprint (comparisons across days need this)
+        run: |
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${{ runner.name }} / ${{ runner.os }}"
+            echo "nproc: $(nproc)"
+            echo "OMP_NUM_THREADS: $(nproc)"
+            echo "--- lscpu ---"
+            lscpu
+            echo "--- gcc ---"
+            gcc --version
+            echo "--- cmake ---"
+            cmake --version
+          } > /tmp/bench-results/machine.txt
+          cat /tmp/bench-results/machine.txt
+
+      - name: Job summary
+        run: |
+          {
+            echo "## Bench run ${{ github.run_id }}"
+            echo '```'
+            cat /tmp/bench-results/machine.txt | grep -E 'commit|date|runner|nproc|Model name|MHz'
+            echo '```'
+            for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter; do
+              echo "### $t"
+              echo '```'
+              tail -n 15 "/tmp/bench-results/$t.txt"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the results on the bench-data branch
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin bench-data || true
+          if git rev-parse --verify origin/bench-data >/dev/null 2>&1; then
+            git checkout -B bench-data origin/bench-data
+          else
+            git checkout --orphan bench-data
+          fi
+          mkdir -p "runs/${{ github.run_id }}"
+          cp -r /tmp/bench-results/* "runs/${{ github.run_id }}/"
+          git add runs
+          git commit -m "bench: run ${{ github.run_id }} @ ${{ github.sha }} (${{ github.event_name }})" || echo "nothing to commit"
+          git push origin bench-data
+
+      - name: Artifact (90 days, the branch keeps it forever)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ github.run_id }}
+          path: /tmp/bench-results
+          retention-days: 90
