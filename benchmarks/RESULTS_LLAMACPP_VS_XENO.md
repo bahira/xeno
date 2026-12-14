@@ -88,15 +88,15 @@ now exists (next section); a task-accuracy eval is still missing.
 
 `Qwen2.5-0.5B-Instruct`, wikitext-2 test, 40 chunks of 512 tokens, CPU, 4 threads,
 llama.cpp `b13171` prebuilt, official GGUFs from `Qwen/Qwen2.5-0.5B-Instruct-GGUF`
-(`.github/workflows/ppl.yml` in this repo, run 49282267827). PPL is
+(`.github/workflows/ppl.yml` in this repo, green run 49299917132). PPL is
 `llama-perplexity`'s final estimate +/- its own standard error:
 
 | weights | file size | PPL | vs fp16 |
 |---|---:|---:|---:|
 | fp16 GGUF | 1,266 MB | 14.4849 ± 0.419 | - |
-| q8_0 | 676 MB | 14.5582 ± 0.422 | +0.073 |
-| q6_k | 650 MB | 14.5657 ± 0.422 | +0.081 |
-| q4_k_m | 491 MB | 15.0064 ± 0.435 | +0.522 |
+| q8_0 | 676 MB | 14.5656 ± 0.422 | +0.081 |
+| q6_k | 650 MB | 14.5641 ± 0.422 | +0.079 |
+| q4_k_m | 491 MB | 14.9989 ± 0.435 | +0.514 |
 | q2_k | 415 MB | 16.5222 ± 0.488 | +2.037 |
 | **XENO sidecar** | **663 MB** | **= fp16 exactly** | **0** |
 
@@ -110,6 +110,27 @@ twice, so their sizes include ~272 MB of duplicated embedding.
 Read: q8_0/q6_k are within noise of fp16, q4_k_m is ~1.2 sigma worse, q2_k is
 clearly worse (+2 PPL, ~4 sigma). XENO sits at 66.7% of the file for exactly
 zero quality change; the lossy k-quants buy more size and pay in PPL.
+
+Cross-check, not a match: `benchmarks/eval_ppl_wikitext.py` (HF fp32, same text,
+half-context sliding window mirroring llama.cpp's default) gives **17.5685**
+over 10,495 tokens against llama.cpp's 14.4849. A ~20% gap means the two
+harnesses still differ in convention (tokenization or window accounting) -
+UNVERIFIABLE which one without reading llama.cpp's perplexity source. The GGUF
+table above is internally consistent (one binary, one convention); the torch
+number is quoted only as a discrepancy, never as agreement.
+
+### ARC-Easy accuracy (CI, 100 questions, first-token logprobs)
+
+| weights | accuracy | letters outside top-20 |
+|---|---:|---:|
+| fp16 | 72/100 = 0.720 | 23 |
+| q4_k_m | 67/100 = 0.670 | 23 |
+| q2_k | 67/100 = 0.670 | 24 |
+
+Caveats: one 100-question sample (±~5 points at this n), a letter outside the
+top-20 candidates counts as wrong (equal bias across models), and q2_k ties
+q4_k_m here despite its much worse PPL - the sample is too small to separate
+them.
 
 ## What a fair comparison would still require
 
