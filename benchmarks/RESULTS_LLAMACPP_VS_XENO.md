@@ -137,9 +137,8 @@ them.
 1. Run the **XENO C inference engine**, not the torch eager path, on the same
    model and hardware as llama.cpp.
 2. Same thread count, prompt and generation length for both.
-3. An **equal-quality axis**: perplexity (plus a task eval) for BF16,
-   XENO-packed BF16 (must match BF16 exactly), Q4_K_M, Q5_K_M, ... plotted
-   against file size.
+3. ~~An equal-quality axis~~ - done: the PPL vs size table and the ARC accuracy
+   above cover it.
 4. Variance discipline: at least 5 runs, report median and max, since this
    host swings 4x.
 
