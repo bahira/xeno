@@ -20,6 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Install Python deps
         run: |
@@ -53,7 +54,7 @@ jobs:
           for m in fp16 q8_0 q6_k q4_k_m q2_k; do
             echo "=== $m ==="
             "$PP" -m "artifacts/qwen2.5-0.5b-instruct-$m.gguf" -f artifacts/wikitext2_test.txt \
-              -c 512 --chunks 40 -t 4 2>&1 | grep -E 'Final estimate|error' || true
+              -c 512 --chunks 40 --ppl-stride 512 -t 4 2>&1 | grep -E 'Final estimate|error' || true
           done
 
       - name: fp32 perplexity (reference; XENO is lossless, so this is also XENO's)
