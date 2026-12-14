@@ -24,7 +24,7 @@ with the reason).
 | 3 | Unified `xeno` CLI (`run`, `convert`, `bench`, `serve`) | one-liner onboarding instead of separate scripts | PARTIAL (`xeno` CLI exists with `pack`/`verify`/`info` only, `bindings/python/xenocodec/cli.py`) |
 | 4 | HF `library_name: xeno` backend (registered `XenoForCausalLM`) | models load with plain `AutoModel.from_pretrained` | NOT DONE |
 | 5 | Bit-exact parity across model families (Llama-3.2, Mistral, Gemma-2, Phi-3) | only Qwen2.5 290/290 tensors verified so far | NOT DONE |
-| 6 | Published equal-quality comparison vs llama.cpp/GGUF (perplexity vs size) | the only honest comparison axis; token/s alone compares engines | PARTIAL (`benchmarks/RESULTS_LLAMACPP_VS_XENO.md`: no perplexity yet) |
+| 6 | Published equal-quality comparison vs llama.cpp/GGUF (perplexity vs size) | the only honest comparison axis; token/s alone compares engines | PARTIAL (`benchmarks/RESULTS_LLAMACPP_VS_XENO.md`: PPL vs size measured in CI for fp16/q8_0/q6_k/q4_k_m/q2_k; ARC accuracy in CI; task eval still incomplete) |
 | 7 | Prebuilt `.xnt` conversions of popular models on the Hub | users should not have to convert anything | PARTIAL (one weight repo published) |
 | 8 | Real GPU CI (self-hosted T4 runner or triggered Colab job) | every CUDA path is currently proven only by notebooks | NOT DONE |
 | 9 | MoE-aware streaming: hot experts in VRAM, cold ones compressed | Qwen4-35B-A3B has 3B active of 35B - the one design that can run a 35B on 16 GiB | NOT DONE (precursor idea) |
@@ -59,7 +59,7 @@ with the reason).
 | 28 | Drop-in safetensors backend (`load_xnt` as a safetensors-compatible reader) | NOT DONE |
 | 29 | Hub integration (`library_name: xeno` metadata + auto-load) | NOT DONE |
 | 30 | Dataset-free evaluation suite for the lossless claims | NOT DONE |
-| 31 | Perplexity parity harness vs quantized baselines | NOT DONE |
+| 31 | Perplexity parity harness vs quantized baselines | PARTIAL (`.github/workflows/ppl.yml`: llama.cpp prebuilt + official GGUFs + wikitext-2, fp32 torch reference, ARC accuracy) |
 | 32 | NVMe-direct streaming with pinned double buffering | NOT DONE |
 | 33 | Multi-GPU sharded loader | NOT DONE |
 | 34 | Windows ARM64 build (DGX Spark recipe exists) | BLOCKED HERE (x86 only); PARTIAL (`recipes/dgx-spark`) |
