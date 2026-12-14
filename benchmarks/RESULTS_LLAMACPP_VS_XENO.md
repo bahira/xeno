@@ -81,10 +81,37 @@ The only honest axis is **compressed size at equal quality**:
 
 So "XENO 66.40% vs Q4_K_M 462.96 MiB" is not a result: one keeps the model,
 the other changes it. Closing that gap needs a perplexity / task-accuracy eval
-of Q4_K_M vs BF16 vs XENO-packed BF16 on the same prompts. That eval does not
-exist in this repo yet.
+of Q4_K_M vs BF16 vs XENO-packed BF16 on the same prompts. The perplexity part
+now exists (next section); a task-accuracy eval is still missing.
 
-## What a fair comparison would require
+## Perplexity vs size (measured in CI, 2026-12-14)
+
+`Qwen2.5-0.5B-Instruct`, wikitext-2 test, 40 chunks of 512 tokens, CPU, 4 threads,
+llama.cpp `b13171` prebuilt, official GGUFs from `Qwen/Qwen2.5-0.5B-Instruct-GGUF`
+(`.github/workflows/ppl.yml` in this repo, run 49282267827). PPL is
+`llama-perplexity`'s final estimate +/- its own standard error:
+
+| weights | file size | PPL | vs fp16 |
+|---|---:|---:|---:|
+| fp16 GGUF | 1,266 MB | 14.4849 ± 0.419 | - |
+| q8_0 | 676 MB | 14.5582 ± 0.422 | +0.073 |
+| q6_k | 650 MB | 14.5657 ± 0.422 | +0.081 |
+| q4_k_m | 491 MB | 15.0064 ± 0.435 | +0.522 |
+| q2_k | 415 MB | 16.5222 ± 0.488 | +2.037 |
+| **XENO sidecar** | **663 MB** | **= fp16 exactly** | **0** |
+
+The XENO row is not a separate run: `xeno-llamacpp`'s `xeno_gguf.py` packs the
+BF16 tensors with XENO and rebuilds the GGUF **bit-exactly** (whole-file sha256
+verified), so llama.cpp necessarily computes the same PPL - 0 is a guarantee,
+not a measurement. Size caveat: the 663 MB sidecar is built on a BF16 GGUF that
+stores the tied embedding once (994 MB); the official GGUFs above store it
+twice, so their sizes include ~272 MB of duplicated embedding.
+
+Read: q8_0/q6_k are within noise of fp16, q4_k_m is ~1.2 sigma worse, q2_k is
+clearly worse (+2 PPL, ~4 sigma). XENO sits at 66.7% of the file for exactly
+zero quality change; the lossy k-quants buy more size and pay in PPL.
+
+## What a fair comparison would still require
 
 1. Run the **XENO C inference engine**, not the torch eager path, on the same
    model and hardware as llama.cpp.
@@ -95,16 +122,22 @@ exist in this repo yet.
 4. Variance discipline: at least 5 runs, report median and max, since this
    host swings 4x.
 
-## The planned bridge
+## The bridge
 
-`bahira/xeno-llamacpp` is the planned home of `GGML_TYPE_XENO` (and Q6/Q8) in
-llama.cpp - **not implemented yet**. Until that lands there is no XENO
-llama.cpp backend to benchmark against. (This repo's `integrations/llama.cpp/`
-BF16 runtime hook is a separate thing, not a `GGML_TYPE_XENO` backend.)
+`bahira/xeno-llamacpp` hosts `GGML_TYPE_XENO_Q6/Q8` (lossy, measured unusable:
+PPL 14.9x-22.5x worse) and now `xeno_gguf.py`, a **lossless GGUF sidecar**:
+XENO-pack the BF16 tensors, rebuild the exact GGUF on load (whole-file sha256
+verified), so llama.cpp runs unchanged on the restored weights. A native
+`GGML_TYPE_XENO` remains blocked by ggml's fixed `type_size` per block against
+XENO's variable-rate codec; the sidecar is the integration that works today.
+(This repo's `integrations/llama.cpp/` BF16 runtime hook is a separate thing.)
 
 ## Provenance
 
 - Verified this session on this machine: llama.cpp pp/tg numbers; XENO torch
   pack/unpack/generation numbers.
 - Quoted from `benchmarks/RESULTS_HEAD_TO_HEAD.md`: codec ratios.
-- Not measured: accuracy of Q4_K_M, XENO C engine speed, any GPU path.
+- PPL table: CI run 49282267827 of `.github/workflows/ppl.yml` (2026-12-14);
+  GGUF sizes from the HF API metadata of `Qwen/Qwen2.5-0.5B-Instruct-GGUF`;
+  XENO sidecar size measured by `xeno-llamacpp/xeno_gguf.py` on the BF16 GGUF.
+- Not measured: task accuracy of any quant, XENO C engine speed, any GPU path.

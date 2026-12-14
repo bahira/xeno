@@ -9,6 +9,7 @@ approximation - the fair axis is PPL vs file size.
 Usage: python eval_ppl_wikitext.py <model_id_or_path> <text_file> [ctx] [chunks]
 """
 import math
+import os
 import sys
 
 import torch
@@ -19,10 +20,12 @@ MODEL = sys.argv[1]
 TEXT_FILE = sys.argv[2]
 CTX = int(sys.argv[3]) if len(sys.argv) > 3 else 512
 MAX_CHUNKS = int(sys.argv[4]) if len(sys.argv) > 4 else 10**9
+# CI has no HF cache: allow the download there (HF_LOCAL_ONLY=1 keeps it offline).
+LOCAL_ONLY = os.environ.get("HF_LOCAL_ONLY") == "1"
 
-tok = AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
+tok = AutoTokenizer.from_pretrained(MODEL, local_files_only=LOCAL_ONLY)
 model = AutoModelForCausalLM.from_pretrained(
-    MODEL, dtype=torch.float32, local_files_only=True).eval()
+    MODEL, dtype=torch.float32, local_files_only=LOCAL_ONLY).eval()
 
 text = open(TEXT_FILE, encoding="utf-8").read()
 ids = tok(text, return_tensors="pt").input_ids[0]
