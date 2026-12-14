@@ -25,7 +25,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install transformers datasets huggingface_hub
+          pip install transformers datasets huggingface_hub llama-cpp-python
 
       - name: Fetch llama.cpp prebuilt (b13171)
         run: |
@@ -58,3 +58,6 @@ jobs:
 
       - name: fp32 perplexity (reference; XENO is lossless, so this is also XENO's)
         run: python benchmarks/eval_ppl_wikitext.py Qwen/Qwen2.5-0.5B-Instruct artifacts/wikitext2_test.txt 512 40
+
+      - name: ARC-Easy accuracy (100 questions)
+        run: python benchmarks/eval_tasks_gguf.py 100 artifacts/qwen2.5-0.5b-instruct-fp16.gguf artifacts/qwen2.5-0.5b-instruct-q4_k_m.gguf artifacts/qwen2.5-0.5b-instruct-q2_k.gguf
