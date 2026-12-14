@@ -1,0 +1,60 @@
+name: Perplexity (wikitext-2)
+
+# Heavy model evaluation runs on the CI, not on the shared laptop: the local
+# host is 2 cores and noisy, a runner is clean, fast and repeatable.
+
+on:
+  push:
+    paths:
+      - "benchmarks/eval_ppl_wikitext.py"
+      - ".github/workflows/ppl.yml"
+  workflow_dispatch:
+
+jobs:
+  ppl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install transformers datasets huggingface_hub
+
+      - name: Fetch llama.cpp prebuilt (b13171)
+        run: |
+          curl -sSL -o llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-x64.tar.gz
+          mkdir llama && tar -xzf llama.tar.gz -C llama
+          find llama -name 'llama-perplexity' -type f -exec chmod +x {} \;
+
+      - name: Fetch official GGUFs and wikitext-2 test
+        run: |
+          python - <<'EOF'
+          from huggingface_hub import hf_hub_download
+          from datasets import load_dataset
+          for f in ("qwen2.5-0.5b-instruct-fp16.gguf", "qwen2.5-0.5b-instruct-q8_0.gguf",
+                    "qwen2.5-0.5b-instruct-q6_k.gguf", "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                    "qwen2.5-0.5b-instruct-q2_k.gguf"):
+              hf_hub_download("Qwen/Qwen2.5-0.5B-Instruct-GGUF", f, local_dir="artifacts")
+          ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
+          open("artifacts/wikitext2_test.txt", "w", encoding="utf-8").write("\n".join(ds["text"]))
+          EOF
+          ls -l artifacts/*.gguf
+
+      - name: GGUF perplexity (40 chunks, ctx 512)
+        run: |
+          PP=$(find llama -name 'llama-perplexity' -type f | head -1)
+          for m in fp16 q8_0 q6_k q4_k_m q2_k; do
+            echo "=== $m ==="
+            "$PP" -m "artifacts/qwen2.5-0.5b-instruct-$m.gguf" -f artifacts/wikitext2_test.txt \
+              -c 512 --chunks 40 -t 4 2>&1 | grep -E 'Final estimate|error' || true
+          done
+
+      - name: fp32 perplexity (reference; XENO is lossless, so this is also XENO's)
+        run: python benchmarks/eval_ppl_wikitext.py Qwen/Qwen2.5-0.5B-Instruct artifacts/wikitext2_test.txt 512 40
