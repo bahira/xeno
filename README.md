@@ -33,6 +33,7 @@ XENO is a lossless `BF16` codec and compressed-domain compute toolkit written in
 | **`Qwen4-35B-A3B` (MoE, 33 shards)** | `113.65 GB` -> `75.38 GB` (`66.32%` storage) | Per-tensor `SHA-256` + `memcmp == 0` across 33/33 shards ([`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO)) |
 | **`Qwen2.5-0.5B` (`BF16`, dense)** | `66.40%` storage (`942 -> 626 MiB`), `72.54%` live RAM | `290/290` tensors verified `memcmp == 0` |
 | **C99 Core Test Suite** | `23` CTest suites passing (`ASAN`/`UBSAN` clean) | Built via `CMakeLists.txt` (`ctest --output-on-failure`) |
+| **Formal proofs (`proofs/AegisV10.lean`)** | Decoder invariants (slack, AABB-L2, obstacle, nulling, `1T==8T` fold, Mersenne `2^61-1` and 48-bit `rANS` reciprocal division) type-check | `lean.yml` in CI, Lean v4.36.0 pinned in `proofs/lean-toolchain` |
 
 ---
 
