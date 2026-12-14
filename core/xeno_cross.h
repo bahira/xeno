@@ -169,8 +169,22 @@ static inline void xeno_v7_dec_blk_fast(const uint8_t *restrict in, uint16_t *re
 }
 
 // API DLL/SO callable depuis Python ctypes / C++ / Unreal / Rust
+// n_weights need not be a multiple of XENO_V7_BLK: the last block is zero-padded for
+// encoding and only its valid part is copied back on decoding.
+static inline const uint16_t *xeno_blk_src(const uint16_t *w, size_t b, size_t n, uint16_t *pad) {
+    size_t off = b * XENO_V7_BLK;
+    if (off + XENO_V7_BLK <= n) return w + off;
+    memset(pad, 0, XENO_V7_BLK * 2);
+    memcpy(pad, w + off, (n - off) * 2);
+    return pad;
+}
+static inline void xeno_blk_dst(uint16_t *out, size_t b, size_t n, const uint16_t *blk) {
+    size_t off = b * XENO_V7_BLK;
+    size_t cnt = (off + XENO_V7_BLK <= n) ? XENO_V7_BLK : (n - off);
+    memcpy(out + off, blk, cnt * 2);
+}
 XENO_API size_t xeno_compress_bf16(const uint16_t *w, size_t n_weights, uint8_t *out_buf, size_t *offsets_out) {
-    size_t nblk = n_weights / XENO_V7_BLK;
+    size_t nblk = (n_weights + XENO_V7_BLK - 1) / XENO_V7_BLK;
     uint32_t cnt[256]={0}; size_t samp = n_weights>262144?262144:n_weights;
     for(size_t i=0;i<samp;i++) cnt[(w[i]>>7)&0xFF]++;
     uint8_t lut[16]={0}; xeno_vl_t vl[15];
@@ -178,16 +192,19 @@ XENO_API size_t xeno_compress_bf16(const uint16_t *w, size_t n_weights, uint8_t 
     size_t stride=sizeof(XenoV7Hdr)+XENO_V7_BLK/2+XENO_V7_BLK*4; // pire cas: chaque u16 une exception (3 o)
 	uint8_t *tmp=xeno_alloc(64, nblk*stride); size_t *sz=malloc(nblk*sizeof(size_t));
     #pragma omp parallel for schedule(static)
-    for(size_t b=0;b<nblk;b++) sz[b]=xeno_v7_enc_blk(w+b*XENO_V7_BLK, tmp+b*stride, lut, vl);
+    for(size_t b=0;b<nblk;b++){ uint16_t pad[XENO_V7_BLK];
+        sz[b]=xeno_v7_enc_blk(xeno_blk_src(w,b,n_weights,pad), tmp+b*stride, lut, vl); }
     size_t tot=0; for(size_t b=0;b<nblk;b++){ offsets_out[b]=tot; memcpy(out_buf+tot, tmp+b*stride, sz[b]); tot+=sz[b]; }
     xeno_free(tmp); free(sz); return tot;
 }
 
 XENO_API void xeno_decompress_bf16(const uint8_t *in_buf, const size_t *offsets, size_t n_weights, uint16_t *w_out) {
-    size_t nblk = n_weights / XENO_V7_BLK;
+    size_t nblk = (n_weights + XENO_V7_BLK - 1) / XENO_V7_BLK;
     int nt = ((n_weights * 2) > (16ULL * 1024 * 1024)) ? 1 : 0; // Adaptatif L3 vs Non-Temporal DRAM
     #pragma omp parallel for schedule(static)
-    for(size_t b=0;b<nblk;b++) xeno_v7_dec_blk_fast(in_buf + offsets[b], w_out + b*XENO_V7_BLK, nt);
+    for(size_t b=0;b<nblk;b++){ uint16_t tmp[XENO_V7_BLK];
+        xeno_v7_dec_blk_fast(in_buf + offsets[b], tmp, nt);
+        xeno_blk_dst(w_out, b, n_weights, tmp); }
 }
 
 /* ---- v7e: entropy-coded exponent codes + per-block mode arbitration ----
@@ -433,7 +450,7 @@ static inline void xeno_v7e_dec_blk(const uint8_t *in, uint16_t *wo, int nt) {
 
 /* Best-of-three per block. Same call contract as xeno_compress_bf16. */
 XENO_API size_t xeno_compress_bf16_best(const uint16_t *w, size_t n_weights, uint8_t *out_buf, size_t *offsets_out) {
-    size_t nblk = n_weights / XENO_V7_BLK;
+    size_t nblk = (n_weights + XENO_V7_BLK - 1) / XENO_V7_BLK;
     uint32_t cnt[256] = {0}; size_t samp = n_weights > 262144 ? 262144 : n_weights;
     for (size_t i = 0; i < samp; i++) cnt[(w[i] >> 7) & 0xFF]++;
     uint8_t lut[16] = {0}; xeno_vl_t vl[15];
@@ -450,15 +467,17 @@ XENO_API size_t xeno_compress_bf16_best(const uint16_t *w, size_t n_weights, uin
     uint8_t *scr = xeno_alloc(64, (size_t)nt * per);
     #pragma omp parallel for schedule(static)
     for (size_t b = 0; b < nblk; b++) {
+        uint16_t pad[XENO_V7_BLK];
+        const uint16_t *wb = xeno_blk_src(w, b, n_weights, pad);
         uint8_t *out = tmp + b * stride;
         uint8_t *alt = scr + (size_t)XENO_OMP_TID() * per;
         uint8_t *scratch = alt + stride;
-        size_t e1 = xeno_v7e_enc_blk(w + b * XENO_V7_BLK, out, lut, vl, v7tmp + b * vstride);
+        size_t e1 = xeno_v7e_enc_blk(wb, out, lut, vl, v7tmp + b * vstride);
         /* out[0] is the per-block mode (0 = v7, 1 = v7e, 2 = raw). Only when v7e
          * wins is it worth trying the 4-stream variant, and it goes to a side
          * buffer so a losing trial can never clobber the winner. */
         if (out[0] == 1) {
-            size_t e3 = xeno_v7e4_enc_blk(w + b * XENO_V7_BLK, alt, lut, vl, v7tmp + b * vstride, scratch);
+            size_t e3 = xeno_v7e4_enc_blk(wb, alt, lut, vl, v7tmp + b * vstride, scratch);
             /* Mode 3 is ~2x faster to decode but costs 4 extra flush bytes + a
              * wider header (+22 B on a 24 254 B block, 0.09%). Selecting it only
              * on `e3 <= e1` would therefore never fire, so allow a deliberate
@@ -479,15 +498,17 @@ XENO_API size_t xeno_compress_bf16_best(const uint16_t *w, size_t n_weights, uin
 }
 
 XENO_API void xeno_decompress_bf16_best(const uint8_t *in_buf, const size_t *offsets, size_t n_weights, uint16_t *w_out) {
-    size_t nblk = n_weights / XENO_V7_BLK;
+    size_t nblk = (n_weights + XENO_V7_BLK - 1) / XENO_V7_BLK;
     int nt = ((n_weights * 2) > (16ULL * 1024 * 1024)) ? 1 : 0;
     #pragma omp parallel for schedule(static)
     for (size_t b = 0; b < nblk; b++) {
+        uint16_t tmp[XENO_V7_BLK];
         const uint8_t *p = in_buf + offsets[b];
-        if (p[0] == 0)      xeno_v7_dec_blk_fast(p + 8, w_out + b * XENO_V7_BLK, nt);
-        else if (p[0] == 1) xeno_v7e_dec_blk(p + 8, w_out + b * XENO_V7_BLK, nt);
-        else if (p[0] == 3) xeno_v7e4_dec_blk(p + 8, w_out + b * XENO_V7_BLK);
-        else               memcpy(w_out + b * XENO_V7_BLK, p + 8, XENO_V7_BLK * 2);
+        if (p[0] == 0)      xeno_v7_dec_blk_fast(p + 8, tmp, nt);
+        else if (p[0] == 1) xeno_v7e_dec_blk(p + 8, tmp, nt);
+        else if (p[0] == 3) xeno_v7e4_dec_blk(p + 8, tmp);
+        else               memcpy(tmp, p + 8, XENO_V7_BLK * 2);
+        xeno_blk_dst(w_out, b, n_weights, tmp);
     }
 }
 #endif
