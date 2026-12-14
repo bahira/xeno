@@ -34,9 +34,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS is out: delocate finds no arm64 binary in the built wheel (run
-        # 49312428220); cause not yet isolated, tracked in issue #49.
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        # arm64/macOS are out: CMakeLists.txt returns early on ARM64 (the core
+        # is x86-only, -mavx2 intrinsics), so the wheel is pure Python and
+        # auditwheel/delocate reject it. Tracked in issue #49.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
       - uses: pypa/cibuildwheel@v2.22.0
