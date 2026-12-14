@@ -29,19 +29,25 @@ model = AutoModelForCausalLM.from_pretrained(
 
 text = open(TEXT_FILE, encoding="utf-8").read()
 ids = tok(text, return_tensors="pt").input_ids[0]
-n_chunks = min(len(ids) // CTX, MAX_CHUNKS)
-print(f"model={MODEL} tokens={len(ids)} ctx={CTX} chunks={n_chunks}", flush=True)
+n_chunks = min((len(ids) - CTX) // (CTX // 2) + 1, MAX_CHUNKS)
+print(f"model={MODEL} tokens={len(ids)} ctx={CTX} stride={CTX // 2} windows={n_chunks}", flush=True)
 
 total_nll, total_tok = 0.0, 0
+STRIDE = CTX // 2  # llama.cpp's default: half-context sliding window
+starts = range(0, len(ids) - CTX + 1, STRIDE)
 with torch.no_grad():
-    for i in range(n_chunks):
-        chunk = ids[i * CTX:(i + 1) * CTX].unsqueeze(0)
+    for i, start in enumerate(starts):
+        if i >= MAX_CHUNKS:
+            break
+        chunk = ids[start:start + CTX].unsqueeze(0)
         lg = model(chunk).logits[0, :-1].float()
-        # Same convention as llama.cpp: score every predicted token in the window.
-        nll = Fn.cross_entropy(lg, chunk[0, 1:], reduction="sum").item()
+        # Same convention as llama.cpp: the first window scores every token, then
+        # each window only scores the new half (target j is token j+1).
+        begin = 0 if i == 0 else STRIDE - 1
+        nll = Fn.cross_entropy(lg[begin:], chunk[0, begin + 1:], reduction="sum").item()
         total_nll += nll
-        total_tok += CTX - 1
+        total_tok += CTX - 1 - begin
         if (i + 1) % 25 == 0:
-            print(f"  {i + 1}/{n_chunks} ppl-so-far={math.exp(total_nll / total_tok):.4f}", flush=True)
+            print(f"  {i + 1} windows ppl-so-far={math.exp(total_nll / total_tok):.4f}", flush=True)
 
 print(f"FINAL ppl={math.exp(total_nll / total_tok):.4f} tokens={total_tok}", flush=True)

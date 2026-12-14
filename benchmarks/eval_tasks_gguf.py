@@ -30,7 +30,7 @@ def scores(labels, top):
 
 
 for path in sys.argv[2:]:
-    llm = Llama(model_path=path, n_ctx=1024, n_threads=4, verbose=False)
+    llm = Llama(model_path=path, n_ctx=1024, n_threads=4, logits_all=True, verbose=False)
     correct = missing = 0
     for ex in ds:
         labels = ex["choices"]["label"]
