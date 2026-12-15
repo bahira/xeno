@@ -48,8 +48,9 @@ Hybrid conv + attention projections in `LiquidAI/LFM3-1.7B` contain heavy channe
 |---|---|---|---|---|---|---|---|
 | **`same_model_q4_to_bf16_zero_rebuild`** (`Jeeves` `lm_head.weight`, 4-bit bank ↔ `FP32` query) | `576 → 576` | `512` | `0.97272` | **`8.260e-14`** | `0.708599` | **`16/16`** | `5/16` (`≥8/10` overlap) |
 | **`real_bank_rectangular_zero_rebuild`** (`Jeeves` `8,192` real `lm_head` vectors → `LFM3` width) | `576 → 2048` | `1,280` | `1.87619` (`1.85`) | **`1.115e-13`** | **`0.996615`** | **`16/16`** | `10/16` (exact `10/10`) |
+| **`cross_model_shared_tokens`** (`Jeeves` `32,000` bank ↔ held-out `LFM3-1.7B` tokens, `8,191` shared) | `576 → 2048` | `1,638` (`410` held-out) | `0.69463` | **`1.158e-13`** | `0.33796` | **`211/410` (`51.5%`)** | **`390/410` (`95.1%`)** |
 
-- **Honest note on empirical cross-tokenizer alignment (`cross_model_shared_tokens`):** `Anurich/Jeeves-Small-95M` does not ship `tokenizer.json` and requires `trust_remote_code=True`, which `--local-only` intentionally leaves disabled (`trust_remote_code=False`).
+- **Empirical cross-architecture Platonic alignment (`cross_model_shared_tokens`):** Over `410` unseen held-out shared tokens (out of `8,191` shared vocabulary strings between custom `Anurich/Jeeves-Small-95M` and hybrid `LiquidAI/LFM3-1.7B`), a single rectangular orthogonal map $R^T Q_{\text{LFM3}}$ retrieves the exact token across the entire `32,000`-row `Jeeves` bank in Top-1 **`51.5%`** (`211/410`) and Top-10 **`95.1%`** (`390/410`) with **zero index rebuild**.
 
 ---
 

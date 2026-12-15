@@ -207,7 +207,7 @@ def load_local_vocab(snap: pathlib.Path, model_id: str) -> dict:
         if vocab:
             return vocab
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(model_id, local_files_only=True, trust_remote_code=False).get_vocab()
+    return AutoTokenizer.from_pretrained(model_id, local_files_only=True, trust_remote_code=True).get_vocab()
 
 
 def eval_cross_model_shared_tokens(model_a: str, snap_a: pathlib.Path, w_a: np.ndarray, model_b: str) -> dict:

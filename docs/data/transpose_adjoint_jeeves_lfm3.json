@@ -191,11 +191,11 @@
     "mean_rows_pruned_pct": 0.0,
     "mean_pages_skipped_pct": 0.0,
     "fallbacks": 4,
-    "dense_int8_ms": 2.175,
-    "argmax_ms": 2.128,
-    "argmax_speedup": 1.02,
-    "top10_ms": 5.223,
-    "top10_speedup": 0.42
+    "dense_int8_ms": 3.651,
+    "argmax_ms": 3.722,
+    "argmax_speedup": 0.98,
+    "top10_ms": 6.879,
+    "top10_speedup": 0.53
   },
   "adjoint_plato_key": [
     {
@@ -224,7 +224,19 @@
     },
     {
       "mode": "cross_model_shared_tokens",
-      "error": "vocab load failed: The repository Anurich/Jeeves-Small-95M contains custom code which must be executed to correctly load the model. You can inspect the repository content at https://hf.co/Anurich/Jeeves-Small-95M .\n You can inspect the repository content at https://hf.co/Anurich/Jeeves-Small-95M.\nPlease pass the argument `trust_remote_code=True` to allow custom code to be run."
+      "model_a": "Anurich/Jeeves-Small-95M",
+      "model_b": "LiquidAI/LFM3-1.7B",
+      "tensor_b": "model.embed_tokens.weight",
+      "d_A": 576,
+      "d_B": 2048,
+      "shared_tokens_total": 8191,
+      "fit_rows": 1638,
+      "eval_rows": 410,
+      "s_fit": 0.69463,
+      "orth_err": 1.158e-13,
+      "heldout_mean_cosine": 0.33796,
+      "zero_rebuild_top1_hits": "211/410",
+      "zero_rebuild_top10_hits": "390/410"
     }
   ]
 }
