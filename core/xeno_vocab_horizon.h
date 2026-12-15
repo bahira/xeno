@@ -889,7 +889,7 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
         free(seed_top);
         free(pg_ub);
         xeno_vh_free_query(&q);
-        return (int)out_cnt;
+        return 0;
     }
 
     uint32_t total_pages_opened  = n_seed_pages;

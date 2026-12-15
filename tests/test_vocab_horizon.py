@@ -208,3 +208,23 @@ def test_lifecycle_validation_and_edge_cases():
     assert isinstance(XenoVHStats().to_dict(64), dict)
     del vh2
     gc.collect()
+
+
+def test_flat_unprunable_fallback_exactness():
+    """Verify the static-OMP 8-row-blocked dense fallback (used_fallback=True) returns exact topk/argmax/sample."""
+    rng = np.random.default_rng(777)
+    v, d = 4096, 64  # 16 super-pages -> >8 pages, i.i.d. Gaussian triggers flat fallback
+    weights = rng.standard_normal((v, d)).astype(np.float32) * 0.1
+    bias = rng.standard_normal(v).astype(np.float32) * 0.01
+    x = rng.standard_normal(d).astype(np.float32)
+    with VocabHorizon(weights, bias=bias) as vh:
+        logits, tk_stats = _assert_topk_exact(vh, x, k=10)
+        assert tk_stats["used_fallback"] is True
+        assert tk_stats["rows_eval"] == v
+        bid, bscore, am_stats = vh.argmax(x, return_stats=True)
+        assert am_stats["used_fallback"] is True
+        assert bid == int(np.argmax(logits))
+        assert bscore == float(logits[bid])
+        cid, cgs = vh.sample_certified(x, seed=123, temperature=0.7)
+        oid, ogs = vh.sample_dense_oracle(x, seed=123, temperature=0.7)
+        assert (cid, cgs) == (oid, ogs)
