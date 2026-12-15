@@ -103,6 +103,8 @@ and Freivalds <code>F<sub>2<sup>61</sup>&minus;1</sub></code> cryptographic veri
   <li><a href="real-kv-validation/RESULTS.md">Measured results log</a><span>entropy, retrieval on real KV, perplexity, orthogonal-rotation invariance</span></li>
   <li><a href="benchmarks/RESULTS_WHT.md">Hadamard / EXL3 study</a><span>WHT-128 and exact decorrelating transforms on the lossless BF16 codec, allocator check</span></li>
   <li><a href="benchmarks/RESULTS_CAVEMAN_TRAIN.md">Pareto-Caveman training bench</a><span>synthetic caveman dataset, MiniLLaMA tok/s, honest SPEAR vs PyTorch verdict</span></li>
+  <li><a href="docs/PLAN_XNT_DEMAND_CHUNKS.md">Demand-Chunk <code>.xnt</code> Plan</a><span><code>qwen4_xnt.iter_xnt_rows</code> bit-exact row-range decode &amp; 2-tier cache architecture</span></li>
+  <li><a href="docs/VALIDATION_REAL_QWEN_2026-12-15.md">Real-Model Validation (<code>Qwen2.5-0.5B</code>, CPU)</a><span><code>XenoExactKVHead</code> 0/8 drift &amp; 0/4 <code>ortho_seed=12345</code> + honest <code>VocabHorizon</code> negative result (<code>0.82&times;</code> fallback)</span></li>
   <li><a href="benchmarks/RESULTS_TRAIN_C.md">Pure-C Trainer &amp; Inference Log</a><span>char-level LLaMA in C99 (<code>gradcheck</code> PASS, <code>2,304 tok/s</code>, honest 1000-step note)</span></li>
   <li><a href="monographie.html">XENO &times; SPEAR monograph</a><span>the 10 mathematical jewels, bit-exact verified, with live widgets</span></li>
   <li><a href="recipes/dgx-spark/README.md">DGX Spark recipe</a><span>GB10 / Arm64: <code>.xnt</code> audit, vLLM serving &amp; benchmark, charts, portable scalar decode</span></li>
@@ -110,8 +112,10 @@ and Freivalds <code>F<sub>2<sup>61</sup>&minus;1</sub></code> cryptographic veri
 
 <h2>Code and tracking</h2>
 <ul class="links">
-  <li><a href="https://github.com/bahira/xeno">GitHub repository</a><span>source, 21 CTest suites, benchmarks</span></li>
-  <li><a href="bench_repro.sh">1-Command CPU Repro Harness (<code>bench_repro.sh</code> / <code>.ps1</code>)</a><span>XPv4 CPU (<b>240&times;</b>), XPv4 <code>mmap</code> (<b>314&times;</b> RAM cut), Vocab Horizon 152K LM-head (<b>4.59&times;</b>, 0 misses) &amp; <code>xeno_py</code> (<b>898.5&times;</b>)</span></li>
+  <li><a href="https://github.com/bahira/xeno">GitHub repository</a><span>source, 8/8 GitHub Actions CI &amp; Real-Model CPU validation, benchmarks</span></li>
+  <li><a href="https://github.com/bahira/xeno-lang">XL Compiler (<code>xeno-lang</code>)</a><span><b>5.13&times;</b> geomean vs <code>gcc -O2</code> (74/77 kernels), 0 parity fails, SPEAR fast-slots &amp; autodiff</span></li>
+  <li><a href="https://github.com/bahira/xeno-osfs">Transparent VFS &amp; <code>XVM</code> (<code>xeno-osfs</code>)</a><span>17/17 + 25/25 lazy VFS, <code>36 MiB</code> in <code>2 MiB</code> arena (0 drift), <code>XVMI</code> 96/192 skip, <code>xvm train</code> 100.0% Spiral</span></li>
+  <li><a href="bench_repro.sh">1-Command CPU Repro Harness (<code>bench_repro.sh</code> / <code>.ps1</code>)</a><span>XPv4 CPU (<b>240&times;</b>), XPv4 <code>mmap</code> (<b>314&times;</b> RAM cut), Vocab Horizon 152K LM-head (<b>4.59&times;</b> synthetic, 0 misses) &amp; <code>xeno_py</code> (<b>898.5&times;</b>)</span></li>
   <li><a href="docs/research/PAPERS_PDF_42_JEWELS_AUDIT.md">42-PDF Audit + Unprecedented Scale Engines + Real <code>Qwen2.5</code> Validations</a><span>CTest #21 + Joint <code>K+V</code> Rank, Issue #13 Self-Spec (<b>1.85&times;</b> vs BF16, <code>24/24</code> exact), <code>xenocodec 0.9.0</code> wheel</span></li>
   <li><a href="docs/CPU_OPTIMAL_MASTER_PLAN.md">CPU-Optimal Master Plan</a><span>unified Kaby Lake / AVX2 blueprint across 36 papers &amp; GROUNDED/OMEGA</span></li>
   <li><a href="https://github.com/bahira/xeno/releases/tag/v0.9.1">Releases</a><span>v0.9.1 release notes &amp; reproducible one-liners</span></li>
