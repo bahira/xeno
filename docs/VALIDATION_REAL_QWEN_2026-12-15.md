@@ -54,6 +54,25 @@ path and pays its overhead on top. Reproduced on both `Qwen2.5-0.5B` and
 152K therefore comes from a different input distribution (or an older engine
 state) - it does not reproduce here. Exactness holds; the speedup does not.
 
+## 3. Update (CI `#49670897673` & `#49672132792`): Clustered 2-Stage Coordinate Horizon
+
+After adding 256/16-aligned recursive principal-axis row clustering (`xeno_vh_cluster_rows`) and the Strip-Column-Major 2-Stage Coordinate Horizon (`core/xeno_vocab_horizon.h`), `Real-model validation (Qwen2.5-0.5B, CPU)` (`#49670897673`, confirmed `#49672132792`) achieves real certified pruning on the real `151,936 × 896` `lm_head`:
+
+| Metric | Result (`#49670897673`) |
+|---|---|
+| argmax misses vs dense INT8 | **0/4** |
+| top-10 misses | **0/4** |
+| certified Gumbel sample misses | **0/16** |
+| argmax agreement vs fp32 PyTorch head | **4/4** |
+| rows pruned (argmax) | **49.08%** (`rows_eval=77,359 / 151,936`, `fallback=0/4`) |
+| blocks / pages skipped | `4.59%` blocks / `0.55%` pages |
+| latency dense INT8 (8-row AVX2) | `2.511 ms` |
+| latency argmax (2-stage) | `5.439 ms` (**0.46x**) |
+| latency top-10 (2-stage) | `6.956 ms` (**0.36x**) |
+| latency sample T=0.7 | `4.376 ms` (**0.57x**) |
+
+**Honest boundary:** Certified pruning now fires reliably on real weights (`49.08%` of rows eliminated with `0` misses and `0` fallbacks), but at `<80%` pruning the 2-stage pass still loses in wall-clock latency to the 8-row unrolled dense AVX2 `vpmaddubsw` scan (`2.511 ms` vs `5.439 ms`).
+
 ## Reproduce
 
 ```bash
