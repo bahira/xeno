@@ -1,0 +1,230 @@
+{
+  "model": "Anurich/Jeeves-Small-95M",
+  "snapshot": "08c5f05990fd4e88f6ea2bc3e6a9d17d77472b8d",
+  "total_keys": 223,
+  "lossless_v7": {
+    "tensors_tested": 16,
+    "memcmp_exact_pass": 16,
+    "native_bf16_tensors": 0,
+    "projected_f32_tensors": 16,
+    "raw_bf16_mib": 14.34,
+    "compressed_mib": 9.67,
+    "ratio_pct": 67.45
+  },
+  "plato_fwht_quant": {
+    "matrices_sampled": 8,
+    "mean_4bit_rmse_reduction_pct": 1.67,
+    "mean_2bit_rmse_reduction_pct": 3.9,
+    "samples": [
+      {
+        "tensor": "early_layers.0.attention.k_proj.weight",
+        "shape": [
+          192,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.633094,
+          "fwht_rel_rmse": 0.684424,
+          "error_change_pct": -8.11
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.12404,
+          "fwht_rel_rmse": 0.133929,
+          "error_change_pct": -7.97
+        }
+      },
+      {
+        "tensor": "early_layers.0.attention.o_proj.weight",
+        "shape": [
+          576,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.792702,
+          "fwht_rel_rmse": 0.673523,
+          "error_change_pct": 15.03
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.146828,
+          "fwht_rel_rmse": 0.132058,
+          "error_change_pct": 10.06
+        }
+      },
+      {
+        "tensor": "early_layers.0.attention.q_proj.weight",
+        "shape": [
+          576,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.680618,
+          "fwht_rel_rmse": 0.675678,
+          "error_change_pct": 0.73
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.132467,
+          "fwht_rel_rmse": 0.132748,
+          "error_change_pct": -0.21
+        }
+      },
+      {
+        "tensor": "early_layers.0.attention.v_proj.weight",
+        "shape": [
+          192,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.720603,
+          "fwht_rel_rmse": 0.670076,
+          "error_change_pct": 7.01
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.137551,
+          "fwht_rel_rmse": 0.131779,
+          "error_change_pct": 4.2
+        }
+      },
+      {
+        "tensor": "early_layers.0.ffn.down_proj.weight",
+        "shape": [
+          576,
+          1536
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.749811,
+          "fwht_rel_rmse": 0.710352,
+          "error_change_pct": 5.26
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.143386,
+          "fwht_rel_rmse": 0.138843,
+          "error_change_pct": 3.17
+        }
+      },
+      {
+        "tensor": "early_layers.0.ffn.gate_proj.weight",
+        "shape": [
+          1536,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.662164,
+          "fwht_rel_rmse": 0.669285,
+          "error_change_pct": -1.08
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.128942,
+          "fwht_rel_rmse": 0.131506,
+          "error_change_pct": -1.99
+        }
+      },
+      {
+        "tensor": "early_layers.0.ffn.up_proj.weight",
+        "shape": [
+          1536,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.664317,
+          "fwht_rel_rmse": 0.670507,
+          "error_change_pct": -0.93
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.129304,
+          "fwht_rel_rmse": 0.131731,
+          "error_change_pct": -1.88
+        }
+      },
+      {
+        "tensor": "early_layers.1.attention.k_proj.weight",
+        "shape": [
+          192,
+          576
+        ],
+        "dtype": "float32",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.767559,
+          "fwht_rel_rmse": 0.665357,
+          "error_change_pct": 13.32
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.141954,
+          "fwht_rel_rmse": 0.13061,
+          "error_change_pct": 7.99
+        }
+      }
+    ]
+  },
+  "vocab_horizon": {
+    "tensor": "lm_head.weight",
+    "shape": [
+      32000,
+      576
+    ],
+    "probe_type": "synthetic_rmsnorm_mixed",
+    "positions": 4,
+    "argmax_misses": 0,
+    "top10_misses": 0,
+    "mean_rows_pruned_pct": 0.0,
+    "mean_pages_skipped_pct": 0.0,
+    "fallbacks": 4,
+    "dense_int8_ms": 2.175,
+    "argmax_ms": 2.128,
+    "argmax_speedup": 1.02,
+    "top10_ms": 5.223,
+    "top10_speedup": 0.42
+  },
+  "adjoint_plato_key": [
+    {
+      "mode": "same_model_q4_to_bf16_zero_rebuild",
+      "tensor": "lm_head.weight",
+      "dim": 576,
+      "s_fit": 0.97272,
+      "orth_err": 8.26e-14,
+      "mean_query_cosine": 0.708599,
+      "zero_rebuild_top1_hits": "16/16",
+      "zero_rebuild_top10_ge8_hits": "5/16"
+    },
+    {
+      "mode": "real_bank_rectangular_zero_rebuild",
+      "d_A": 576,
+      "d_B": 2048,
+      "anchors": 1280,
+      "bank_rows": 8192,
+      "queries": 16,
+      "s_true": 1.85,
+      "s_fit": 1.87619,
+      "orth_err": 1.115e-13,
+      "mean_query_cosine": 0.996615,
+      "zero_rebuild_top1_hits": "16/16",
+      "zero_rebuild_top10_exact": "10/16"
+    },
+    {
+      "mode": "cross_model_shared_tokens",
+      "error": "vocab load failed: The repository Anurich/Jeeves-Small-95M contains custom code which must be executed to correctly load the model. You can inspect the repository content at https://hf.co/Anurich/Jeeves-Small-95M .\n You can inspect the repository content at https://hf.co/Anurich/Jeeves-Small-95M.\nPlease pass the argument `trust_remote_code=True` to allow custom code to be run."
+    }
+  ]
+}

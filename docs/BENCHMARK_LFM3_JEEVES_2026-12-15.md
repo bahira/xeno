@@ -40,9 +40,23 @@ Hybrid conv + attention projections in `LiquidAI/LFM3-1.7B` contain heavy channe
 
 ---
 
+## 4. Adjoint Plato's Key (Codex §4.4, Rectangular Procrustes & Zero-Rebuild Retrieval)
+
+`tools/xeno_transpose.py` now fits centered rectangular Procrustes SVD ($B \approx \mu_B + s (A - \mu_A) R^T$, $R \in \mathbb{R}^{d_B \times d_A}$, $R^T R = I_{d_A}$) and evaluates **zero-rebuild Top-K retrieval** over the frozen bank $K_A$ via the query adjoint $Q_{A,\text{adj}} = R^T Q_B$ (matching `tests/test_xpv4_codex_v8.c` §4.4, raw log: [`docs/data/transpose_adjoint_jeeves_lfm3.json`](data/transpose_adjoint_jeeves_lfm3.json)).
+
+| Mode | Dimensions | Anchors | `s_fit` (`s_true`) | Orthogonality Error `||R^T R − I||_F` | Query Cosine | 0-Rebuild Top-1 | 0-Rebuild Top-10 |
+|---|---|---|---|---|---|---|---|
+| **`same_model_q4_to_bf16_zero_rebuild`** (`Jeeves` `lm_head.weight`, 4-bit bank ↔ `FP32` query) | `576 → 576` | `512` | `0.97272` | **`8.260e-14`** | `0.708599` | **`16/16`** | `5/16` (`≥8/10` overlap) |
+| **`real_bank_rectangular_zero_rebuild`** (`Jeeves` `8,192` real `lm_head` vectors → `LFM3` width) | `576 → 2048` | `1,280` | `1.87619` (`1.85`) | **`1.115e-13`** | **`0.996615`** | **`16/16`** | `10/16` (exact `10/10`) |
+
+- **Honest note on empirical cross-tokenizer alignment (`cross_model_shared_tokens`):** `Anurich/Jeeves-Small-95M` does not ship `tokenizer.json` and requires `trust_remote_code=True`, which `--local-only` intentionally leaves disabled (`trust_remote_code=False`).
+
+---
+
 ## Reproduce
 
 ```bash
 python tools/xeno_transpose.py --model Anurich/Jeeves-Small-95M --local-only --max-tensors 64 --out docs/data/transpose_jeeves_95m.json
 python tools/xeno_transpose.py --model LiquidAI/LFM3-1.7B --local-only --max-tensors 32 --out docs/data/transpose_lfm3_1_7b.json
+python tools/xeno_transpose.py --model Anurich/Jeeves-Small-95M --adjoint-target LiquidAI/LFM3-1.7B --local-only --max-tensors 16 --out docs/data/transpose_adjoint_jeeves_lfm3.json
 ```
