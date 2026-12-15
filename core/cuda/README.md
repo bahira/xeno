@@ -39,6 +39,16 @@ cd core/cuda
 make ARCH=sm_75   # Tesla T4 (use sm_86/sm_89/sm_90 for Ampere/Ada/Hopper)
 ```
 
+### 2026-12-15 T4 Verification (`XENO_T4_NEXT_2026_12_15.ipynb`)
+
+Archived raw telemetry: [`docs/data/t4_next_2026-12-15.json`](../../docs/data/t4_next_2026-12-15.json) · Notebook (Cell 14 fixed for Cells 14–18): [`papers/notebooks/XENO_T4_NEXT_2026_12_15.ipynb`](../../papers/notebooks/XENO_T4_NEXT_2026_12_15.ipynb).
+
+- **`Top7-3Bit`** (`4096×8192`): `0.200 ms` vs `0.464 ms` (`2.32×`, **`335.84 GB/s`** eff. BF16, `max|dy|=2.615e-05`).
+- **`Hölder KV`** (`524,288` tokens): `97.50%` pruned, `2136/2136` hits (`100%` recall), `0.081 ms` vs `1.572 ms` (**`19.41×`**).
+- **`XENO-WAVE 3D`** (`512³`): `98.61%` pruned, `1536.0 → 24.3 MiB` (`63.1×`), `1.47 ms` vs `91.87 ms` (**`62.65×`**), `0` diffs.
+- **Throttling diagnostic**: under sustained load (`~68 W`, `64 °C`), T4 SM clock throttles to `780–870 MHz` (median `810` of `1590 MHz`).
+- **2-Pass Reduction & Pinned H2D**: `reduce2pass` **`39.13×–85.01×`** (`263.5 GB/s` at 67M elems) and pinned H2D `5.494 ms` vs `14.672 ms` (`2.67×`, **`98.8%`** overlapped with matmul).
+
 ---
 
 ## Honest Caveats

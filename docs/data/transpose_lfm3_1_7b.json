@@ -1,0 +1,200 @@
+{
+  "model": "LiquidAI/LFM3-1.7B",
+  "snapshot": "f382538cba9c99c6706a608e91c567c7b530b751",
+  "total_keys": 286,
+  "lossless_v7": {
+    "tensors_tested": 32,
+    "memcmp_exact_pass": 32,
+    "native_bf16_tensors": 32,
+    "projected_f32_tensors": 0,
+    "raw_bf16_mib": 1086.12,
+    "compressed_mib": 723.08,
+    "ratio_pct": 66.57
+  },
+  "plato_fwht_quant": {
+    "matrices_sampled": 8,
+    "mean_4bit_rmse_reduction_pct": 24.2,
+    "mean_2bit_rmse_reduction_pct": 32.94,
+    "samples": [
+      {
+        "tensor": "model.layers.0.conv.out_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.856819,
+          "fwht_rel_rmse": 0.714848,
+          "error_change_pct": 16.57
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.1584,
+          "fwht_rel_rmse": 0.13998,
+          "error_change_pct": 11.63
+        }
+      },
+      {
+        "tensor": "model.layers.1.conv.out_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.944296,
+          "fwht_rel_rmse": 0.709913,
+          "error_change_pct": 24.82
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.167284,
+          "fwht_rel_rmse": 0.138856,
+          "error_change_pct": 16.99
+        }
+      },
+      {
+        "tensor": "model.layers.10.self_attn.k_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 1.383457,
+          "fwht_rel_rmse": 0.712926,
+          "error_change_pct": 48.47
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.222513,
+          "fwht_rel_rmse": 0.139296,
+          "error_change_pct": 37.4
+        }
+      },
+      {
+        "tensor": "model.layers.10.self_attn.o_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 0.994429,
+          "fwht_rel_rmse": 0.720451,
+          "error_change_pct": 27.55
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.174113,
+          "fwht_rel_rmse": 0.140466,
+          "error_change_pct": 19.32
+        }
+      },
+      {
+        "tensor": "model.layers.10.self_attn.q_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 1.002671,
+          "fwht_rel_rmse": 0.718374,
+          "error_change_pct": 28.35
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.176535,
+          "fwht_rel_rmse": 0.140128,
+          "error_change_pct": 20.62
+        }
+      },
+      {
+        "tensor": "model.layers.10.self_attn.v_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 1.044986,
+          "fwht_rel_rmse": 0.721454,
+          "error_change_pct": 30.96
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.180065,
+          "fwht_rel_rmse": 0.140664,
+          "error_change_pct": 21.88
+        }
+      },
+      {
+        "tensor": "model.layers.11.conv.out_proj.weight",
+        "shape": [
+          2048,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 1.420807,
+          "fwht_rel_rmse": 0.715915,
+          "error_change_pct": 49.61
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.227288,
+          "fwht_rel_rmse": 0.139746,
+          "error_change_pct": 38.52
+        }
+      },
+      {
+        "tensor": "model.layers.12.self_attn.k_proj.weight",
+        "shape": [
+          512,
+          2048
+        ],
+        "dtype": "bfloat16",
+        "q2": {
+          "bits": 2,
+          "naive_rel_rmse": 1.145135,
+          "fwht_rel_rmse": 0.719286,
+          "error_change_pct": 37.19
+        },
+        "q4": {
+          "bits": 4,
+          "naive_rel_rmse": 0.192843,
+          "fwht_rel_rmse": 0.14035,
+          "error_change_pct": 27.22
+        }
+      }
+    ]
+  },
+  "vocab_horizon": {
+    "tensor": "model.embed_tokens.weight",
+    "shape": [
+      128000,
+      2048
+    ],
+    "probe_type": "synthetic_rmsnorm_mixed",
+    "positions": 4,
+    "argmax_misses": 0,
+    "top10_misses": 0,
+    "mean_rows_pruned_pct": 0.0,
+    "mean_pages_skipped_pct": 0.0,
+    "fallbacks": 4,
+    "dense_int8_ms": 30.309,
+    "argmax_ms": 30.286,
+    "argmax_speedup": 1.0,
+    "top10_ms": 77.195,
+    "top10_speedup": 0.39
+  }
+}

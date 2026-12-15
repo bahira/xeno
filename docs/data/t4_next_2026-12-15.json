@@ -1,0 +1,76 @@
+{
+  "date": "2026-12-15T22:34:54Z",
+  "gpu": "Tesla T4",
+  "arch": "sm_75",
+  "driver": "580.82.07",
+  "cuda_version": "13.0",
+  "source_notebook": "papers/notebooks/XENO_T4_NEXT_2026_12_15.ipynb",
+  "cuda_probes": {
+    "top7_3bit_v2": {
+      "shape": "4096x8192 BF16",
+      "raw_bf16_ms": 0.464,
+      "raw_bw_gb_s": 144.77,
+      "top7_ms": 0.200,
+      "top7_vram_gb_s": 232.89,
+      "top7_eff_bw_gb_s": 335.84,
+      "speedup": 2.32,
+      "max_abs_err_vs_fp64": 2.615e-05,
+      "status": "PASS"
+    },
+    "holder_kv": {
+      "tokens": 524288,
+      "pruned_pct": 97.50,
+      "hits_bruteforce": 2136,
+      "hits_holder": 2136,
+      "recall_pct": 100.0,
+      "bruteforce_ms": 1.572,
+      "holder_ms": 0.081,
+      "speedup": 19.41,
+      "status": "PASS"
+    },
+    "wave3d": {
+      "grid": "512x512x512 (134.2M voxels, 12 steps)",
+      "active_tiles": 3640,
+      "total_tiles": 262144,
+      "pruned_pct": 98.61,
+      "raw_vram_mib": 1536.0,
+      "xeno_vram_mib": 24.3,
+      "vram_ratio": 63.1,
+      "raw_ms": 91.87,
+      "xeno_ms": 1.47,
+      "speedup": 62.65,
+      "diffs": 0,
+      "status": "PASS"
+    }
+  },
+  "clock_throttling": {
+    "samples": 65,
+    "iters": 580,
+    "sm_clock_min_mhz": 780,
+    "sm_clock_median_mhz": 810,
+    "sm_clock_max_mhz": 870,
+    "sm_clock_rated_mhz": 1590,
+    "power_w_approx": 68.0,
+    "temp_c": 64
+  },
+  "reduce_2pass_cuda": {
+    "status": "PASS",
+    "cases": [
+      {"n": 1048576, "one_block_ms": 0.680, "two_pass_ms": 0.017, "bw_gb_s": 241.2, "speedup": 39.13, "err": 9.208e-07},
+      {"n": 16777216, "one_block_ms": 21.660, "two_pass_ms": 0.262, "bw_gb_s": 255.8, "speedup": 82.57, "err": 5.345e-07},
+      {"n": 67108864, "one_block_ms": 86.618, "two_pass_ms": 1.019, "bw_gb_s": 263.5, "speedup": 85.01, "err": 2.757e-07}
+    ]
+  },
+  "pinned_offload_64mb": {
+    "pageable_h2d_ms": 14.672,
+    "pageable_bw_gb_s": 4.57,
+    "pinned_h2d_ms": 5.494,
+    "pinned_bw_gb_s": 12.21,
+    "pinned_speedup": 2.67,
+    "matmul_alone_ms": 35.826,
+    "copy_plus_matmul_ms": 35.894,
+    "hidden_pct": 98.8,
+    "status": "PASS"
+  },
+  "notes": "Cells 14-18 halted at Cell 14 due to missing -D_POSIX_C_SOURCE=200809L in strict -std=c99 and %llu printf mismatch; fixed in papers/notebooks/XENO_T4_NEXT_2026_12_15.ipynb."
+}
