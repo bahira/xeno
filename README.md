@@ -111,6 +111,8 @@ python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tes
 | **C99 / SIMD Core** | [`core/`](core/), `CMakeLists.txt` | Lossless `BF16` codecs, `XENO-SIMD v7` (`vpshufb`), `XENO-CPU v6` (`tANS`), and `24` CTest suites (`ASAN`/`UBSAN` audited, incl. `xpv4_mmap_parity`) |
 | **XPv4 Exact Pruning & Mmap** | [`core/xeno_xpv4.h`](core/xeno_xpv4.h), [`core/xeno_xpv4_mmap.h`](core/xeno_xpv4_mmap.h) | Dual-bound (`UB_box` / `UB_ball`) exact pruning, 4-row unrolled `INT8` pre-filter (`2.09×` at 1M), and 4 KiB-paged out-of-core `.xpv4` mmap |
 | **`XENO-OS` VFS & `XL` Bridge** | [`osfs/`](osfs/libxenofs.c), [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | Transparent compressed VFS (`LD_PRELOAD` `PROT_NONE`/`SIGSEGV` lazy memfd + Windows `GetFileAttributesEx`/`CreateFileMapping` IAT) executing compiled `xeno-lang` kernels |
+| **`xeno-xpv4-mcp` (C99 MCP/CLI)** | [`tools/xeno_xpv4_mcp.c`](tools/xeno_xpv4_mcp.c) | Zero-dependency C99 stdio MCP JSON-RPC 2.0 server & CLI (`xpv4_build_mmap`, `xpv4_search_mmap`, `xeno_compress_check`, `--health`) |
+| **Omarchy Local-AI & Podman** | [`integrations/omarchy/`](integrations/omarchy/README.md), [`bahira/omarchy-xeno`](https://github.com/bahira/omarchy-xeno) | Offline Podman `llama-server` + `XENO-OS` sidecar, `local.json` collector preset, Quickshell bar widget/panel & Arch `PKGBUILD` |
 | **CUDA Kernels** | [`core/cuda/`](core/cuda/README.md) | 6 standalone `sm_75+` kernels + [T4 Reproducibility Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
 | **`xenocodec` & `xeno_py`** | [`xeno_py/`](xeno_py/README.md) | PyPI `xenocodec` distribution + in-repo Python/PyTorch bindings: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `VectorDB`, `XenoInfLinear` |
 | **CLI & Model Tools** | `cli/`, `qwen4_xnt.py`, `scripts/` | `.xnt` packer/unpacker, multi-shard `attach_xnt_model` (cold compressed + hot MoE experts), and `SHA-256` shard verification |
@@ -142,6 +144,7 @@ python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tes
 | **Compiled Kernels (`XL`)** | [`bahira/xeno-lang`](https://github.com/bahira/xeno-lang) | AI-native domain compiler (`74/77` kernels beat `gcc -O2`) + WebGPU/CUDA |
 | **Dual-Bound Atlas** | [`bahira/xen0`](https://github.com/bahira/xen0) | Interactive dual-bound atlas & verifiable RAG (`167×` / `200×` certs) |
 | **Transparent VFS (`XENO-OS`)** | [`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs) | Linux `LD_PRELOAD` + Windows IAT lazy VFS & `XL`-in-`XENO-OS` bridge (`17/17` + `25/25` lazy) |
+| **Omarchy Plugin & AUR** | [`bahira/omarchy-xeno`](https://github.com/bahira/omarchy-xeno) | Quickshell bar widget/panel (`dev.bahira.xeno`), Arch `PKGBUILD` (`xeno-xpv4-mcp` + `xenofs`), and Podman integration |
 | **CUDA `.xnt` Decoder** | [`bahira/xnt-gpu`](https://github.com/bahira/xnt-gpu) | Standalone `sm_75` `.xnt` GPU decoder (`3.9×` GPU/CPU bit-exact on T4) |
 | **Symbolic & MCP** | [`bahira/superspear`](https://github.com/bahira/superspear) | Symbolic verification kernels & MCP toolchain |
 | **GGUF Sidecar** | [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp) | Lossless GGUF sidecar (`66.68%` SHA-256 verified) & CLI wrapper |

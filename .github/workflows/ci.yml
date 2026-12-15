@@ -161,4 +161,5 @@ jobs:
           # xeno_py/tests/test_xeno_py.py skips itself when the compiled
           # xeno_spear_v3 library is absent, which is expected here.
           python -m pytest tests/test_qwen4_xnt_generic.py tests/test_qwen4_xnt_stream.py \
-            tests/test_xeno_inf.py tests/test_notebooks_syntax.py xeno_py/tests/test_xeno_py.py -q --maxfail=1
+            tests/test_xeno_inf.py tests/test_notebooks_syntax.py tests/test_xpv4_mcp.py \
+            tests/test_omarchy_integration.py xeno_py/tests/test_xeno_py.py -q --maxfail=1

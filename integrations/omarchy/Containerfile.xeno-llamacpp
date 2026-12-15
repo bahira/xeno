@@ -1,0 +1,92 @@
+# Multi-stage reproducible OCI/Podman definition for XENO-BF16 llama.cpp + XENO-OS v3 + XPv4 MCP
+# Build from the XENO-2765 repository root:
+#   podman build -f integrations/omarchy/Containerfile.xeno-llamacpp -t xeno-llamacpp:latest .
+
+ARG BASE=docker.io/library/archlinux:latest
+
+FROM ${BASE} AS builder
+
+ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
+ARG LLAMA_CPP_COMMIT=756aea7
+ARG GGML_NATIVE=OFF
+
+RUN pacman -Syu --noconfirm --needed base-devel cmake ninja git curl
+
+WORKDIR /src
+COPY core/ /src/core/
+COPY osfs/ /src/osfs/
+COPY tools/ /src/tools/
+COPY integrations/llama.cpp/ /src/integrations/llama.cpp/
+
+# 1. Build XENO-OS v3 (libxenofs.so + xenofs_pack) and XPv4 stdio MCP server (xeno-xpv4-mcp)
+RUN mkdir -p /out/usr/local/bin /out/usr/local/lib \
+ && gcc -O3 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC \
+      /src/osfs/libxenofs.c -o /out/usr/local/lib/libxenofs.so -ldl \
+ && gcc -O3 -mavx2 -I/src/core \
+      /src/osfs/xenofs_pack.c -o /out/usr/local/bin/xenofs_pack -lm \
+ && gcc -O2 -mavx2 -mbmi2 -mfma -ffp-contract=off -fopenmp -std=c99 -Wall -Wextra -I/src/core \
+      /src/tools/xeno_xpv4_mcp.c -o /out/usr/local/bin/xeno-xpv4-mcp -lm \
+ && ln -sf xeno-xpv4-mcp /out/usr/local/bin/xeno_xpv4_mcp
+
+# 2. Clone pinned llama.cpp, apply XENO-BF16 v4 ggml-cpu hook patch, and build llama-server
+RUN git clone --filter=blob:none "${LLAMA_CPP_REPO}" /tmp/llama-cpp-xeno \
+ && git -C /tmp/llama-cpp-xeno checkout --quiet "${LLAMA_CPP_COMMIT}" \
+ && cp /src/integrations/llama.cpp/xeno_ggml_hook.c /tmp/llama-cpp-xeno/ggml/src/ggml-cpu/ \
+ && cp /src/core/bf16/xeno_bf16_v3.c \
+       /src/core/bf16/xeno_bf16_v3.h \
+       /src/core/bf16/xeno_container.h \
+       /src/core/bf16/xeno_platform.h \
+       /tmp/llama-cpp-xeno/ggml/src/ggml-cpu/ \
+ && git -C /tmp/llama-cpp-xeno apply /src/integrations/llama.cpp/xeno_bf16_ggml.patch \
+ && cmake -S /tmp/llama-cpp-xeno -B /tmp/llama-cpp-xeno/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_NATIVE="${GGML_NATIVE}" \
+      -DGGML_AVX2=ON \
+      -DGGML_FMA=ON \
+      -DGGML_F16C=ON \
+      -DGGML_BMI2=ON \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_BUILD_TESTS=OFF \
+      -DLLAMA_BUILD_EXAMPLES=OFF \
+      -DLLAMA_CURL=OFF \
+      -DLLAMA_OPENSSL=OFF \
+ && cmake --build /tmp/llama-cpp-xeno/build --parallel --target llama-server llama-bench \
+ && install -Dm755 /tmp/llama-cpp-xeno/build/bin/llama-server /out/usr/local/bin/llama-server \
+ && install -Dm755 /tmp/llama-cpp-xeno/build/bin/llama-bench /out/usr/local/bin/llama-bench \
+ && strip /out/usr/local/bin/llama-server /out/usr/local/bin/llama-bench \
+          /out/usr/local/bin/xenofs_pack /out/usr/local/bin/xeno-xpv4-mcp \
+          /out/usr/local/lib/libxenofs.so
+
+FROM ${BASE} AS runtime
+
+RUN pacman -Syu --noconfirm --needed gcc-libs curl bash \
+ && pacman -Scc --noconfirm \
+ && rm -rf /var/cache/pacman/pkg/*
+
+COPY --from=builder /out/usr/local/bin/ /usr/local/bin/
+COPY --from=builder /out/usr/local/lib/ /usr/local/lib/
+
+RUN ldconfig && mkdir -p /models /data
+
+# XENO runtime defaults:
+# - XENO_GGML_BF16=1 enables the lossless XENO-BF16 v4 ggml-cpu mul_mat hook (75.75% weight RAM)
+# - Optional VFS lazy mmap: pass -e LD_PRELOAD=/usr/local/lib/libxenofs.so at runtime
+ENV PATH="/usr/local/bin:/usr/bin:/bin" \
+    XENO_GGML_BF16="1" \
+    XENO_GGML_VERIFY="0" \
+    XENO_OS_LAZY="1" \
+    XENO_OS_LAZY_MIN="96" \
+    XENO_OS_LAZY_WINDOW_MB="64"
+
+LABEL org.opencontainers.image.title="xeno-llamacpp" \
+      org.opencontainers.image.description="Omarchy-aligned offline llama.cpp server with XENO-BF16 v4 ggml-cpu hook, XENO-OS v3 libxenofs.so, and xeno-xpv4-mcp" \
+      org.opencontainers.image.source="https://github.com/bahira/xeno" \
+      org.opencontainers.image.licenses="MIT"
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=10s --timeout=4s --start-period=15s --retries=6 \
+    CMD curl -fsS --max-time 3 http://127.0.0.1:8080/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/llama-server", "--host", "0.0.0.0", "--port", "8080", "--offline", "--no-webui"]

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "xeno-xpv4": {
+      "command": "xeno-xpv4-mcp",
+      "args": ["--mcp"],
+      "env": {
+        "OMP_NUM_THREADS": "4"
+      }
+    }
+  }
+}
