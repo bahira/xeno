@@ -821,6 +821,77 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
         return -1;
     }
 
+    if (use_fallback) {
+        const uint32_t bias_x_u = (uint32_t)(128 * q.xsum);
+        const int32_t bias_x = (int32_t)bias_x_u;
+        const double xsc = (double)q.xsc;
+
+        #pragma omp parallel
+        {
+            int tid = 0;
+#if defined(_OPENMP)
+            tid = omp_get_thread_num();
+#endif
+            XenoVHPair *my_top = tls_top + (size_t)tid * k;
+            uint32_t my_cnt = 0;
+            float my_tau_f = -FLT_MAX;
+
+            #pragma omp for schedule(static)
+            for (int64_t b = 0; b < (int64_t)n_blocks; b++) {
+                uint32_t start = idx->blk_meta[b].start;
+                uint32_t len   = idx->blk_meta[b].len;
+                uint32_t i = 0;
+                for (; i + 8u <= len; i += 8u) {
+                    int32_t dots[8];
+                    xeno_vh_dot8_u8s8(idx->wq + (size_t)(start + i) * d_pad, d_pad, q.xq, dots);
+                    for (uint32_t j = 0; j < 8u; j++) {
+                        uint32_t r = start + i + j;
+                        float z = (float)((double)(dots[j] - bias_x) * (double)idx->wsc[r] * xsc);
+                        if (idx->has_bias) z += idx->bias[r];
+                        if (my_cnt < k || z >= my_tau_f) {
+                            xeno_vh_topk_insert(my_top, k, &my_cnt, r, z);
+                            if (my_cnt == k) my_tau_f = my_top[k - 1u].score;
+                        }
+                    }
+                }
+                for (; i < len; i++) {
+                    uint32_t r = start + i;
+                    int32_t dot = xeno_vh_dot_u8s8(idx->wq + (size_t)r * d_pad, q.xq, d_pad);
+                    float z = (float)((double)(dot - bias_x) * (double)idx->wsc[r] * xsc);
+                    if (idx->has_bias) z += idx->bias[r];
+                    if (my_cnt < k || z >= my_tau_f) {
+                        xeno_vh_topk_insert(my_top, k, &my_cnt, r, z);
+                        if (my_cnt == k) my_tau_f = my_top[k - 1u].score;
+                    }
+                }
+            }
+            tls_cnt[tid] = my_cnt;
+        }
+
+        uint32_t out_cnt = 0;
+        for (int t = 0; t < max_t; t++) {
+            const XenoVHPair *src = tls_top + (size_t)t * k;
+            uint32_t cnt = tls_cnt[t];
+            for (uint32_t i = 0; i < cnt; i++) {
+                xeno_vh_topk_insert(out, k, &out_cnt, src[i].id, src[i].score);
+            }
+        }
+        if (stats) {
+            stats->pages_total   = n_pages;
+            stats->pages_opened  = n_pages;
+            stats->blocks_total  = n_blocks;
+            stats->blocks_opened = n_blocks;
+            stats->rows_eval     = idx->vocab;
+            stats->used_fallback = 1;
+        }
+        free(tls_top);
+        free(tls_cnt);
+        free(seed_top);
+        free(pg_ub);
+        xeno_vh_free_query(&q);
+        return (int)out_cnt;
+    }
+
     uint32_t total_pages_opened  = n_seed_pages;
     uint32_t total_blocks_opened = 0;
     for (uint32_t sp = 0; sp < n_seed_pages; sp++) {
@@ -1179,21 +1250,23 @@ static inline int xeno_vh_sample_certified(const XenoVHIndex *idx, const float *
                 }
             }
 
-            double cur_g;
-            #pragma omp atomic read
-            cur_g = global_tau;
-            if (my_tau > cur_g) {
-                #pragma omp critical
-                {
-                    if (my_tau > global_tau) {
-                        #pragma omp atomic write
-                        global_tau = my_tau;
-                    } else if (global_tau > my_tau) {
-                        my_tau = global_tau;
+            if (!use_fallback) {
+                double cur_g;
+                #pragma omp atomic read
+                cur_g = global_tau;
+                if (my_tau > cur_g) {
+                    #pragma omp critical
+                    {
+                        if (my_tau > global_tau) {
+                            #pragma omp atomic write
+                            global_tau = my_tau;
+                        } else if (global_tau > my_tau) {
+                            my_tau = global_tau;
+                        }
                     }
+                } else if (cur_g > my_tau) {
+                    my_tau = cur_g;
                 }
-            } else if (cur_g > my_tau) {
-                my_tau = cur_g;
             }
         }
 
