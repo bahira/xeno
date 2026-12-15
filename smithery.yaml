@@ -1,0 +1,20 @@
+build:
+  dockerfile: Dockerfile.mcp
+  dockerBuildPath: .
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      ompNumThreads:
+        type: number
+        default: 4
+        description: "Optional OpenMP thread count"
+  commandFunction: |-
+    (config) => ({
+      command: 'xeno-xpv4-mcp',
+      args: ['--mcp'],
+      env: {
+        OMP_NUM_THREADS: String(config.ompNumThreads || 4)
+      }
+    })

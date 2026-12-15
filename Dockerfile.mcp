@@ -1,0 +1,23 @@
+# Minimal container for xeno-xpv4-mcp (zero-dependency C99 stdio MCP server)
+# Build: docker build -f Dockerfile.mcp -t xeno-xpv4-mcp .
+# Run:   docker run -i --rm xeno-xpv4-mcp
+FROM debian:bookworm-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc \
+        libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY core ./core
+COPY tools/xeno_xpv4_mcp.c ./tools/xeno_xpv4_mcp.c
+
+RUN gcc -O2 -std=c99 -Wall -Wextra -Icore tools/xeno_xpv4_mcp.c -o /usr/local/bin/xeno-xpv4-mcp -lm \
+    && /usr/local/bin/xeno-xpv4-mcp --health
+
+FROM debian:bookworm-slim
+
+COPY --from=builder /usr/local/bin/xeno-xpv4-mcp /usr/local/bin/xeno-xpv4-mcp
+
+ENTRYPOINT ["xeno-xpv4-mcp"]
+CMD ["--mcp"]

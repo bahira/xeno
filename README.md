@@ -71,6 +71,18 @@ python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tes
 
 > **Note on `bench_repro.sh`:** It compiles and runs three XPv4 pruning benchmarks and one Python codec round-trip test without downloading the 33-shard `Qwen4-35B-A3B` checkpoint. To audit all Hugging Face shards sequentially with ~3 GB peak disk, run `python scripts/verify_all_shards.py` against [`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO).
 
+### 4. MCP Quickstart (5-Line JSON — Claude Code & Cursor)
+
+Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_xpv4_mcp.c)) for exact `XPv4Mmap` Top-K retrieval (`314×` RAM cut), private FWHT (`ortho_seed`), and lossless `BF16` checks — packaged with [`smithery.yaml`](smithery.yaml), [`glama.json`](glama.json), and [`Dockerfile.mcp`](Dockerfile.mcp) ([Directory guide](docs/MCP_DIRECTORY.md)):
+
+```json
+{ "mcpServers": {
+    "xeno-xpv4": {
+      "command": "xeno-xpv4-mcp", "args": ["--mcp"]
+    }
+} }
+```
+
 ---
 
 ## Live Demo & XPv4 Benchmark
