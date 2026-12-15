@@ -1,0 +1,68 @@
+XENO XPv4 CPU-Optimal Engine & Benchmark
+  SIMD: AVX2 | BMI: BMI2 | OpenMP threads: 4 | CHUNK=16, SUPERPAGE=256
+
+=== [1] CORRECTNESS VERIFICATION SUITE ===
+  [1A] Bound admissibility (N=65537, 4097 chunks): viol_IP=0 viol_L2=0 -> PASS
+  [1B] Top-1  (gamma=0): top1=#35220 (0.235244) pruned=99.90% -> PASS
+  [1B] Top-8  (gamma=0): top1=#35220 (0.235244) pruned=99.63% -> PASS
+  [1B] Top-16 (gamma=0): top1=#35220 (0.235244) pruned=99.59% -> PASS
+  [1B] Top-1  (gamma=1): top1=#35172 (0.058818) pruned=68.86% -> PASS
+  [1B] Top-8  (gamma=1): top1=#35172 (0.058818) pruned=62.48% -> PASS
+  [1B] Top-16 (gamma=1): top1=#35172 (0.058818) pruned=57.70% -> PASS
+  [1C] Non-aligned D=48 (d_pad=64, N=8195, gamma=1): -> PASS
+  [1D] O2 Softmax (gamma=0, beta=24, dcut=28): max|dEV|=1.86e-09 |dlnZ|=1.12e-09 |dS|=4.61e-09 rel|dNeff|=4.61e-09 (Neff=49377.46, surv=65537) -> PASS
+  [1D] O2 Softmax (gamma=1, beta=24, dcut=28): max|dEV|=4.66e-10 |dlnZ|=2.78e-10 |dS|=1.56e-10 rel|dNeff|=1.56e-10 (Neff=53338.57, surv=65537) -> PASS
+  [1D] O2 Softmax (gamma=0, beta=160, dcut=28): max|dEV|=6.11e-07 |dlnZ|=4.36e-07 |dS|=1.61e-07 rel|dNeff|=1.29e-07 (Neff=4.07, surv=289) -> PASS
+  [1D] O2 Softmax (gamma=1, beta=160, dcut=28): max|dEV|=7.45e-08 |dlnZ|=1.63e-09 |dS|=3.81e-09 rel|dNeff|=3.79e-09 (Neff=235.98, surv=62921) -> PASS
+  [1E] Dinkelbach fractional: idx=#35220 (ref #35220) ratio=0.393818 err=1.67e-16 iters=2 -> PASS
+  [1F] Active-Mask (gamma=0, mask#0): top1=#35220 pruned=99.61% -> PASS
+  [1F] Active-Mask (gamma=0, mask#1): top1=#35150 pruned=99.61% -> PASS
+  [1F] Active-Mask (gamma=0, mask#2): top1=#37520 pruned=98.78% -> PASS
+  [1F] Active-Mask (gamma=1, mask#0): top1=#35153 pruned=99.56% -> PASS
+  [1F] Active-Mask (gamma=1, mask#1): top1=#35157 pruned=99.59% -> PASS
+  [1F] Active-Mask (gamma=1, mask#2): top1=#35209 pruned=99.44% -> PASS
+ALL CORRECTNESS TESTS PASSED (0 MISSES).
+
+=== [2] MULTI-SCALE PERFORMANCE BENCHMARK (64D) ===
+--- [Clustered-64K | N=65536, D=64 | build=8.3 ms | total=17.2 MiB, L3-pages=0.05 MiB] ---
+  Top-8 (IP): XPv4=  0.008 ms | BruteSIMD=  0.141 ms | Speedup= 18.23x | Pruned= 99.61% | EXACT
+  Top-8 (L2): XPv4=  0.008 ms | BruteSIMD=  0.140 ms | Speedup= 16.90x | Pruned= 99.61% | EXACT
+  O2 Softmax: XPv4=  0.134 ms | BruteFP64=  1.700 ms | Speedup= 12.68x | Pruned= 75.06% | err=2.6e-07
+  Dinkelbach: XPv4=  0.016 ms | BruteFP64=  1.335 ms | Speedup= 83.30x | Pruned= 99.61% | iters=2 EXACT
+  Mask-32 L2: XPv4=  0.019 ms | BruteSIMD=  0.199 ms | Speedup= 10.40x | Pruned= 99.61% | EXACT
+
+--- [Isotropic-64K | N=65536, D=64 | build=8.2 ms | total=17.2 MiB, L3-pages=0.05 MiB] ---
+  Top-8 (IP): XPv4=  0.145 ms | BruteSIMD=  0.138 ms | Speedup=  0.95x | Pruned=  0.00% | EXACT
+  Top-8 (L2): XPv4=  0.160 ms | BruteSIMD=  0.141 ms | Speedup=  0.88x | Pruned=  0.00% | EXACT
+  O2 Softmax: XPv4=  1.062 ms | BruteFP64=  1.706 ms | Speedup=  1.61x | Pruned=  7.58% | err=1.1e-06
+  Dinkelbach: XPv4=  0.286 ms | BruteFP64=  1.333 ms | Speedup=  4.66x | Pruned=  0.00% | iters=2 EXACT
+  Mask-32 L2: XPv4=  0.362 ms | BruteSIMD=  0.199 ms | Speedup=  0.55x | Pruned=  0.00% | EXACT
+
+--- [Clustered-256K | N=262144, D=64 | build=33.3 ms | total=68.7 MiB, L3-pages=0.22 MiB] ---
+  Top-8 (IP): XPv4=  0.015 ms | BruteSIMD=  1.312 ms | Speedup= 89.94x | Pruned= 99.90% | EXACT
+  Top-8 (L2): XPv4=  0.017 ms | BruteSIMD=  1.250 ms | Speedup= 75.42x | Pruned= 99.90% | EXACT
+  O2 Softmax: XPv4=  0.778 ms | BruteFP64=  6.897 ms | Speedup=  8.86x | Pruned= 76.18% | err=2.5e-06
+  Dinkelbach: XPv4=  0.030 ms | BruteFP64=  5.451 ms | Speedup=184.63x | Pruned= 99.90% | iters=2 EXACT
+  Mask-32 L2: XPv4=  0.081 ms | BruteSIMD=  1.211 ms | Speedup= 14.92x | Pruned= 99.90% | EXACT
+
+--- [Isotropic-256K | N=262144, D=64 | build=33.2 ms | total=68.7 MiB, L3-pages=0.22 MiB] ---
+  Top-8 (IP): XPv4=  1.755 ms | BruteSIMD=  1.305 ms | Speedup=  0.74x | Pruned=  0.00% | EXACT
+  Top-8 (L2): XPv4=  2.018 ms | BruteSIMD=  1.808 ms | Speedup=  0.90x | Pruned=  0.00% | EXACT
+  O2 Softmax: XPv4=  6.799 ms | BruteFP64=  9.995 ms | Speedup=  1.47x | Pruned=  8.01% | err=7.2e-07
+  Dinkelbach: XPv4=  3.828 ms | BruteFP64=  7.772 ms | Speedup=  2.03x | Pruned=  0.00% | iters=2 EXACT
+  Mask-32 L2: XPv4=  2.264 ms | BruteSIMD=  1.621 ms | Speedup=  0.72x | Pruned=  0.00% | EXACT
+
+--- [Clustered-1M | N=1048576, D=64 | build=132.0 ms | total=274.9 MiB, L3-pages=0.88 MiB] ---
+  Top-8 (IP): XPv4=  0.049 ms | BruteSIMD=  7.154 ms | Speedup=147.15x | Pruned= 99.90% | EXACT
+  Top-8 (L2): XPv4=  0.056 ms | BruteSIMD=  7.211 ms | Speedup=129.27x | Pruned= 99.90% | EXACT
+  O2 Softmax: XPv4=  3.819 ms | BruteFP64= 27.604 ms | Speedup=  7.23x | Pruned= 76.09% | err=3.0e-08
+  Dinkelbach: XPv4=  0.093 ms | BruteFP64= 21.647 ms | Speedup=231.71x | Pruned= 99.90% | iters=2 EXACT
+  Mask-32 L2: XPv4=  0.254 ms | BruteSIMD=  6.952 ms | Speedup= 27.38x | Pruned= 99.90% | EXACT
+
+--- [Isotropic-1M | N=1048576, D=64 | build=130.8 ms | total=274.9 MiB, L3-pages=0.88 MiB] ---
+  Top-8 (IP): XPv4=  6.865 ms | BruteSIMD=  7.108 ms | Speedup=  1.04x | Pruned=  0.00% | EXACT
+  Top-8 (L2): XPv4=  8.029 ms | BruteSIMD=  7.070 ms | Speedup=  0.88x | Pruned=  0.00% | EXACT
+  O2 Softmax: XPv4= 24.312 ms | BruteFP64= 27.631 ms | Speedup=  1.14x | Pruned=  7.72% | err=3.4e-07
+  Dinkelbach: XPv4= 14.745 ms | BruteFP64= 21.425 ms | Speedup=  1.45x | Pruned=  0.00% | iters=2 EXACT
+  Mask-32 L2: XPv4=  7.312 ms | BruteSIMD=  7.131 ms | Speedup=  0.98x | Pruned=  0.00% | EXACT
+
