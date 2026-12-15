@@ -70,9 +70,9 @@ bash bench_repro.sh
 - **Audit CLI:** [`bahira/xeno-audit-cli`](https://github.com/bahira/xeno-audit-cli)
 - **Sponsorship & Engineering Audits:** [Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira)
 
-## Ecosystem roadmap
+## Reproducible GPU validation
 
-See [ROADMAP.md](ROADMAP.md) for the prioritized top-10 plan, verified implementation status, blockers, and release acceptance gates.
+The [Tesla T4 Colab notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) rebuilds the CUDA targets for `sm_75`, runs three standalone correctness/performance probes, and exports raw logs plus a hardware/software manifest. See [ROADMAP.md](ROADMAP.md) for the prioritized top-10 plan, verified implementation status, blockers, and release acceptance gates.
 
 ## License & Citation
 
