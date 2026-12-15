@@ -141,6 +141,62 @@ VH_API int xeno_vh_lib_sample_certified(
     return xeno_vh_sample_certified(idx, x, temperature, seed, out_id, out_gscore, stats);
 }
 
+VH_API int xeno_vh_lib_masked_argmax(
+    const XenoVHIndex *idx,
+    const float *x,
+    const uint64_t *allowed_mask,
+    uint32_t *out_id,
+    float *out_score,
+    XenoVHStats *stats)
+{
+    return xeno_vh_masked_argmax(idx, x, allowed_mask, out_id, out_score, stats);
+}
+
+VH_API int xeno_vh_lib_masked_topk(
+    const XenoVHIndex *idx,
+    const float *x,
+    int k,
+    const uint64_t *allowed_mask,
+    uint32_t *out_ids,
+    float *out_scores,
+    uint32_t *out_count,
+    XenoVHStats *stats)
+{
+    if (!idx || !x || !out_ids || !out_scores || k <= 0) {
+        return -1;
+    }
+    uint32_t k_eff = ((uint32_t)k > idx->vocab) ? idx->vocab : (uint32_t)k;
+    if (k_eff == 0u) {
+        return -1;
+    }
+
+    XenoVHPair stack_pairs[256];
+    XenoVHPair *pairs = stack_pairs;
+    int heap_alloc = 0;
+    if (k_eff > 256u) {
+        pairs = (XenoVHPair *)malloc((size_t)k_eff * sizeof(XenoVHPair));
+        if (!pairs) {
+            return -2;
+        }
+        heap_alloc = 1;
+    }
+
+    uint32_t cnt = 0u;
+    int rc = xeno_vh_masked_topk(idx, x, k_eff, allowed_mask, pairs, &cnt, stats);
+    if (rc == 0) {
+        for (uint32_t i = 0u; i < cnt; i++) {
+            out_ids[i]    = pairs[i].id;
+            out_scores[i] = pairs[i].score;
+        }
+        if (out_count) *out_count = cnt;
+    }
+
+    if (heap_alloc) {
+        free(pairs);
+    }
+    return rc;
+}
+
 VH_API int xeno_vh_lib_sample_dense_oracle(
     const XenoVHIndex *idx,
     const float *x,

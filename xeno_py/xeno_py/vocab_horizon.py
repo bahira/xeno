@@ -219,6 +219,28 @@ def load_vocab_horizon_lib():
     ]
     lib.xeno_vh_lib_sample_dense_oracle.restype = c_int
 
+    lib.xeno_vh_lib_masked_argmax.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(c_float),
+        ctypes.POINTER(XenoVHStats),
+    ]
+    lib.xeno_vh_lib_masked_argmax.restype = c_int
+
+    lib.xeno_vh_lib_masked_topk.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_int,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(XenoVHStats),
+    ]
+    lib.xeno_vh_lib_masked_topk.restype = c_int
+
     _LIB_CACHE = lib
     return lib
 
@@ -409,3 +431,75 @@ class VocabHorizon:
         if rc != 0:
             raise RuntimeError(f"xeno_vh_lib_sample_dense_oracle failed with code {rc}")
         return int(out_id.value), float(out_gscore.value)
+
+    def _pack_allowed_mask(self, allowed_mask):
+        if allowed_mask is None:
+            return None
+        n_words = (self.vocab + 63) // 64
+        arr = np.asarray(allowed_mask)
+        if arr.dtype == np.uint64 and arr.ndim == 1 and arr.shape[0] == n_words:
+            return np.ascontiguousarray(arr, dtype=np.uint64)
+        bool_mask = np.asarray(allowed_mask, dtype=bool)
+        if bool_mask.ndim != 1 or bool_mask.shape[0] != self.vocab:
+            raise ValueError(
+                f"allowed_mask must have shape ({self.vocab},) or ({n_words},) uint64, got {bool_mask.shape}"
+            )
+        words = np.zeros(n_words, dtype=np.uint64)
+        idx = np.flatnonzero(bool_mask).astype(np.uint64)
+        if idx.size:
+            np.bitwise_or.at(words, idx >> np.uint64(6), np.uint64(1) << (idx & np.uint64(63)))
+        return words
+
+    def masked_argmax(self, x, allowed_mask, return_stats=False):
+        """Grammar-masked certified Top-1 over allowed_mask (0 misses vs masked dense logits)."""
+        self._check_open()
+        x_arr = self._validate_x(x)
+        mask_u64 = self._pack_allowed_mask(allowed_mask)
+        mask_ptr = mask_u64.ctypes.data if mask_u64 is not None else None
+        out_id = ctypes.c_uint32()
+        out_score = ctypes.c_float()
+        st = XenoVHStats()
+        rc = self._lib.xeno_vh_lib_masked_argmax(
+            self._ptr,
+            x_arr.ctypes.data,
+            mask_ptr,
+            ctypes.byref(out_id),
+            ctypes.byref(out_score),
+            ctypes.byref(st),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_vh_lib_masked_argmax failed with code {rc} (empty or invalid mask)")
+        if return_stats:
+            return int(out_id.value), float(out_score.value), st.to_dict(self.vocab)
+        return int(out_id.value), float(out_score.value)
+
+    def masked_topk(self, x, k=10, allowed_mask=None, return_stats=False):
+        """Grammar-masked certified Top-K over allowed_mask (0 misses vs masked dense logits)."""
+        self._check_open()
+        x_arr = self._validate_x(x)
+        k_int = int(k)
+        if k_int <= 0:
+            raise ValueError(f"k must be > 0, got {k}")
+        k_eff = min(k_int, self.vocab)
+        mask_u64 = self._pack_allowed_mask(allowed_mask)
+        mask_ptr = mask_u64.ctypes.data if mask_u64 is not None else None
+        out_ids = np.empty(k_eff, dtype=np.uint32)
+        out_scores = np.empty(k_eff, dtype=np.float32)
+        out_cnt = ctypes.c_uint32()
+        st = XenoVHStats()
+        rc = self._lib.xeno_vh_lib_masked_topk(
+            self._ptr,
+            x_arr.ctypes.data,
+            k_eff,
+            mask_ptr,
+            out_ids.ctypes.data,
+            out_scores.ctypes.data,
+            ctypes.byref(out_cnt),
+            ctypes.byref(st),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_vh_lib_masked_topk failed with code {rc} (empty or invalid mask)")
+        cnt = int(out_cnt.value)
+        if return_stats:
+            return out_ids[:cnt], out_scores[:cnt], st.to_dict(self.vocab)
+        return out_ids[:cnt], out_scores[:cnt]

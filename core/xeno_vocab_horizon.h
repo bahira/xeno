@@ -2001,6 +2001,273 @@ static inline int xeno_vh_argmax(const XenoVHIndex *idx, const float *h,
     return 0;
 }
 
+static inline int xeno_vh_tok_allowed(const uint64_t *allowed_mask, uint32_t tok_id) {
+    if (!allowed_mask) return 1;
+    return ((allowed_mask[tok_id >> 6] >> (tok_id & 63u)) & 1ULL) != 0ULL;
+}
+
+/*
+ * Grammar-Masked Certified Exact Top-K:
+ *   allowed_mask: packed uint64_t bitset of ceil(V/64) words indexed by original
+ *   token ID (bit t set => token t is permitted; NULL => all tokens permitted).
+ *   Skips whole 16-row blocks with zero allowed tokens in O(1) after a single pass,
+ *   then applies dual Ball ∩ AABB pruning over active blocks with 0 misses.
+ *   Returns -1 if no tokens are permitted (or invalid args).
+ */
+static inline int xeno_vh_masked_topk(const XenoVHIndex *idx, const float *h, uint32_t k,
+                                      const uint64_t *allowed_mask,
+                                      XenoVHPair *out, uint32_t *out_count,
+                                      XenoVHStats *stats) {
+    if (!idx || !h || !out || k == 0u) return -1;
+    if (!allowed_mask) {
+        if (k > idx->vocab) return -1;
+        int rc = xeno_vh_topk(idx, h, k, out, stats);
+        if (rc == 0 && out_count) *out_count = k;
+        return rc;
+    }
+
+    const uint32_t n_pages  = idx->n_pages;
+    const uint32_t n_blocks = idx->n_blocks;
+    const uint32_t d_pad    = idx->d_pad;
+
+    uint8_t *blk_active = (uint8_t *)calloc((size_t)n_blocks, 1u);
+    uint8_t *pg_active  = (uint8_t *)calloc((size_t)n_pages, 1u);
+    if (!blk_active || !pg_active) {
+        free(blk_active); free(pg_active);
+        return -1;
+    }
+
+    uint32_t n_allowed = 0u;
+    for (uint32_t b = 0u; b < n_blocks; b++) {
+        uint32_t start = idx->blk_meta[b].start;
+        uint32_t len   = idx->blk_meta[b].len;
+        uint8_t any = 0u;
+        for (uint32_t i = 0u; i < len; i++) {
+            if (xeno_vh_tok_allowed(allowed_mask, idx->orig_id[start + i])) {
+                any = 1u;
+                n_allowed++;
+            }
+        }
+        if (any) {
+            blk_active[b] = 1u;
+            pg_active[b / XENO_VH_BLOCKS_PER_PG] = 1u;
+        }
+    }
+
+    if (n_allowed == 0u) {
+        if (stats) {
+            stats->pages_total   = n_pages;
+            stats->pages_opened  = 0u;
+            stats->blocks_total  = n_blocks;
+            stats->blocks_opened = 0u;
+            stats->rows_eval     = 0u;
+            stats->used_fallback = 0;
+        }
+        if (out_count) *out_count = 0u;
+        free(blk_active); free(pg_active);
+        return -1;
+    }
+
+    uint32_t k_eff = (k > n_allowed) ? n_allowed : k;
+    XenoVHQuery q;
+    if (xeno_vh_prepare_query(h, idx->dim, d_pad, &q) != 0) {
+        free(blk_active); free(pg_active);
+        return -1;
+    }
+
+    double *pg_ub = (double *)malloc((size_t)n_pages * sizeof(double));
+    XenoVHPair *seed_top = (XenoVHPair *)malloc((size_t)k_eff * sizeof(XenoVHPair));
+    if (!pg_ub || !seed_top) {
+        free(pg_ub); free(seed_top); free(blk_active); free(pg_active);
+        xeno_vh_free_query(&q);
+        return -1;
+    }
+
+    uint32_t seed_p0 = UINT32_MAX, seed_p1 = UINT32_MAX;
+    double best_c0 = -DBL_MAX, best_c1 = -DBL_MAX;
+    for (uint32_t p = 0u; p < n_pages; p++) {
+        if (!pg_active[p]) {
+            pg_ub[p] = -DBL_MAX;
+            continue;
+        }
+        double center_p = 0.0;
+        double b_ub = xeno_vh_ball_ub_and_center(&idx->pg_meta[p], idx->pg_mu + (size_t)p * d_pad, &q, d_pad, &center_p);
+        double a_ub = xeno_vh_box_ub(&idx->pg_meta[p], idx->pg_lo + (size_t)p * d_pad,
+                                     idx->pg_hi + (size_t)p * d_pad, &q, d_pad);
+        pg_ub[p] = (b_ub < a_ub) ? b_ub : a_ub;
+        if (center_p > best_c0) {
+            best_c1 = best_c0; seed_p1 = seed_p0;
+            best_c0 = center_p; seed_p0 = p;
+        } else if (center_p > best_c1) {
+            best_c1 = center_p; seed_p1 = p;
+        }
+    }
+
+    uint32_t seed_cnt = 0u;
+    uint32_t seed_pages[2] = { seed_p0, seed_p1 };
+    uint32_t n_seed_pages = (seed_p1 != UINT32_MAX && seed_p1 != seed_p0) ? 2u : 1u;
+    uint32_t total_pages_opened  = n_seed_pages;
+    uint32_t total_blocks_opened = 0u;
+    uint32_t total_rows_eval     = 0u;
+
+    for (uint32_t sp = 0u; sp < n_seed_pages; sp++) {
+        uint32_t p = seed_pages[sp];
+        uint32_t b0 = p * XENO_VH_BLOCKS_PER_PG;
+        uint32_t b1 = b0 + XENO_VH_BLOCKS_PER_PG;
+        if (b1 > n_blocks) b1 = n_blocks;
+        for (uint32_t b = b0; b < b1; b++) {
+            if (!blk_active[b]) continue;
+            float bl[XENO_VH_BLOCK];
+            uint32_t start = idx->blk_meta[b].start;
+            uint32_t len   = idx->blk_meta[b].len;
+            xeno_vh_eval_block_logits(idx, &q, start, len, bl);
+            total_blocks_opened++;
+            total_rows_eval += len;
+            for (uint32_t i = 0u; i < len; i++) {
+                uint32_t tok_id = idx->orig_id[start + i];
+                if (xeno_vh_tok_allowed(allowed_mask, tok_id)) {
+                    xeno_vh_topk_insert(seed_top, k_eff, &seed_cnt, tok_id, bl[i]);
+                }
+            }
+        }
+    }
+
+    double tau_init = (seed_cnt == k_eff) ? (double)seed_top[k_eff - 1u].score : -DBL_MAX;
+
+    int max_t = 1;
+#if defined(_OPENMP)
+    max_t = omp_get_max_threads();
+    if (max_t < 1) max_t = 1;
+#endif
+    XenoVHPair *tls_top = (XenoVHPair *)malloc((size_t)max_t * k_eff * sizeof(XenoVHPair));
+    uint32_t   *tls_cnt = (uint32_t *)calloc((size_t)max_t, sizeof(uint32_t));
+    if (!tls_top || !tls_cnt) {
+        free(tls_top); free(tls_cnt); free(seed_top); free(pg_ub);
+        free(blk_active); free(pg_active);
+        xeno_vh_free_query(&q);
+        return -1;
+    }
+
+    double tau_shared = tau_init;
+
+    #pragma omp parallel reduction(+:total_pages_opened, total_blocks_opened, total_rows_eval)
+    {
+        int tid = 0;
+#if defined(_OPENMP)
+        tid = omp_get_thread_num();
+#endif
+        XenoVHPair *my_top = tls_top + (size_t)tid * k_eff;
+        uint32_t my_cnt = seed_cnt;
+        if (seed_cnt > 0u) memcpy(my_top, seed_top, (size_t)seed_cnt * sizeof(XenoVHPair));
+        double my_tau = tau_init;
+
+        #pragma omp for schedule(dynamic, 4)
+        for (int64_t p = 0; p < (int64_t)n_pages; p++) {
+            uint32_t pid = (uint32_t)p;
+            if (!pg_active[pid]) continue;
+            if (pid == seed_p0 || (n_seed_pages > 1u && pid == seed_p1)) continue;
+            if (pg_ub[pid] < my_tau) continue;
+
+            total_pages_opened++;
+            uint32_t b0 = pid * XENO_VH_BLOCKS_PER_PG;
+            uint32_t b1 = b0 + XENO_VH_BLOCKS_PER_PG;
+            if (b1 > n_blocks) b1 = n_blocks;
+
+            for (uint32_t b = b0; b < b1; b++) {
+                if (!blk_active[b]) continue;
+                double ub_b = xeno_vh_ball_ub(&idx->blk_meta[b],
+                                              idx->blk_mu + (size_t)b * d_pad,
+                                              &q, d_pad);
+                if (ub_b < my_tau) continue;
+                double box_b = xeno_vh_box_ub(&idx->blk_meta[b],
+                                              idx->blk_lo + (size_t)b * d_pad,
+                                              idx->blk_hi + (size_t)b * d_pad,
+                                              &q, d_pad);
+                if (box_b < my_tau) continue;
+
+                total_blocks_opened++;
+                float bl[XENO_VH_BLOCK];
+                uint32_t start = idx->blk_meta[b].start;
+                uint32_t len   = idx->blk_meta[b].len;
+                xeno_vh_eval_block_logits(idx, &q, start, len, bl);
+                total_rows_eval += len;
+
+                for (uint32_t i = 0u; i < len; i++) {
+                    uint32_t tok_id = idx->orig_id[start + i];
+                    if (!xeno_vh_tok_allowed(allowed_mask, tok_id)) continue;
+                    if (my_cnt < k_eff || (double)bl[i] >= my_tau) {
+                        xeno_vh_topk_insert(my_top, k_eff, &my_cnt, tok_id, bl[i]);
+                        if (my_cnt == k_eff) {
+                            double nt = (double)my_top[k_eff - 1u].score;
+                            if (nt > my_tau) my_tau = nt;
+                        }
+                    }
+                }
+            }
+
+            double cur_shared;
+            #pragma omp atomic read
+            cur_shared = tau_shared;
+            if (my_tau > cur_shared) {
+                #pragma omp critical
+                {
+                    if (my_tau > tau_shared) {
+                        #pragma omp atomic write
+                        tau_shared = my_tau;
+                    } else if (tau_shared > my_tau) {
+                        my_tau = tau_shared;
+                    }
+                }
+            } else if (cur_shared > my_tau) {
+                my_tau = cur_shared;
+            }
+        }
+
+        tls_cnt[tid] = my_cnt;
+    }
+
+    uint32_t out_cnt = seed_cnt;
+    if (seed_cnt > 0u) memcpy(out, seed_top, (size_t)seed_cnt * sizeof(XenoVHPair));
+    for (int t = 0; t < max_t; t++) {
+        const XenoVHPair *src = tls_top + (size_t)t * k_eff;
+        uint32_t cnt = tls_cnt[t];
+        for (uint32_t i = 0u; i < cnt; i++) {
+            int dup = 0;
+            for (uint32_t j = 0u; j < out_cnt; j++) {
+                if (out[j].id == src[i].id) { dup = 1; break; }
+            }
+            if (!dup) xeno_vh_topk_insert(out, k_eff, &out_cnt, src[i].id, src[i].score);
+        }
+    }
+
+    if (out_count) *out_count = out_cnt;
+    if (stats) {
+        stats->pages_total   = n_pages;
+        stats->pages_opened  = total_pages_opened;
+        stats->blocks_total  = n_blocks;
+        stats->blocks_opened = total_blocks_opened;
+        stats->rows_eval     = total_rows_eval;
+        stats->used_fallback = 0;
+    }
+
+    free(tls_top); free(tls_cnt); free(seed_top); free(pg_ub);
+    free(blk_active); free(pg_active);
+    xeno_vh_free_query(&q);
+    return 0;
+}
+
+static inline int xeno_vh_masked_argmax(const XenoVHIndex *idx, const float *h,
+                                        const uint64_t *allowed_mask,
+                                        uint32_t *best_id, float *best_score,
+                                        XenoVHStats *stats) {
+    XenoVHPair p;
+    uint32_t cnt = 0u;
+    if (xeno_vh_masked_topk(idx, h, 1u, allowed_mask, &p, &cnt, stats) != 0 || cnt == 0u) return -1;
+    if (best_id)    *best_id = p.id;
+    if (best_score) *best_score = p.score;
+    return 0;
+}
+
 /* ============================================================================
  * Certified Exact Top-Down Gumbel-Max Categorical Sampler
  *   Draws from the EXACT softmax(z / temperature) distribution over all V

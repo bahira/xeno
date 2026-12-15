@@ -299,3 +299,47 @@ def test_anisotropic_high_d_coord_horizon_exactness():
                 cid, cgs = vh.sample_certified(x, seed=seed, temperature=0.7)
                 oid, ogs = vh.sample_dense_oracle(x, seed=seed, temperature=0.7)
                 assert (cid, cgs) == (oid, ogs)
+
+
+def test_grammar_masked_argmax_and_topk_exactness():
+    """Grammar-masked VocabHorizon must skip disallowed blocks in O(1) with 0 misses."""
+    rng = np.random.default_rng(2028)
+    v, d = 4096, 64
+    weights, centers = _make_clustered_weights(v, d, n_clusters=32, cluster_std=0.04, seed=2028)
+    bias = rng.standard_normal(v).astype(np.float32) * 0.05
+
+    with VocabHorizon(weights, bias=bias) as vh:
+        x = (centers[5] + rng.standard_normal(d).astype(np.float32) * 0.02).astype(np.float32)
+        dense = vh.dense_logits(x)
+
+        for frac in (0.01, 0.05, 0.25):
+            mask = rng.random(v) < frac
+            if not mask.any():
+                mask[0] = True
+            allowed_ids = np.flatnonzero(mask)
+            ref_sorted = allowed_ids[np.argsort(-dense[allowed_ids], kind="mergesort")]
+
+            bid, bscore, ast = vh.masked_argmax(x, mask, return_stats=True)
+            assert bid == int(ref_sorted[0])
+            assert bscore == float(dense[bid])
+            assert ast["used_fallback"] is False
+            if frac <= 0.05:
+                assert ast["blocks_opened"] < ast["blocks_total"]
+
+            k = min(10, allowed_ids.size)
+            tids, tscores, tst = vh.masked_topk(x, k=k, allowed_mask=mask, return_stats=True)
+            assert set(int(i) for i in tids) == set(int(i) for i in ref_sorted[:k])
+            assert np.allclose(tscores, dense[tids], atol=0.0, rtol=0.0)
+            assert tst["used_fallback"] is False
+
+        # Single-token mask when requested k > allowed count returns 1 item cleanly
+        single_mask = np.zeros(v, dtype=bool)
+        single_mask[1234] = True
+        sids, sscores = vh.masked_topk(x, k=10, allowed_mask=single_mask)
+        assert list(map(int, sids)) == [1234]
+        assert float(sscores[0]) == float(dense[1234])
+
+        # Empty mask raises ValueError / RuntimeError cleanly
+        empty_mask = np.zeros(v, dtype=bool)
+        with pytest.raises(RuntimeError):
+            vh.masked_argmax(x, empty_mask)
