@@ -9,8 +9,8 @@
   <rect x="1" y="1" width="958" height="558" rx="14" fill="#0d1117" stroke="#30363d"/>
   <rect x="1" y="1" width="958" height="5" rx="3" fill="url(#topacc)"/>
 
-  <text x="40" y="52" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#e6edf3">XENO &times; SuperSpear &mdash; Verified Lossless BF16 &amp; Exact Pruning</text>
-  <text x="40" y="78" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">C99 / AVX2 / AVX-512 / CUDA sm_75+ &middot; memcmp == 0 everywhere &middot; Ubuntu GCC/Clang, Windows MinGW64, ASAN/UBSAN, macOS scalar, Lean 4</text>
+  <text x="40" y="52" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#e6edf3">XENO × SuperSpear — Verified Lossless BF16 &amp; Exact Pruning</text>
+  <text x="40" y="78" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">C99 / AVX2 / AVX-512 / CUDA sm_75+ · memcmp == 0 · Linux GCC/Clang, MinGW64, ASAN/UBSAN, macOS scalar, Lean 4</text>
 
   <!-- Row 1 KPI cards -->
   <rect x="40" y="100" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
