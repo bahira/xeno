@@ -68,14 +68,22 @@ class ExactKVReplacement:
         self.handles.clear()
 
     def _hook(self, module, args, kwargs, output):
-        if kwargs.get("past_key_values") is None:
-            return output
         hidden = kwargs.get("hidden_states", args[0] if args else None)
-        pos_emb = kwargs.get("position_embeddings")
-        cache = kwargs["past_key_values"]
-        layer = cache.layers[module.layer_idx]
-        keys = layer.keys[0]  # [n_kv, T, hd]
-        values = layer.values[0]
+        pos_emb = kwargs.get("position_embeddings", args[1] if len(args) > 1 else None)
+        cache = kwargs.get("past_key_values")
+        if cache is None:
+            for a in args:
+                if hasattr(a, "layers") or hasattr(a, "key_cache"):
+                    cache = a
+                    break
+        if cache is None or hidden is None or pos_emb is None:
+            return output
+        layer = cache.layers[module.layer_idx] if hasattr(cache, "layers") else None
+        if layer is not None:
+            keys, values = layer.keys[0], layer.values[0]  # [n_kv, T, hd]
+        else:
+            keys = cache.key_cache[module.layer_idx][0]
+            values = cache.value_cache[module.layer_idx][0]
         if keys.shape[1] < 2:
             return output
 
@@ -161,6 +169,8 @@ def main():
     ap.add_argument("--delta-cut", type=float, default=28.0)
     cfg = ap.parse_args()
 
+    import transformers
+    print(f"transformers={transformers.__version__} torch={torch.__version__}")
     torch.set_grad_enabled(False)
     kw = dict(local_files_only=cfg.local_only)
     tok = AutoTokenizer.from_pretrained(cfg.model, **kw)
@@ -181,6 +191,11 @@ def main():
         repl.detach()
 
     drift = sum(1 for a, b in zip(base, got) if a != b)
+    if repl.attend_calls == 0:
+        raise RuntimeError(
+            "the attention hook never fired: the HF attention/cache call convention changed, "
+            "fix ExactKVReplacement._hook before trusting any drift number"
+        )
     print(f"baseline tokens : {base}")
     print(f"xeno tokens     : {got}")
     print(f"argmax drift    : {drift}/{cfg.decode_steps}")
