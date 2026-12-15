@@ -15,6 +15,10 @@ Standalone, auditable CUDA kernel sources extracted verbatim from
 | [`xeno_wave3d.cu`](xeno_wave3d.cu) | `wave3d_xeno_step`, `xeno_mark`, `xeno_init`, `verify_3d` | Compressed-space 3D wave PDE (`512^3` = `134.2M` voxels): `98.61%` pruned, `1536 → 24.3 MiB`, `0` diffs (`--fmad=false`), `55.67×–60.78×`. |
 | [`xeno_xpv4_dp4a.cu`](xeno_xpv4_dp4a.cu) | `xpv4_quantize_query_kernel`, `xpv4_dual_ub_dp4a_kernel`, `xpv4_l0_argmax_dp4a_kernel` | Codex v8.0 XPv4 15-bit `__dp4a` dual `min(UB_box, UB_ball)` + branchless `b4` + lock-free 64-bit `atomicMax` `phi(f)` + `extern "C"` ABI for `ctypes.CDLL` (`~1.7 s` build, T4 `D=64`: `0.908 ms` B=1 / `2.105 ms` B=16). |
 
+## Reproducible Colab T4 run
+
+Open [`papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb`](../../papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) in Google Colab, select a Tesla T4, and run all cells. It rebuilds the checked-in CUDA targets for `sm_75`, executes Top7 GEMV, Hölder KV pruning, and Wave3D, checks runtime assertions, and exports raw logs plus a hardware/software manifest. Fresh notebook outputs—not historical README figures—are the acceptance evidence.
+
 ## Build (requires CUDA Toolkit / `nvcc`)
 
 ```bash
