@@ -56,7 +56,13 @@
 #else
   #include <time.h>
   #define XENO_API __attribute__((visibility("default")))
-  static inline void *xeno_alloc(size_t align, size_t sz) { return aligned_alloc(align, (sz + align - 1) & ~(align - 1)); }
+  static inline void *xeno_alloc(size_t align, size_t sz) {
+      void *p = NULL;
+      size_t a = (align < sizeof(void *)) ? sizeof(void *) : align;
+      size_t pad = (sz + a - 1u) & ~(a - 1u);
+      if (pad == 0u) pad = a;
+      return (posix_memalign(&p, a, pad) == 0) ? p : NULL;
+  }
   static inline void  xeno_free(void *p) { free(p); }
   static inline double xeno_now_sec(void) {
       struct timespec ts;

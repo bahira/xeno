@@ -78,7 +78,7 @@ static inline void xeno_xpv4_aligned_free(void *ptr) {
 }
 
 static inline uint32_t xeno_xpv4_tzcnt64(uint64_t x) {
-#if defined(__BMI__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#if defined(__BMI__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && !defined(XENO_FORCE_SCALAR)
     return (uint32_t)_tzcnt_u64(x);
 #elif defined(__GNUC__) || defined(__clang__)
     return (uint32_t)__builtin_ctzll(x);
@@ -90,7 +90,7 @@ static inline uint32_t xeno_xpv4_tzcnt64(uint64_t x) {
 }
 
 static inline uint64_t xeno_xpv4_blsr64(uint64_t x) {
-#if defined(__BMI__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#if defined(__BMI__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && !defined(XENO_FORCE_SCALAR)
     return _blsr_u64(x);
 #else
     return x & (x - 1ULL);
@@ -450,7 +450,7 @@ static inline void xeno_xpv4_eval_chunk(
     const float *kn2  = idx->k_norm2 + start;
     uint32_t j = 0;
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     for (; j + 4u <= len; j += 4u) {
         const float *k0 = keys + (size_t)(j + 0u) * d_pad;
         const float *k1 = keys + (size_t)(j + 1u) * d_pad;
@@ -557,7 +557,7 @@ static inline int xeno_xpv4_topk(
 /* INT8 dot: sum q16[d]*kk[d] over d_pad (q16 int16, kk int8). */
 static inline int32_t xeno_xpv4_i8_dot(const int16_t *q16, const int8_t *kk, uint32_t d_pad) {
     int32_t acc = 0;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     __m256i v = _mm256_setzero_si256();
     for (uint32_t d = 0; d < d_pad; d += 16) {
         __m256i k16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(kk + d)));
@@ -580,7 +580,7 @@ static inline void xeno_xpv4_i8_dot4(
     const int8_t *k0, const int8_t *k1, const int8_t *k2, const int8_t *k3,
     uint32_t d_pad, int32_t out[4])
 {
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
     __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
     for (uint32_t d = 0; d < d_pad; d += 16u) {
@@ -1500,7 +1500,7 @@ static inline void xeno_xpv4_eval_masked_l2_chunk(
     const float *keys = idx->keys + (size_t)start * d_pad;
     for (uint32_t j = 0; j < len; j++) {
         const float *kt = keys + (size_t)j * d_pad;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
         __m256 acc = _mm256_setzero_ps();
         for (uint32_t d = 0; d < d_pad; d += 8u) {
             __m256 vq = _mm256_loadu_ps(q_pad + d);
