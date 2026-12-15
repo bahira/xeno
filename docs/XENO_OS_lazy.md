@@ -97,7 +97,8 @@ mmap au-delà de la RAM, pas le taux de compression. Les taux réels sont dans
 - Une lecture dont le buffer de destination est lui-même un mapping lazy d'un autre fichier
   virtuel renvoie `EFAULT` au lieu de fauter (le noyau ne lève pas de signal dans un syscall).
 - Les mappings inscriptibles (`PROT_WRITE`) basculent le fichier en matérialisation complète.
-- Chemin eager XNFS/XNF2 parallèle (OpenMP) : pas encore protégé contre la corruption.
+- Chemin eager `XNFS`/`XNF2` parallèle (OpenMP) : désormais durci par `v7_blk_safe()` (validation stricte d'en-tête, bornes `n_exc` et indices `< XENO_V7_BLK`) + garde `sigsetjmp` par thread (`EIO` propre sur bloc corrompu).
+- Windows (`osfs/win/xenofs_win.c`) : hooks IAT sur `CreateFileW/A`, `GetFileAttributesW/A/Ex`, `CreateFileMappingW/A`, `ReadFile` et `CloseHandle` (testés bit-à-bit sur Python `stat`/`mmap`, `certutil` et `XL`), sans l'éviction `PROT_NONE`+`SIGSEGV` multi-Go complète de Linux.
 - Binaires statiques à syscalls bruts (ex. `llm.asm`) : LD_PRELOAD ne peut pas s'y accrocher.
   Voir `docs/XENO_OS_llm_asm.md` pour l'intégration directe dans le loader.
 
@@ -105,6 +106,7 @@ mmap au-delà de la RAM, pas le taux de compression. Les taux réels sont dans
 
 ```bash
 bash tests/osfs_lazy_test.sh            # ~200 Mo virtuels, < 30 s (CI)
+bash tests/osfs_xl_test.sh              # Kernel XL (xeno-lang) sur conteneur XNF2 supprimé (eager + lazy)
 BIG=1 bash tests/osfs_lazy_test.sh      # 4180 + 4400 Mio, ≈ 5 min, ≈ 7 Go de disque libre
 XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 bash tests/osfs_test.sh   # v2 en lazy forcé
 ```

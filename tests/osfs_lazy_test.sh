@@ -210,7 +210,19 @@ chk 1 "$rc" "sha256sum sur conteneur corrompu : erreur propre (exit 1, pas de se
 chk EIO "$(XENO_OS_LAZY=0 LD_PRELOAD=$XP python3 -c "
 import os, errno, sys
 try: os.open(sys.argv[1], os.O_RDONLY); print('ouvert')
-except OSError as e: print('EIO' if e.errno == errno.EIO else e.strerror)" "$TD/c.bin")" "eager : open d'un conteneur corrompu -> EIO"
+except OSError as e: print('EIO' if e.errno == errno.EIO else e.strerror)" "$TD/c.bin")" "eager : open d'un conteneur XN2G corrompu -> EIO"
+python3 - "$TD/v.gguf.xeno" "$TD/cv.gguf.xeno" <<'EOF'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+o = struct.unpack_from('<Q', d, 24 + 8)[0]                 # bloc 1 de XNF2
+struct.pack_into('<III', d, o + 16, 12, 24604, 0)         # n_exc=12 valide, on brouille le 1er index d'exception
+struct.pack_into('<H', d, o + 24604, 65000)               # idx >= 16384 -> doit échouer en EIO sans stack smash
+open(sys.argv[2], 'wb').write(d)
+EOF
+chk EIO "$(XENO_OS_LAZY=0 LD_PRELOAD=$XP python3 -c "
+import os, errno, sys
+try: os.open(sys.argv[1], os.O_RDONLY); print('ouvert')
+except OSError as e: print('EIO' if e.errno == errno.EIO else e.strerror)" "$TD/cv.gguf")" "eager OpenMP : XNF2 corrompu -> EIO (sans segfault)"
 timeout 60 env LD_PRELOAD=$XP python3 -c "
 import os, mmap, sys
 f = os.open(sys.argv[1], os.O_RDONLY); m = mmap.mmap(f, os.fstat(f).st_size, prot=mmap.PROT_READ)

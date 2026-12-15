@@ -58,6 +58,9 @@ jobs:
       - name: XENO-OS v3 LAZY (read/mmap/stdio, mémoire bornée, EIO/SIGBUS sur corruption)
         if: success() || failure()
         run: bash tests/osfs_lazy_test.sh
+      - name: XL (xeno-lang) exécuté dans XENO-OS (eager + lazy stdio + lazy mmap)
+        if: success() || failure()
+        run: bash tests/osfs_xl_test.sh
       - name: Décodeur v7 assembleur (bit-exact vs C intrinsics)
         if: success() || failure()
         run: |

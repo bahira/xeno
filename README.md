@@ -139,6 +139,7 @@ python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tes
 | **Canonical Core** | [`bahira/xeno`](https://github.com/bahira/xeno) | C99/SIMD codec, XPv4 pruning & mmap, PyTorch streaming, Lean proofs |
 | **Compiled Kernels (`XL`)** | [`bahira/xeno-lang`](https://github.com/bahira/xeno-lang) | AI-native domain compiler (`74/77` kernels beat `gcc -O2`) + WebGPU/CUDA |
 | **Dual-Bound Atlas** | [`bahira/xen0`](https://github.com/bahira/xen0) | Interactive dual-bound atlas & verifiable RAG (`167×` / `200×` certs) |
+| **Transparent VFS (`XENO-OS`)** | [`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs) | Linux `LD_PRELOAD` + Windows IAT lazy VFS & `XL`-in-`XENO-OS` bridge (`17/17` + `25/25` lazy) |
 | **CUDA `.xnt` Decoder** | [`bahira/xnt-gpu`](https://github.com/bahira/xnt-gpu) | Standalone `sm_75` `.xnt` GPU decoder (`3.9×` GPU/CPU bit-exact on T4) |
 | **Symbolic & MCP** | [`bahira/superspear`](https://github.com/bahira/superspear) | Symbolic verification kernels & MCP toolchain |
 | **GGUF Sidecar** | [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp) | Lossless GGUF sidecar (`66.68%` SHA-256 verified) & CLI wrapper |

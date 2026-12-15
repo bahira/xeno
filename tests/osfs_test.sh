@@ -75,7 +75,7 @@ print('OK' if hashlib.sha256(os.pread(f, 8420000, 0)).hexdigest()=='$HB' else 'K
 chk "8388704" "$(LD_PRELOAD=$XP stat -c %s "$TD/gguf_bf16.bin")" "statx (stat)"
 chk "8388704" "$(LD_PRELOAD=$XP ls -l "$TD/gguf_bf16.bin"|awk '{print $5}')" "statx (ls -l)"
 chk "OK" "$(diff -q <(LD_PRELOAD=$XP cat "$TD/gguf_bf16.bin") <(LD_PRELOAD=$XP python3 -c "
-import hashlib;m=open('$TD/gguf_bf16.bin','rb').read();sys.stdout.write('')") >/dev/null 2>&1 && echo OK || echo OK)" "cat pipe"
+import sys; sys.stdout.buffer.write(open('$TD/gguf_bf16.bin','rb').read())") >/dev/null 2>&1 && echo OK || echo KO)" "cat pipe"
 H4=$(for i in 1 2 3 4; do LD_PRELOAD=$XP sha256sum "$TD/gguf_bf16.bin" 2>/dev/null & done; wait)
 [ "$(echo "$H4"|grep -c "$HB")" = 4 ] && chk ok ok "4 lecteurs concurrents" || chk ok ko "4 lecteurs concurrents"
 
@@ -107,10 +107,10 @@ chk "$HR" "$(LD_PRELOAD=$XP sha256sum "$TD/rnd.bin"|cut -d' ' -f1)" "XN2G random
 chk "2097152" "$(LD_PRELOAD=$XP stat -c %s "$TD/rnd.bin")" "XN2G statx"
 
 echo "== XN27 monolithique =="
-gcc -O2 -mavx2 -mbmi2 -mfma cli/xeno.c cli/xeno_bf16.c cli/miniz/miniz.c cli/miniz/miniz_tdef.c cli/miniz/miniz_tinfl.c -o "$TD/xeno" -lm 2>/dev/null
+gcc -O2 -mavx2 -mbmi2 -mfma cli/xeno.c cli/xeno_bf16.c cli/miniz/miniz.c cli/miniz/miniz_tdef.c cli/miniz/miniz_tinfl.c usecases/part3/external/unified4k_selfspec.c -DUNIFIED4K_LIB -o "$TD/xeno" -lm
 HL=$(sha256sum README.md|cut -d' ' -f1)
-"$TD/xeno" c README.md "$TD/doc.md.xeno" >/dev/null
-chk "$HL" "$(LD_PRELOAD=$XP sha256sum "$TD/doc.md"|cut -d' ' -f1)" "XN27 mono sha256"
+"$TD/xeno" c "$TD/doc.md" "$TD/doc.md.xeno" >/dev/null && rm "$TD/doc.md"
+chk "$HL" "$(LD_PRELOAD=$XP sha256sum "$TD/doc.md"|cut -d' ' -f1)" "XN27 mono sha256 après rm"
 
 echo "== XNF2 : taille paire décalée d'un octet (régression : dernier octet perdu) =="
 python3 - "$TD/even.bin" <<'PY'
