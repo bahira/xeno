@@ -13,6 +13,7 @@
 
 #include "xeno_xpv4.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 
@@ -39,6 +40,7 @@ extern "C" {
 #define XENO_XPV4_MMAP_MAGIC    0x50414D4D34565058ULL /* "XPV4MMAP" little-endian */
 #define XENO_XPV4_MMAP_VERSION  1u
 #define XENO_XPV4_MMAP_PAGE     4096ULL
+#define XENO_XPV4_MMAP_FLAG_I8  1u
 
 typedef struct {
     uint64_t magic;
@@ -65,6 +67,7 @@ typedef struct {
     void         *mapped_base;      /* OS read-only mapped file base */
     uint64_t      file_size;        /* mapped file size in bytes */
     size_t        ram_header_bytes; /* bytes held in RAM (Super-Page table) */
+    int           owns_i8;          /* 1 if view.kq8/ks8/ksa8 were built in RAM */
 #if defined(_WIN32)
     HANDLE        h_file;
     HANDLE        h_map;
@@ -72,6 +75,31 @@ typedef struct {
     int           fd;
 #endif
 } XenoXPv4Mmap;
+
+static inline int xeno_xpv4_mmap_seek(FILE *fp, uint64_t off) {
+#if defined(_WIN32)
+    if (off > (uint64_t)_I64_MAX) return -1;
+    return _fseeki64(fp, (__int64)off, SEEK_SET);
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (off > (uint64_t)INT64_MAX) return -1;
+    return fseeko(fp, (off_t)off, SEEK_SET);
+#else
+    if (off > (uint64_t)LONG_MAX) return -1;
+    return fseek(fp, (long)off, SEEK_SET);
+#endif
+}
+
+static inline int xeno_xpv4_mmap_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0ULL && b > UINT64_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int xeno_xpv4_mmap_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) return -1;
+    *out = a + b;
+    return 0;
+}
 
 static inline uint64_t xeno_xpv4_mmap_align_up(uint64_t v, uint64_t align) {
     return (v + (align - 1ULL)) & ~(align - 1ULL);
@@ -121,6 +149,8 @@ static inline int xeno_xpv4_mmap_save(const XenoXPv4Index *idx, const char *path
         return -1;
     }
 
+    int has_i8 = (idx->use_i8 && idx->kq8 && idx->ks8 && idx->ksa8) ? 1 : 0;
+
     uint64_t sz_pages  = (uint64_t)idx->n_pages  * (uint64_t)idx->block_stride;
     uint64_t sz_chunks = (uint64_t)idx->n_chunks * (uint64_t)idx->block_stride;
     uint64_t sz_knorm2 = (uint64_t)idx->n        * (uint64_t)sizeof(float);
@@ -130,13 +160,26 @@ static inline int xeno_xpv4_mmap_save(const XenoXPv4Index *idx, const char *path
     uint64_t off_chunks = xeno_xpv4_mmap_align_up(off_pages  + sz_pages,  XENO_XPV4_MMAP_PAGE);
     uint64_t off_knorm2 = xeno_xpv4_mmap_align_up(off_chunks + sz_chunks, XENO_XPV4_MMAP_PAGE);
     uint64_t off_keys   = xeno_xpv4_mmap_align_up(off_knorm2 + sz_knorm2, XENO_XPV4_MMAP_PAGE);
-    uint64_t file_size  = xeno_xpv4_mmap_align_up(off_keys   + sz_keys,   XENO_XPV4_MMAP_PAGE);
+    uint64_t end_keys   = off_keys + sz_keys;
+    uint64_t file_size  = xeno_xpv4_mmap_align_up(end_keys, XENO_XPV4_MMAP_PAGE);
+
+    uint64_t sz_kq8 = 0ULL, sz_ks8 = 0ULL, sz_ksa8 = 0ULL;
+    uint64_t off_kq8 = 0ULL, off_ks8 = 0ULL, off_ksa8 = 0ULL;
+    if (has_i8) {
+        sz_kq8   = (uint64_t)idx->n * (uint64_t)idx->d_pad;
+        sz_ks8   = (uint64_t)idx->n * (uint64_t)sizeof(float);
+        sz_ksa8  = (uint64_t)idx->n * (uint64_t)sizeof(int32_t);
+        off_kq8  = file_size;
+        off_ks8  = xeno_xpv4_mmap_align_up(off_kq8  + sz_kq8,  XENO_XPV4_MMAP_PAGE);
+        off_ksa8 = xeno_xpv4_mmap_align_up(off_ks8  + sz_ks8,  XENO_XPV4_MMAP_PAGE);
+        file_size = xeno_xpv4_mmap_align_up(off_ksa8 + sz_ksa8, XENO_XPV4_MMAP_PAGE);
+    }
 
     XenoXPv4FileHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic        = XENO_XPV4_MMAP_MAGIC;
     hdr.version      = XENO_XPV4_MMAP_VERSION;
-    hdr.flags        = 0u;
+    hdr.flags        = has_i8 ? XENO_XPV4_MMAP_FLAG_I8 : 0u;
     hdr.n            = idx->n;
     hdr.d            = idx->d;
     hdr.d_pad        = idx->d_pad;
@@ -167,7 +210,17 @@ static inline int xeno_xpv4_mmap_save(const XenoXPv4Index *idx, const char *path
     if (!err && xeno_xpv4_mmap_write_zeros(fp, off_keys - (off_knorm2 + sz_knorm2)) != 0) err = -3;
 
     if (!err && xeno_xpv4_mmap_write_all(fp, idx->keys, sz_keys) != 0) err = -3;
-    if (!err && xeno_xpv4_mmap_write_zeros(fp, file_size - (off_keys + sz_keys)) != 0) err = -3;
+    if (has_i8) {
+        if (!err && xeno_xpv4_mmap_write_zeros(fp, off_kq8 - end_keys) != 0) err = -3;
+        if (!err && xeno_xpv4_mmap_write_all(fp, idx->kq8, sz_kq8) != 0) err = -3;
+        if (!err && xeno_xpv4_mmap_write_zeros(fp, off_ks8 - (off_kq8 + sz_kq8)) != 0) err = -3;
+        if (!err && xeno_xpv4_mmap_write_all(fp, idx->ks8, sz_ks8) != 0) err = -3;
+        if (!err && xeno_xpv4_mmap_write_zeros(fp, off_ksa8 - (off_ks8 + sz_ks8)) != 0) err = -3;
+        if (!err && xeno_xpv4_mmap_write_all(fp, idx->ksa8, sz_ksa8) != 0) err = -3;
+        if (!err && xeno_xpv4_mmap_write_zeros(fp, file_size - (off_ksa8 + sz_ksa8)) != 0) err = -3;
+    } else {
+        if (!err && xeno_xpv4_mmap_write_zeros(fp, file_size - end_keys) != 0) err = -3;
+    }
 
     if (fclose(fp) != 0 && !err) err = -4;
     return err;
@@ -180,6 +233,11 @@ static inline int xeno_xpv4_mmap_save(const XenoXPv4Index *idx, const char *path
 
 static inline void xeno_xpv4_mmap_close(XenoXPv4Mmap *mm) {
     if (!mm) return;
+    if (mm->owns_i8) {
+        xeno_xpv4_aligned_free(mm->view.kq8);
+        xeno_xpv4_aligned_free(mm->view.ks8);
+        xeno_xpv4_aligned_free(mm->view.ksa8);
+    }
 #if defined(_WIN32)
     if (mm->mapped_base) UnmapViewOfFile(mm->mapped_base);
     if (mm->h_map && mm->h_map != INVALID_HANDLE_VALUE) CloseHandle(mm->h_map);
@@ -195,6 +253,98 @@ static inline void xeno_xpv4_mmap_close(XenoXPv4Mmap *mm) {
 #if !defined(_WIN32)
     mm->fd = -1;
 #endif
+}
+
+static inline int xeno_xpv4_mmap_validate_header(
+    const XenoXPv4FileHeader *hdr,
+    uint64_t *out_sz_pages,
+    uint64_t *out_off_kq8,
+    uint64_t *out_off_ks8,
+    uint64_t *out_off_ksa8)
+{
+    uint64_t expected_crc = xeno_xpv4_mmap_fnv1a(hdr, offsetof(XenoXPv4FileHeader, header_crc));
+    if (hdr->magic != XENO_XPV4_MMAP_MAGIC ||
+        hdr->version != XENO_XPV4_MMAP_VERSION ||
+        hdr->header_crc != expected_crc ||
+        (hdr->flags & ~XENO_XPV4_MMAP_FLAG_I8) != 0u ||
+        hdr->n == 0u || hdr->d == 0u || hdr->d > XENO_XPV4_MAX_D) {
+        return -4;
+    }
+
+    uint32_t exp_dpad   = (hdr->d + (XENO_XPV4_ALIGN - 1u)) & ~(XENO_XPV4_ALIGN - 1u);
+    uint32_t exp_chunks = (hdr->n + XENO_XPV4_CHUNK - 1u) / XENO_XPV4_CHUNK;
+    uint32_t exp_pages  = (hdr->n + XENO_XPV4_SUPERPAGE - 1u) / XENO_XPV4_SUPERPAGE;
+    uint64_t raw_stride = (uint64_t)sizeof(XenoXPv4BlockMeta) + 3ULL * (uint64_t)exp_dpad;
+    uint64_t exp_stride = (raw_stride + (uint64_t)(XENO_XPV4_ALIGN - 1u)) & ~(uint64_t)(XENO_XPV4_ALIGN - 1u);
+
+    if (hdr->d_pad != exp_dpad ||
+        hdr->n_chunks != exp_chunks ||
+        hdr->n_pages != exp_pages ||
+        hdr->block_stride != exp_stride ||
+        (hdr->off_pages  & 31ULL) != 0ULL ||
+        (hdr->off_chunks & 31ULL) != 0ULL ||
+        (hdr->off_knorm2 & 31ULL) != 0ULL ||
+        (hdr->off_keys   & 31ULL) != 0ULL ||
+        hdr->off_pages < (uint64_t)sizeof(XenoXPv4FileHeader)) {
+        return -4;
+    }
+
+    uint64_t sz_pages = 0ULL, sz_chunks = 0ULL, sz_knorm2 = 0ULL, sz_keys = 0ULL;
+    uint64_t end_pages = 0ULL, end_chunks = 0ULL, end_knorm2 = 0ULL, end_keys = 0ULL;
+    if (xeno_xpv4_mmap_mul_u64((uint64_t)hdr->n_pages, hdr->block_stride, &sz_pages) != 0 ||
+        xeno_xpv4_mmap_mul_u64((uint64_t)hdr->n_chunks, hdr->block_stride, &sz_chunks) != 0 ||
+        xeno_xpv4_mmap_mul_u64((uint64_t)hdr->n, (uint64_t)sizeof(float), &sz_knorm2) != 0 ||
+        xeno_xpv4_mmap_mul_u64((uint64_t)hdr->n, (uint64_t)hdr->d_pad * (uint64_t)sizeof(float), &sz_keys) != 0 ||
+        xeno_xpv4_mmap_add_u64(hdr->off_pages, sz_pages, &end_pages) != 0 ||
+        xeno_xpv4_mmap_add_u64(hdr->off_chunks, sz_chunks, &end_chunks) != 0 ||
+        xeno_xpv4_mmap_add_u64(hdr->off_knorm2, sz_knorm2, &end_knorm2) != 0 ||
+        xeno_xpv4_mmap_add_u64(hdr->off_keys, sz_keys, &end_keys) != 0) {
+        return -4;
+    }
+
+    if (end_pages > hdr->off_chunks ||
+        end_chunks > hdr->off_knorm2 ||
+        end_knorm2 > hdr->off_keys ||
+        end_keys > hdr->file_size ||
+        hdr->file_size > (uint64_t)SIZE_MAX ||
+        sz_pages > (uint64_t)SIZE_MAX) {
+        return -4;
+    }
+
+    *out_sz_pages = sz_pages;
+    *out_off_kq8 = 0ULL;
+    *out_off_ks8 = 0ULL;
+    *out_off_ksa8 = 0ULL;
+
+    if (hdr->flags & XENO_XPV4_MMAP_FLAG_I8) {
+        uint64_t off_kq8  = xeno_xpv4_mmap_align_up(end_keys, XENO_XPV4_MMAP_PAGE);
+        uint64_t sz_kq8   = (uint64_t)hdr->n * (uint64_t)hdr->d_pad;
+        uint64_t end_kq8  = 0ULL;
+        uint64_t sz_ks8   = (uint64_t)hdr->n * (uint64_t)sizeof(float);
+        uint64_t end_ks8  = 0ULL;
+        uint64_t sz_ksa8  = (uint64_t)hdr->n * (uint64_t)sizeof(int32_t);
+        uint64_t end_ksa8 = 0ULL;
+        if (off_kq8 < end_keys ||
+            xeno_xpv4_mmap_add_u64(off_kq8, sz_kq8, &end_kq8) != 0) {
+            return -4;
+        }
+        uint64_t off_ks8 = xeno_xpv4_mmap_align_up(end_kq8, XENO_XPV4_MMAP_PAGE);
+        if (off_ks8 < end_kq8 ||
+            xeno_xpv4_mmap_add_u64(off_ks8, sz_ks8, &end_ks8) != 0) {
+            return -4;
+        }
+        uint64_t off_ksa8 = xeno_xpv4_mmap_align_up(end_ks8, XENO_XPV4_MMAP_PAGE);
+        if (off_ksa8 < end_ks8 ||
+            xeno_xpv4_mmap_add_u64(off_ksa8, sz_ksa8, &end_ksa8) != 0 ||
+            end_ksa8 > hdr->file_size) {
+            return -4;
+        }
+        *out_off_kq8  = off_kq8;
+        *out_off_ks8  = off_ks8;
+        *out_off_ksa8 = off_ksa8;
+    }
+
+    return 0;
 }
 
 static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
@@ -215,26 +365,21 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
         return -3;
     }
 
-    uint64_t expected_crc = xeno_xpv4_mmap_fnv1a(&hdr, offsetof(XenoXPv4FileHeader, header_crc));
-    if (hdr.magic != XENO_XPV4_MMAP_MAGIC ||
-        hdr.version != XENO_XPV4_MMAP_VERSION ||
-        hdr.header_crc != expected_crc ||
-        hdr.n == 0u || hdr.d == 0u || hdr.d > XENO_XPV4_MAX_D ||
-        (hdr.off_chunks & 31ULL) != 0ULL ||
-        (hdr.off_knorm2 & 31ULL) != 0ULL ||
-        (hdr.off_keys   & 31ULL) != 0ULL) {
+    uint64_t sz_pages_u64 = 0ULL, off_kq8 = 0ULL, off_ks8 = 0ULL, off_ksa8 = 0ULL;
+    int vrc = xeno_xpv4_mmap_validate_header(&hdr, &sz_pages_u64, &off_kq8, &off_ks8, &off_ksa8);
+    if (vrc != 0) {
         fclose(fp);
-        return -4;
+        return vrc;
     }
 
-    size_t sz_pages = (size_t)hdr.n_pages * (size_t)hdr.block_stride;
+    size_t sz_pages = (size_t)sz_pages_u64;
     uint8_t *ram_pages = (uint8_t *)xeno_xpv4_aligned_alloc(sz_pages);
     if (!ram_pages) {
         fclose(fp);
         return -5;
     }
 
-    if (fseek(fp, (long)hdr.off_pages, SEEK_SET) != 0 ||
+    if (xeno_xpv4_mmap_seek(fp, hdr.off_pages) != 0 ||
         fread(ram_pages, 1, sz_pages, fp) != sz_pages) {
         xeno_xpv4_aligned_free(ram_pages);
         fclose(fp);
@@ -263,7 +408,7 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
         xeno_xpv4_aligned_free(ram_pages);
         return -9;
     }
-    void *base = MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0);
+    void *base = MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, (SIZE_T)hdr.file_size);
     if (!base) {
         CloseHandle(h_map);
         CloseHandle(h_file);
@@ -279,7 +424,7 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
         return -7;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < hdr.file_size) {
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size < hdr.file_size) {
         close(fd);
         xeno_xpv4_aligned_free(ram_pages);
         return -8;
@@ -297,12 +442,14 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
     mm->mapped_base      = base;
     mm->file_size        = hdr.file_size;
     mm->ram_header_bytes = sz_pages;
+    mm->owns_i8          = 0;
 
     /* Populate zero-copy XenoXPv4Index view:
      * - page_slab  -> RAM-resident (never triggers disk/page faults during Phase 1)
      * - chunk_slab -> mapped read-only (only touched for surviving super-pages)
      * - k_norm2    -> mapped read-only (only touched for surviving chunks)
      * - keys       -> mapped read-only (only touched for surviving chunks)
+     * - kq8/ks8/ksa8 (if XENO_XPV4_MMAP_FLAG_I8) -> mapped read-only
      */
     uint8_t *b = (uint8_t *)base;
     mm->view.n            = hdr.n;
@@ -315,8 +462,22 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
     mm->view.chunk_slab   = b + hdr.off_chunks;
     mm->view.k_norm2      = (float *)(void *)(b + hdr.off_knorm2);
     mm->view.keys         = (float *)(void *)(b + hdr.off_keys);
+    if (hdr.flags & XENO_XPV4_MMAP_FLAG_I8) {
+        mm->view.kq8    = (int8_t *)(void *)(b + off_kq8);
+        mm->view.ks8    = (float *)(void *)(b + off_ks8);
+        mm->view.ksa8   = (int32_t *)(void *)(b + off_ksa8);
+        mm->view.use_i8 = 1;
+    }
 
     return 0;
+}
+
+static inline int xeno_xpv4_mmap_build_i8(XenoXPv4Mmap *mm) {
+    if (!mm || !mm->mapped_base || !mm->ram_page_slab) return -1;
+    if (mm->view.use_i8) return 0;
+    int rc = xeno_xpv4_build_i8(&mm->view);
+    if (rc == 0) mm->owns_i8 = 1;
+    return rc;
 }
 
 /* ============================================================================
@@ -336,6 +497,19 @@ static inline int xeno_xpv4_mmap_topk(
 {
     if (!mm || !mm->mapped_base || !mm->ram_page_slab) return -1;
     return xeno_xpv4_topk(&mm->view, query, k, gamma, score_scale, out_hits, stats);
+}
+
+static inline int xeno_xpv4_mmap_topk_i8(
+    const XenoXPv4Mmap *mm,
+    const float *query,
+    int k,
+    int gamma,
+    float score_scale,
+    XenoXPv4Hit *out_hits,
+    XenoXPv4Stats *stats)
+{
+    if (!mm || !mm->mapped_base || !mm->ram_page_slab) return -1;
+    return xeno_xpv4_topk_i8(&mm->view, query, k, gamma, score_scale, out_hits, stats);
 }
 
 static inline int xeno_xpv4_mmap_softmax_o2(

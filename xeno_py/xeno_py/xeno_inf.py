@@ -30,6 +30,8 @@ import tempfile
 
 import torch
 
+from ._dll import load_cdll
+
 __all__ = ["XenoInfLinear", "load_spear_lib", "replace_linear_with_xeno",
            "packed_row_stride"]
 
@@ -77,7 +79,7 @@ def load_spear_lib():
     """Return the ``xeno_spear_v3`` shared library with its ctypes signatures."""
     from .v7 import lib as _bf16_lib  # noqa: F401  (keeps xeno_py loadable if v3 is missing)
     path = next(iter(_candidates()), None) or _build()
-    lib = ctypes.CDLL(path)
+    lib = load_cdll(path)
     vp, sz = ctypes.c_void_p, ctypes.c_size_t
     lib.xeno_v3_pack_bf16.argtypes = [vp, sz, sz, vp, vp, vp]
     lib.xeno_v3_pack_bf16.restype = sz
@@ -145,7 +147,7 @@ class XenoInfLinear(torch.nn.Module):
         if bias is not None:
             self.register_buffer("bias", bias.detach().float().clone())
         else:
-            self.bias = None
+            self.register_buffer("bias", None)
         return self
 
     # -- module protocol ---------------------------------------------------

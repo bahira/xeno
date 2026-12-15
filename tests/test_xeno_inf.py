@@ -163,3 +163,56 @@ def test_attach_xnt_shard_packs_linears(tmp_path):
     # differ from oneDNN's accumulation order (see test_forward_single_token_*).
     assert _ulp_diff(got, want) <= 4
     assert (got.float() - want.float()).abs().max() < 1e-2
+
+
+def test_attach_xnt_model_multishard_and_hot_experts(tmp_path):
+    """Multi-shard attach_xnt_model packs cold Linears, keeps hot experts dense, and resolves cross-shard bias."""
+    w0 = _bf16((128, 256), seed=10)
+    b0 = torch.randn(128, dtype=torch.float32)
+    w_hot = _bf16((128, 256), seed=11)
+    w_cold = _bf16((128, 256), seed=12)
+    b_cold = torch.randn(128, dtype=torch.float32)
+    emb = _bf16((64, 256), seed=13)
+
+    s1 = q.XntShardWriter(tmp_path / "model-00001-of-00002.safetensors.xnt", shard="s1")
+    s1.add_bf16("experts.1.weight", w_cold)   # cold expert + cross-shard bias in shard 2
+    s1.add_bf16("embed.weight", emb)
+    s1.close()
+
+    s2 = q.XntShardWriter(tmp_path / "model-00002-of-00002.safetensors.xnt", shard="s2")
+    s2.add_bf16("proj.weight", w0)
+    s2.add_raw("proj.bias", b0)
+    s2.add_bf16("experts.0.weight", w_hot)    # hot expert stays dense nn.Linear
+    s2.add_raw("experts.1.bias", b_cold)
+    s2.close()
+
+    class MoEToy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(64, 256, dtype=torch.bfloat16)
+            self.proj = torch.nn.Linear(256, 128, bias=True, dtype=torch.bfloat16)
+            self.experts = torch.nn.ModuleList([
+                torch.nn.Linear(256, 128, bias=False, dtype=torch.bfloat16),
+                torch.nn.Linear(256, 128, bias=True, dtype=torch.bfloat16),
+            ])
+
+    m = MoEToy().eval()
+    stats = q.attach_xnt_model(
+        m, tmp_path, min_features=64, hot_modules=("experts.0",),
+        verify=True, exact_check=True, row_chunk=64,
+    )
+    assert stats["shards"] == 2
+    assert stats["packed_layers"] == 2  # proj + experts.1 (experts.0 stayed dense)
+    assert stats["packed_linear_bytes"] < stats["raw_linear_bytes"]
+    assert type(m.proj) is xi.XenoInfLinear
+    assert type(m.experts[0]) is torch.nn.Linear
+    assert type(m.experts[1]) is xi.XenoInfLinear
+    assert torch.equal(m.embed.weight, emb)
+    assert torch.equal(m.experts[0].weight, w_hot)
+    assert m.experts[1].bias is not None and torch.equal(m.experts[1].bias, b_cold)
+
+    with torch.inference_mode():
+        x = torch.randn(3, 256, dtype=torch.bfloat16)
+        got = m.experts[1](x)
+        want = torch.nn.functional.linear(x.float(), w_cold.float(), b_cold)
+    assert (got.float() - want).abs().max() < 1e-2

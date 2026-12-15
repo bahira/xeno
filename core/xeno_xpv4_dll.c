@@ -8,10 +8,15 @@
  *   gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -Werror -std=c99 -shared -fPIC -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdint.h>
 #include <stdlib.h>
 
 #include "xeno_xpv4.h"
+#include "xeno_xpv4_mmap.h"
 
 #if defined(_WIN32)
 #define XPV4_API __declspec(dllexport)
@@ -53,9 +58,17 @@ XPV4_API void xpv4_free(XenoXPv4Index *idx)
     free(idx);
 }
 
-XPV4_API int xpv4_topk(
+typedef enum {
+    XPV4_KIND_TOPK = 0,
+    XPV4_KIND_TOPK_I8 = 1,
+    XPV4_KIND_MASKED_TOPK = 2
+} Xpv4TopkKind;
+
+static int xpv4_dispatch_topk(
+    Xpv4TopkKind kind,
     const XenoXPv4Index *idx,
     const float *query,
+    const uint64_t *active_mask,
     int k,
     int gamma,
     float score_scale,
@@ -64,6 +77,9 @@ XPV4_API int xpv4_topk(
     XenoXPv4Stats *stats)
 {
     if (!idx || !query || !out_indices || !out_scores || k <= 0) {
+        return -1;
+    }
+    if (kind == XPV4_KIND_MASKED_TOPK && !active_mask) {
         return -1;
     }
     if ((uint32_t)k > idx->n) {
@@ -81,7 +97,15 @@ XPV4_API int xpv4_topk(
         heap_alloc = 1;
     }
 
-    int got = xeno_xpv4_topk(idx, query, k, gamma, score_scale, hits, stats);
+    int got = -1;
+    if (kind == XPV4_KIND_TOPK) {
+        got = xeno_xpv4_topk(idx, query, k, gamma, score_scale, hits, stats);
+    } else if (kind == XPV4_KIND_TOPK_I8) {
+        got = xeno_xpv4_topk_i8(idx, query, k, gamma, score_scale, hits, stats);
+    } else {
+        got = xeno_xpv4_masked_topk(idx, query, active_mask, k, gamma, score_scale, hits, stats);
+    }
+
     if (got > 0) {
         for (int i = 0; i < got; i++) {
             out_indices[i] = hits[i].idx;
@@ -93,6 +117,44 @@ XPV4_API int xpv4_topk(
         free(hits);
     }
     return got;
+}
+
+XPV4_API int xpv4_build_i8(XenoXPv4Index *idx)
+{
+    return xeno_xpv4_build_i8(idx);
+}
+
+XPV4_API int xpv4_has_i8(const XenoXPv4Index *idx)
+{
+    return (idx && idx->use_i8) ? 1 : 0;
+}
+
+XPV4_API int xpv4_topk(
+    const XenoXPv4Index *idx,
+    const float *query,
+    int k,
+    int gamma,
+    float score_scale,
+    uint32_t *out_indices,
+    float *out_scores,
+    XenoXPv4Stats *stats)
+{
+    return xpv4_dispatch_topk(
+        XPV4_KIND_TOPK, idx, query, NULL, k, gamma, score_scale, out_indices, out_scores, stats);
+}
+
+XPV4_API int xpv4_topk_i8(
+    const XenoXPv4Index *idx,
+    const float *query,
+    int k,
+    int gamma,
+    float score_scale,
+    uint32_t *out_indices,
+    float *out_scores,
+    XenoXPv4Stats *stats)
+{
+    return xpv4_dispatch_topk(
+        XPV4_KIND_TOPK_I8, idx, query, NULL, k, gamma, score_scale, out_indices, out_scores, stats);
 }
 
 XPV4_API int xpv4_softmax_o2(
@@ -136,37 +198,70 @@ XPV4_API int xpv4_masked_topk(
     float *out_scores,
     XenoXPv4Stats *stats)
 {
-    if (!idx || !query || !active_mask || !out_indices || !out_scores || k <= 0) {
+    return xpv4_dispatch_topk(
+        XPV4_KIND_MASKED_TOPK, idx, query, active_mask, k, gamma, score_scale, out_indices, out_scores, stats);
+}
+
+XPV4_API int xpv4_mmap_save(const XenoXPv4Index *idx, const char *path)
+{
+    return xeno_xpv4_mmap_save(idx, path);
+}
+
+XPV4_API XenoXPv4Mmap *xpv4_mmap_open(const char *path)
+{
+    if (!path) {
+        return NULL;
+    }
+    XenoXPv4Mmap *mm = (XenoXPv4Mmap *)calloc(1u, sizeof(XenoXPv4Mmap));
+    if (!mm) {
+        return NULL;
+    }
+    if (xeno_xpv4_mmap_open(mm, path) != 0) {
+        free(mm);
+        return NULL;
+    }
+    return mm;
+}
+
+XPV4_API void xpv4_mmap_close(XenoXPv4Mmap *mm)
+{
+    if (!mm) {
+        return;
+    }
+    xeno_xpv4_mmap_close(mm);
+    free(mm);
+}
+
+XPV4_API const XenoXPv4Index *xpv4_mmap_view(const XenoXPv4Mmap *mm)
+{
+    if (!mm || !mm->mapped_base || !mm->ram_page_slab) {
+        return NULL;
+    }
+    return &mm->view;
+}
+
+XPV4_API int xpv4_mmap_info(
+    const XenoXPv4Mmap *mm,
+    uint32_t *out_n,
+    uint32_t *out_d,
+    uint64_t *out_file_size,
+    uint64_t *out_ram_header_bytes,
+    int *out_has_i8)
+{
+    if (!mm || !mm->mapped_base || !mm->ram_page_slab) {
         return -1;
     }
-    if ((uint32_t)k > idx->n) {
-        k = (int)idx->n;
-    }
+    if (out_n) *out_n = mm->view.n;
+    if (out_d) *out_d = mm->view.d;
+    if (out_file_size) *out_file_size = mm->file_size;
+    if (out_ram_header_bytes) *out_ram_header_bytes = (uint64_t)mm->ram_header_bytes;
+    if (out_has_i8) *out_has_i8 = mm->view.use_i8 ? 1 : 0;
+    return 0;
+}
 
-    XenoXPv4Hit stack_hits[256];
-    XenoXPv4Hit *hits = stack_hits;
-    int heap_alloc = 0;
-    if (k > 256) {
-        hits = (XenoXPv4Hit *)malloc((size_t)k * sizeof(XenoXPv4Hit));
-        if (!hits) {
-            return -2;
-        }
-        heap_alloc = 1;
-    }
-
-    int got = xeno_xpv4_masked_topk(
-        idx, query, active_mask, k, gamma, score_scale, hits, stats);
-    if (got > 0) {
-        for (int i = 0; i < got; i++) {
-            out_indices[i] = hits[i].idx;
-            out_scores[i]  = hits[i].score;
-        }
-    }
-
-    if (heap_alloc) {
-        free(hits);
-    }
-    return got;
+XPV4_API int xpv4_mmap_build_i8(XenoXPv4Mmap *mm)
+{
+    return xeno_xpv4_mmap_build_i8(mm);
 }
 
 #ifdef __cplusplus

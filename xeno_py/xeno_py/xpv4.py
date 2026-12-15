@@ -2,20 +2,22 @@
 
 Provides zero-copy NumPy float32 interop for:
   - Exact Top-K / O1 retrieval (gamma=0 IP, gamma=1 isometric L2/RBF)
+  - Optional INT8 pre-filter with exact FP32 re-rank (`build_i8` / `topk_i8`)
+  - Out-of-core Super-Page paged mmap index (`XPv4Mmap` / `XPv4Index.save`)
   - Exact Two-Pass Thermal Window O2 Softmax (E_beta[V], ln Z, S, N_eff)
   - Parametric Dinkelbach Fractional Lifting
   - Zero-rebuild Active-Mask Sub-Query Marginalization
 """
 import ctypes
 import os
-import shutil
 import sys
 import numpy as np
+
+from ._dll import load_cdll
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(os.path.dirname(_HERE))
 _LIBNAME = "xeno_xpv4.dll" if sys.platform == "win32" else "libxeno_xpv4.so"
-_DLL_DIR_HANDLES = []
 _LIB_CACHE = None
 
 
@@ -71,21 +73,6 @@ def _candidates():
             yield p
 
 
-def _ensure_win_dll_dirs(lib_path):
-    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
-        return
-    dirs = [os.path.dirname(os.path.abspath(lib_path))]
-    gcc_path = shutil.which("gcc")
-    if gcc_path:
-        dirs.append(os.path.dirname(os.path.abspath(gcc_path)))
-    for d in dirs:
-        if os.path.isdir(d):
-            try:
-                _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
-            except OSError:
-                pass
-
-
 def load_xpv4_lib():
     """Load and configure the native xeno_xpv4 shared library (cached)."""
     global _LIB_CACHE
@@ -101,18 +88,13 @@ def load_xpv4_lib():
             "-o core/xeno_xpv4.dll -lm"
         )
 
-    _ensure_win_dll_dirs(lib_path)
-    try:
-        lib = ctypes.CDLL(lib_path)
-    except OSError:
-        if sys.platform == "win32":
-            lib = ctypes.CDLL(lib_path, winmode=0)
-        else:
-            raise
+    lib = load_cdll(lib_path)
 
     c_void_p = ctypes.c_void_p
+    c_char_p = ctypes.c_char_p
     c_int = ctypes.c_int
     c_uint32 = ctypes.c_uint32
+    c_uint64 = ctypes.c_uint64
     c_float = ctypes.c_float
     c_double = ctypes.c_double
 
@@ -122,7 +104,13 @@ def load_xpv4_lib():
     lib.xpv4_free.argtypes = [c_void_p]
     lib.xpv4_free.restype = None
 
-    lib.xpv4_topk.argtypes = [
+    lib.xpv4_build_i8.argtypes = [c_void_p]
+    lib.xpv4_build_i8.restype = c_int
+
+    lib.xpv4_has_i8.argtypes = [c_void_p]
+    lib.xpv4_has_i8.restype = c_int
+
+    topk_args = [
         c_void_p,
         c_void_p,
         c_int,
@@ -132,7 +120,11 @@ def load_xpv4_lib():
         c_void_p,
         ctypes.POINTER(XPv4Stats),
     ]
+    lib.xpv4_topk.argtypes = topk_args
     lib.xpv4_topk.restype = c_int
+
+    lib.xpv4_topk_i8.argtypes = topk_args
+    lib.xpv4_topk_i8.restype = c_int
 
     lib.xpv4_softmax_o2.argtypes = [
         c_void_p,
@@ -173,6 +165,31 @@ def load_xpv4_lib():
     ]
     lib.xpv4_masked_topk.restype = c_int
 
+    lib.xpv4_mmap_save.argtypes = [c_void_p, c_char_p]
+    lib.xpv4_mmap_save.restype = c_int
+
+    lib.xpv4_mmap_open.argtypes = [c_char_p]
+    lib.xpv4_mmap_open.restype = c_void_p
+
+    lib.xpv4_mmap_close.argtypes = [c_void_p]
+    lib.xpv4_mmap_close.restype = None
+
+    lib.xpv4_mmap_view.argtypes = [c_void_p]
+    lib.xpv4_mmap_view.restype = c_void_p
+
+    lib.xpv4_mmap_info.argtypes = [
+        c_void_p,
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(c_uint64),
+        ctypes.POINTER(c_uint64),
+        ctypes.POINTER(c_int),
+    ]
+    lib.xpv4_mmap_info.restype = c_int
+
+    lib.xpv4_mmap_build_i8.argtypes = [c_void_p]
+    lib.xpv4_mmap_build_i8.restype = c_int
+
     _LIB_CACHE = lib
     return lib
 
@@ -184,6 +201,16 @@ def _as_f32_1d(arr, expected_d, name):
         if a.shape[0] != expected_d:
             raise ValueError(f"{name} length {a.shape[0]} != index dim {expected_d}")
     return a
+
+
+def _normalize_prefilter(prefilter):
+    if prefilter is True:
+        return "i8"
+    if prefilter is False or prefilter is None:
+        return "off"
+    if prefilter in ("auto", "i8", "off"):
+        return prefilter
+    raise ValueError(f"Unsupported prefilter {prefilter!r}; expected 'auto', 'i8', or 'off'")
 
 
 def _pack_active_mask(active_mask, d):
@@ -213,41 +240,23 @@ def _pack_active_mask(active_mask, d):
     return words
 
 
-class XPv4Index:
-    """Native AVX2/OpenMP XPv4 exact pruned retrieval index.
+class _XPv4QueryBase:
+    """Shared query, lifecycle, and INT8 pre-filter logic for in-RAM and mmap XPv4 views."""
 
-    Supports context-manager (`with XPv4Index(keys) as idx:`) and automatic
-    `__del__` cleanup of the native C index handle.
-    """
+    _auto_alloc_i8 = False
 
-    def __init__(self, keys):
-        self._ptr = None
-        self._lib = load_xpv4_lib()
+    def _view_ptr(self):
+        raise NotImplementedError
 
-        k_arr = np.ascontiguousarray(keys, dtype=np.float32)
-        if k_arr.ndim != 2:
-            raise ValueError(f"keys must be 2D (N, D), got shape {k_arr.shape}")
-        n, d = k_arr.shape
-        if n <= 0 or d <= 0 or d > 512:
-            raise ValueError(f"Invalid keys shape ({n}, {d}); require N > 0 and 1 <= D <= 512")
+    def _build_i8_native(self):
+        raise NotImplementedError
 
-        ptr = self._lib.xpv4_create(k_arr.ctypes.data, int(n), int(d))
-        if not ptr:
-            raise RuntimeError("xpv4_create failed (invalid dimensions or allocation error)")
-
-        self._ptr = ctypes.c_void_p(ptr)
-        self.n = int(n)
-        self.d = int(d)
+    def close(self):
+        raise NotImplementedError
 
     @property
     def closed(self):
-        return self._ptr is None
-
-    def close(self):
-        if self._ptr is not None:
-            ptr = self._ptr
-            self._ptr = None
-            self._lib.xpv4_free(ptr)
+        raise NotImplementedError
 
     def __enter__(self):
         self._check_open()
@@ -264,10 +273,37 @@ class XPv4Index:
             pass
 
     def _check_open(self):
-        if self._ptr is None:
-            raise RuntimeError("XPv4Index has been closed")
+        if self.closed:
+            raise RuntimeError(f"{type(self).__name__} has been closed")
 
-    def topk(self, query, k=10, gamma=0, score_scale=1.0, return_stats=False):
+    @property
+    def has_i8(self):
+        """Return True if the INT8 pre-filter tier is available."""
+        self._check_open()
+        return bool(self._lib.xpv4_has_i8(self._view_ptr()))
+
+    def _ensure_i8(self):
+        rc = self._build_i8_native()
+        if rc != 0:
+            raise RuntimeError(f"xpv4_build_i8 failed with code {rc}")
+        return self
+
+    def build_i8(self):
+        """Build the optional 1-byte/coord INT8 pre-filter tier for exact re-ranked Top-K."""
+        self._check_open()
+        self._ensure_i8()
+        self._use_i8_for_topk = True
+        return self
+
+    def save(self, path):
+        """Persist the XPv4 index (including its INT8 tier if built) as a 4 KiB-aligned .xpv4 file."""
+        self._check_open()
+        path_bytes = os.fsencode(os.fspath(path))
+        rc = self._lib.xpv4_mmap_save(self._view_ptr(), path_bytes)
+        if rc != 0:
+            raise OSError(f"xpv4_mmap_save failed with code {rc} for {path!r}")
+
+    def topk(self, query, k=10, gamma=0, score_scale=1.0, return_stats=False, prefilter=None):
         """Exact Top-K retrieval (0-miss certified).
 
         Args:
@@ -276,6 +312,7 @@ class XPv4Index:
             gamma: 0 for inner product <Q, K_t>, 1 for isometric L2 (<Q, K_t> - 0.5*||K_t||^2).
             score_scale: multiplicative scale (>0); pass 0.0 or None for 1/sqrt(D).
             return_stats: if True, returns (indices, scores, stats_dict).
+            prefilter: None (use instance default), 'auto', 'i8', or 'off'.
         """
         self._check_open()
         q = _as_f32_1d(query, self.d, "query")
@@ -283,13 +320,23 @@ class XPv4Index:
         if k_eff <= 0:
             raise ValueError(f"k must be > 0, got {k}")
         scale = 0.0 if score_scale is None else float(score_scale)
+        mode = self._prefilter if prefilter is None else _normalize_prefilter(prefilter)
+
+        use_i8 = False
+        if mode == "i8":
+            if not self.has_i8:
+                self._ensure_i8()
+            use_i8 = k_eff <= 64
+        elif mode == "auto":
+            use_i8 = self._use_i8_for_topk and k_eff <= 64
 
         out_idx = np.empty(k_eff, dtype=np.uint32)
         out_scr = np.empty(k_eff, dtype=np.float32)
         st = XPv4Stats()
 
-        got = self._lib.xpv4_topk(
-            self._ptr,
+        fn = self._lib.xpv4_topk_i8 if use_i8 else self._lib.xpv4_topk
+        got = fn(
+            self._view_ptr(),
             q.ctypes.data,
             k_eff,
             int(gamma),
@@ -301,11 +348,36 @@ class XPv4Index:
         if got < 0:
             raise RuntimeError(f"xpv4_topk failed with code {got}")
 
+        # Promote to INT8 pre-filter when 2-tier AABB/ball pruning evaluates most keys
+        # (e.g., diffuse/uniform distributions) and the instance owns RAM or already maps INT8.
+        if (
+            mode == "auto"
+            and not use_i8
+            and k_eff <= 64
+            and self.n >= 16384
+            and st.vecs_evaluated > 0.55 * self.n
+        ):
+            if self.has_i8:
+                self._use_i8_for_topk = True
+            elif self._auto_alloc_i8:
+                self.build_i8()
+
         out_idx = out_idx[:got]
         out_scr = out_scr[:got]
         if return_stats:
             return out_idx, out_scr, st.to_dict(self.n)
         return out_idx, out_scr
+
+    def topk_i8(self, query, k=10, gamma=0, score_scale=1.0, return_stats=False):
+        """Exact Top-K via the INT8 pre-filter + FP32 re-rank (auto-builds tier if absent)."""
+        return self.topk(
+            query,
+            k=k,
+            gamma=gamma,
+            score_scale=score_scale,
+            return_stats=return_stats,
+            prefilter="i8",
+        )
 
     def softmax_o2(
         self,
@@ -317,17 +389,7 @@ class XPv4Index:
         score_scale=1.0,
         return_stats=False,
     ):
-        """Exact Two-Pass Thermal Window O2 Softmax (E_beta[V], ln Z, S, N_eff).
-
-        Args:
-            query: 1D float32 array-like of length D.
-            values: optional 2D float32 array-like of shape (N, Dv). If None, aliases indexed keys.
-            beta: inverse temperature (> 0).
-            delta_cut: thermal cutoff in nats (<= 0 defaults to 28.0).
-            gamma: 0 for IP, 1 for isometric L2.
-            score_scale: multiplicative scale (>0); pass 0.0 or None for 1/sqrt(D).
-            return_stats: if True, include "stats" dict in returned dict.
-        """
+        """Exact Two-Pass Thermal Window O2 Softmax (E_beta[V], ln Z, S, N_eff)."""
         self._check_open()
         q = _as_f32_1d(query, self.d, "query")
         if float(beta) <= 0.0:
@@ -350,7 +412,7 @@ class XPv4Index:
         st = XPv4Stats()
 
         rc = self._lib.xpv4_softmax_o2(
-            self._ptr,
+            self._view_ptr(),
             q.ctypes.data,
             v_ptr,
             dv,
@@ -389,7 +451,7 @@ class XPv4Index:
         st = XPv4Stats()
 
         rc = self._lib.xpv4_dinkelbach(
-            self._ptr,
+            self._view_ptr(),
             qa.ctypes.data,
             qb.ctypes.data,
             float(c_offset),
@@ -418,16 +480,7 @@ class XPv4Index:
         score_scale=1.0,
         return_stats=False,
     ):
-        """Zero-rebuild Active-Mask Sub-Query Marginalization Top-K.
-
-        Args:
-            query: 1D float32 array-like of length D.
-            active_mask: bool mask of length D, uint64 bitmask of length ceil(D/64), or int bitmask.
-            k: number of top results to return.
-            gamma: 0 for masked IP, 1 for masked L2 (-0.5 * sum_{d in A} (Q[d] - K_t[d])^2).
-            score_scale: multiplicative scale (>0); pass 0.0 or None for 1/sqrt(D).
-            return_stats: if True, returns (indices, scores, stats_dict).
-        """
+        """Zero-rebuild Active-Mask Sub-Query Marginalization Top-K."""
         self._check_open()
         q = _as_f32_1d(query, self.d, "query")
         mask_words = _pack_active_mask(active_mask, self.d)
@@ -441,7 +494,7 @@ class XPv4Index:
         st = XPv4Stats()
 
         got = self._lib.xpv4_masked_topk(
-            self._ptr,
+            self._view_ptr(),
             q.ctypes.data,
             mask_words.ctypes.data,
             k_eff,
@@ -459,3 +512,133 @@ class XPv4Index:
         if return_stats:
             return out_idx, out_scr, st.to_dict(self.n)
         return out_idx, out_scr
+
+
+class XPv4Index(_XPv4QueryBase):
+    """Native AVX2/OpenMP XPv4 exact pruned retrieval index.
+
+    Supports context-manager (`with XPv4Index(keys) as idx:`), optional INT8
+    pre-filter (`prefilter='auto' | 'i8' | 'off'`), out-of-core `.xpv4` export
+    (`idx.save(path)`), and automatic `__del__` cleanup of the native C handle.
+    """
+
+    _auto_alloc_i8 = True
+
+    def __init__(self, keys, prefilter="auto"):
+        self._ptr = None
+        self._lib = load_xpv4_lib()
+        self._prefilter = _normalize_prefilter(prefilter)
+        self._use_i8_for_topk = False
+
+        k_arr = np.ascontiguousarray(keys, dtype=np.float32)
+        if k_arr.ndim != 2:
+            raise ValueError(f"keys must be 2D (N, D), got shape {k_arr.shape}")
+        n, d = k_arr.shape
+        if n <= 0 or d <= 0 or d > 512:
+            raise ValueError(f"Invalid keys shape ({n}, {d}); require N > 0 and 1 <= D <= 512")
+
+        ptr = self._lib.xpv4_create(k_arr.ctypes.data, int(n), int(d))
+        if not ptr:
+            raise RuntimeError("xpv4_create failed (invalid dimensions or allocation error)")
+
+        self._ptr = ctypes.c_void_p(ptr)
+        self.n = int(n)
+        self.d = int(d)
+
+        if self._prefilter == "i8":
+            self.build_i8()
+
+    @property
+    def closed(self):
+        return self._ptr is None
+
+    def _view_ptr(self):
+        return self._ptr
+
+    def _build_i8_native(self):
+        return self._lib.xpv4_build_i8(self._ptr)
+
+    def close(self):
+        if self._ptr is not None:
+            ptr = self._ptr
+            self._ptr = None
+            self._lib.xpv4_free(ptr)
+
+    @classmethod
+    def open_mmap(cls, path, prefilter="auto"):
+        """Open a saved `.xpv4` file as an out-of-core paged `XPv4Mmap` index."""
+        return XPv4Mmap(path, prefilter=prefilter)
+
+
+class XPv4Mmap(_XPv4QueryBase):
+    """Out-of-core Super-Page paged `.xpv4` index (Win32 MapViewOfFile / POSIX mmap).
+
+    Keeps only the Tier-2 Super-Page table in RAM while mapping Tier-1 chunks,
+    FP32 keys, and optional INT8 pre-filter arrays read-only from disk.
+    """
+
+    _auto_alloc_i8 = False
+
+    def __init__(self, path, prefilter="auto"):
+        self._mm_ptr = None
+        self._view = None
+        self._lib = load_xpv4_lib()
+        self._prefilter = _normalize_prefilter(prefilter)
+        self._use_i8_for_topk = False
+
+        path_bytes = os.fsencode(os.fspath(path))
+        mm_ptr = self._lib.xpv4_mmap_open(path_bytes)
+        if not mm_ptr:
+            raise OSError(f"Failed to open valid .xpv4 mmap index: {path!r}")
+
+        self._mm_ptr = ctypes.c_void_p(mm_ptr)
+        view_ptr = self._lib.xpv4_mmap_view(self._mm_ptr)
+        if not view_ptr:
+            self.close()
+            raise RuntimeError(f"xpv4_mmap_view returned NULL for {path!r}")
+        self._view = ctypes.c_void_p(view_ptr)
+
+        n_c = ctypes.c_uint32()
+        d_c = ctypes.c_uint32()
+        fsz_c = ctypes.c_uint64()
+        ram_c = ctypes.c_uint64()
+        has_i8_c = ctypes.c_int()
+        rc = self._lib.xpv4_mmap_info(
+            self._mm_ptr,
+            ctypes.byref(n_c),
+            ctypes.byref(d_c),
+            ctypes.byref(fsz_c),
+            ctypes.byref(ram_c),
+            ctypes.byref(has_i8_c),
+        )
+        if rc != 0:
+            self.close()
+            raise RuntimeError(f"xpv4_mmap_info failed with code {rc}")
+
+        self.n = int(n_c.value)
+        self.d = int(d_c.value)
+        self.file_size = int(fsz_c.value)
+        self.ram_header_bytes = int(ram_c.value)
+
+        if self._prefilter == "i8":
+            if not has_i8_c.value:
+                self.build_i8()
+            else:
+                self._use_i8_for_topk = True
+
+    @property
+    def closed(self):
+        return self._mm_ptr is None
+
+    def _view_ptr(self):
+        return self._view
+
+    def _build_i8_native(self):
+        return self._lib.xpv4_mmap_build_i8(self._mm_ptr)
+
+    def close(self):
+        if self._mm_ptr is not None:
+            mm = self._mm_ptr
+            self._mm_ptr = None
+            self._view = None
+            self._lib.xpv4_mmap_close(mm)

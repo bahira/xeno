@@ -43,6 +43,43 @@ int main(void) {
     xeno_xpv4_free(&idx);
     free(K);
 
+    /* ---- non-multiple-of-8 dimension & k > 64 fallback regression check ---- */
+    {
+        const uint32_t Nu = 512, Du = 35;
+        float *Ku = (float *)malloc((size_t)Nu * Du * sizeof(float));
+        for (uint32_t t = 0; t < Nu; t++)
+            for (uint32_t j = 0; j < Du; j++)
+                Ku[(size_t)t * Du + j] = ((float)rand() / (float)RAND_MAX - 0.5f) * 3.0f;
+        XenoXPv4Index uidx;
+        if (xeno_xpv4_build(&uidx, Ku, Nu, Du) != 0 || xeno_xpv4_build_i8(&uidx) != 0) {
+            printf("unaligned build failed\n");
+            free(Ku);
+            return 1;
+        }
+        int ufails = 0;
+        for (int gamma = 0; gamma <= 1; gamma++) {
+            for (int rep = 0; rep < 32; rep++) {
+                float Qu[35];
+                for (uint32_t j = 0; j < Du; j++) Qu[j] = (float)rand() / (float)RAND_MAX - 0.5f;
+                XenoXPv4Hit a[80], b[80];
+                int na = xeno_xpv4_topk(&uidx, Qu, 8, gamma, 0.0f, a, NULL);
+                int nb = xeno_xpv4_topk_i8(&uidx, Qu, 8, gamma, 0.0f, b, NULL);
+                if (na != nb) { ufails++; continue; }
+                for (int i = 0; i < na; i++)
+                    if (a[i].idx != b[i].idx || fabsf(a[i].score - b[i].score) > 1e-4f) { ufails++; break; }
+                int ka = xeno_xpv4_topk(&uidx, Qu, 80, gamma, 0.0f, a, NULL);
+                int kb = xeno_xpv4_topk_i8(&uidx, Qu, 80, gamma, 0.0f, b, NULL);
+                if (ka != 80 || kb != 80) { ufails++; continue; }
+                for (int i = 0; i < 80; i++)
+                    if (a[i].idx != b[i].idx || fabsf(a[i].score - b[i].score) > 1e-4f) { ufails++; break; }
+            }
+        }
+        printf("unaligned D=35 + k=80 fallback: %s\n", ufails ? "FAIL" : "PASS");
+        fails += ufails;
+        xeno_xpv4_free(&uidx);
+        free(Ku);
+    }
+
     /* ---- timing at a larger N: parallel topk vs serial topk_i8 ---- */
     {
         const uint32_t M = 1u << 20;

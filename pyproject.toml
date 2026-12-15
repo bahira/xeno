@@ -57,6 +57,8 @@ sdist.include = [
   "tests/test_xeno_exact.c",
   "tests/test_xpv4_codex_v8.c",
   "tests/test_xpv4_unprecedented.c",
+  "tests/test_topk_i8.c",
+  "tests/test_xpv4_mmap.c",
   "bindings/python/xenocodec/*.py",
 ]
 sdist.exclude = ["*"]

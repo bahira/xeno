@@ -106,15 +106,15 @@ jobs:
             -DXENO_ENABLE_OPENMP=OFF -DXENO_BUILD_BENCHMARKS=OFF \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
       - name: Build the fast tests
-        run: cmake --build build-asan --target test_xpv4_codex_v8 test_xpv4_unprecedented test_topk_i8 --parallel
+        run: cmake --build build-asan --target test_xpv4_codex_v8 test_xpv4_unprecedented test_topk_i8 test_xpv4_mmap --parallel
       - name: Run under ASAN/UBSAN
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          # The 1M-token benchmarks are slow under ASAN, so only these three run.
+          # The 1M-token benchmarks are slow under ASAN, so only these fast tests run.
           ctest --test-dir build-asan --output-on-failure \
-            -R 'xpv4_codex_v8_verification|xpv4_unprecedented_engines|xpv4_topk_i8_exactness'
+            -R 'xpv4_codex_v8_verification|xpv4_unprecedented_engines|xpv4_topk_i8_exactness|xpv4_mmap_parity'
 
   macos-scalar:
     runs-on: macos-latest

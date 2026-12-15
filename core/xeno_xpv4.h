@@ -290,12 +290,12 @@ static inline float xeno_xpv4_block_ub(
     const int8_t *lq  = xeno_xpv4_block_lq(slab, stride, block_idx);
     const int8_t *uq  = xeno_xpv4_block_uq(slab, stride, block_idx, pq->d_pad);
     const int8_t *muq = xeno_xpv4_block_muq(slab, stride, block_idx, pq->d_pad);
-    uint32_t d_pad = pq->d_pad;
 
     int32_t dot_box = 0;
     int32_t dot_mu  = 0;
 
 #if defined(__AVX2__)
+    uint32_t d_pad = pq->d_pad;
     __m256i acc_box = _mm256_setzero_si256();
     __m256i acc_mu  = _mm256_setzero_si256();
     for (uint32_t d = 0; d < d_pad; d += 32u) {
@@ -380,7 +380,9 @@ static inline float xeno_xpv4_dot_f32(const float *a, const float *b, uint32_t d
         __m256 b0 = _mm256_load_ps(b + d);
         s0 = _mm256_add_ps(s0, _mm256_mul_ps(a0, b0));
     }
-    return xeno_xpv4_hsum_ps(_mm256_add_ps(s0, s1));
+    float sum = xeno_xpv4_hsum_ps(_mm256_add_ps(s0, s1));
+    for (; d < d_pad; d++) sum += a[d] * b[d];
+    return sum;
 #else
     float sum = 0.0f;
     for (uint32_t d = 0; d < d_pad; d++) sum += a[d] * b[d];
@@ -513,8 +515,8 @@ static inline int32_t xeno_xpv4_i8_dot(const int16_t *q16, const int8_t *kk, uin
 #if defined(__AVX2__)
     __m256i v = _mm256_setzero_si256();
     for (uint32_t d = 0; d < d_pad; d += 16) {
-        __m256i k16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(kk + d)));
-        __m256i q   = _mm256_loadu_si256((const __m256i *)(q16 + d));
+        __m256i k16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(kk + d)));
+        __m256i q   = _mm256_loadu_si256((const __m256i *)(const void *)(q16 + d));
         v = _mm256_add_epi32(v, _mm256_madd_epi16(q, k16));
     }
     __m128i lo = _mm256_castsi256_si128(v), hi = _mm256_extracti128_si256(v, 1);
@@ -527,31 +529,98 @@ static inline int32_t xeno_xpv4_i8_dot(const int16_t *q16, const int8_t *kk, uin
     return acc;
 }
 
+/* 4-row unrolled INT8 dot product to hide horizontal-reduction latency. */
+static inline void xeno_xpv4_i8_dot4(
+    const int16_t *q16,
+    const int8_t *k0, const int8_t *k1, const int8_t *k2, const int8_t *k3,
+    uint32_t d_pad, int32_t out[4])
+{
+#if defined(__AVX2__)
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+    for (uint32_t d = 0; d < d_pad; d += 16u) {
+        __m256i q = _mm256_loadu_si256((const __m256i *)(const void *)(q16 + d));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(q, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(k0 + d)))));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(q, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(k1 + d)))));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(q, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(k2 + d)))));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(q, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(const void *)(k3 + d)))));
+    }
+    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+    __m128i s2 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+    __m128i s3 = _mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1));
+    s0 = _mm_hadd_epi32(s0, s1);
+    s2 = _mm_hadd_epi32(s2, s3);
+    s0 = _mm_hadd_epi32(s0, s2);
+    out[0] = _mm_cvtsi128_si32(s0);
+    out[1] = _mm_cvtsi128_si32(_mm_shuffle_epi32(s0, _MM_SHUFFLE(1, 1, 1, 1)));
+    out[2] = _mm_cvtsi128_si32(_mm_shuffle_epi32(s0, _MM_SHUFFLE(2, 2, 2, 2)));
+    out[3] = _mm_cvtsi128_si32(_mm_shuffle_epi32(s0, _MM_SHUFFLE(3, 3, 3, 3)));
+#else
+    out[0] = xeno_xpv4_i8_dot(q16, k0, d_pad);
+    out[1] = xeno_xpv4_i8_dot(q16, k1, d_pad);
+    out[2] = xeno_xpv4_i8_dot(q16, k2, d_pad);
+    out[3] = xeno_xpv4_i8_dot(q16, k3, d_pad);
+#endif
+}
+
+static inline void xeno_xpv4_i8_eval_row(
+    const XenoXPv4Index *idx, const float *q_pad, float sq, int32_t saq,
+    int64_t t, int32_t dq, int k, int gamma,
+    XenoXPv4Hit *my_heap, int *my_hn, float *thr, uint64_t *cand)
+{
+    uint32_t d = idx->d, d_pad = idx->d_pad;
+    float sk = idx->ks8[t];
+    float s_hat = (float)dq * sq * sk;
+    float eps = 0.5f * sq * sk * (float)(saq + idx->ksa8[t]) + 0.25f * (float)d * sq * sk;
+    float guard = 1e-5f * (fabsf(s_hat) + eps) + 1e-6f;
+    float ub = s_hat + eps + guard;
+    if (gamma) ub -= 0.5f * idx->k_norm2[t];
+    if (*my_hn >= k && ub < *thr) return;
+    (*cand)++;
+    float s = xeno_xpv4_dot_f32(q_pad, idx->keys + (size_t)t * d_pad, d_pad);
+    if (gamma) s -= 0.5f * idx->k_norm2[t];
+    xeno_xpv4_heap_push(my_heap, my_hn, k, s, (uint32_t)t);
+    if (*my_hn >= k) *thr = my_heap[0].score;
+}
+
 /* Exact Top-K through the optional INT8 pre-filter tier.
  *
- * Scans the 1-byte/coord INT8 keys, keeps every vector whose rigorous quantized
- * upper bound can still beat the current k-th exact score, and re-ranks only
- * those survivors on the FP32 keys. The bound ub_t >= dot_t is derived from
- * |eq|<=sq/2, |ek|<=sk/2, so the returned top-k is identical to xeno_xpv4_topk.
- * Falls back to xeno_xpv4_topk if the tier was not built. */
+ * Scans the 1-byte/coord INT8 keys (4 rows at a time), keeps every vector whose
+ * rigorous quantized upper bound can still beat the current k-th exact score,
+ * and re-ranks only those survivors on the FP32 keys. The bound ub_t >= dot_t
+ * is derived from |eq|<=sq/2, |ek|<=sk/2 (with outward-rounded scales and FP32
+ * guard), so the returned top-k matches xeno_xpv4_topk. Falls back cleanly to
+ * xeno_xpv4_topk if the tier was not built or k > 64. */
 static inline int xeno_xpv4_topk_i8(
     const XenoXPv4Index *idx, const float *query, int k, int gamma,
     float score_scale, XenoXPv4Hit *out_hits, XenoXPv4Stats *stats)
 {
     if (!idx || !query || !out_hits || k <= 0 || idx->n == 0u) return -1;
-    if (!idx->use_i8) return xeno_xpv4_topk(idx, query, k, gamma, score_scale, out_hits, stats);
+    if (!idx->use_i8 || k > 64) {
+        return xeno_xpv4_topk(idx, query, k, gamma, score_scale, out_hits, stats);
+    }
     if ((uint32_t)k > idx->n) k = (int)idx->n;
-    if (k > 64) return -2; /* local heap cap; fall back for larger k */
     uint32_t d = idx->d, d_pad = idx->d_pad;
     float scale_f = (score_scale > 0.0f) ? score_scale : (float)(1.0 / sqrt((double)d));
 
+    float q_pad[XENO_XPV4_MAX_D];
     int16_t q16[XENO_XPV4_MAX_D];
     float mx = 0.0f;
-    for (uint32_t j = 0; j < d; j++) { float a = fabsf(query[j]); if (a > mx) mx = a; }
-    float sq = (mx > 0.0f) ? mx / 127.0f : 1.0f;
+    for (uint32_t j = 0; j < d; j++) {
+        q_pad[j] = query[j];
+        float a = fabsf(query[j]);
+        if (a > mx) mx = a;
+    }
+    for (uint32_t j = d; j < d_pad; j++) q_pad[j] = 0.0f;
+
+    float sq = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+    if (mx > 0.0f && (double)sq * 127.0 < (double)mx) {
+        sq = nextafterf(sq, FLT_MAX);
+    }
     int32_t saq = 0;
     for (uint32_t j = 0; j < d; j++) {
-        int v = (int)lrintf(query[j] / sq);
+        int v = (int)lrintf(q_pad[j] / sq);
         if (v > 127) v = 127; else if (v < -127) v = -127;
         q16[j] = (int16_t)v; saq += v < 0 ? -v : v;
     }
@@ -566,6 +635,8 @@ static inline int xeno_xpv4_topk_i8(
     int *t_hn = (int *)calloc((size_t)max_threads, sizeof(int));
     if (!t_heaps || !t_hn) { free(t_heaps); free(t_hn); return -2; }
     uint64_t cand = 0;
+    int64_t n_quads = (int64_t)(idx->n >> 2);
+    int64_t n_tail_start = n_quads * 4;
 
     #pragma omp parallel reduction(+:cand)
     {
@@ -576,20 +647,31 @@ static inline int xeno_xpv4_topk_i8(
         XenoXPv4Hit *my_heap = t_heaps + (size_t)tid * (size_t)k;
         int my_hn = 0;
         float thr = XENO_XPV4_NEG_INF;
+
+        #pragma omp for schedule(static) nowait
+        for (int64_t b = 0; b < n_quads; b++) {
+            int64_t t = b * 4;
+            int32_t dq[4];
+            xeno_xpv4_i8_dot4(
+                q16,
+                idx->kq8 + (size_t)(t + 0) * d_pad,
+                idx->kq8 + (size_t)(t + 1) * d_pad,
+                idx->kq8 + (size_t)(t + 2) * d_pad,
+                idx->kq8 + (size_t)(t + 3) * d_pad,
+                d_pad, dq);
+            for (int r = 0; r < 4; r++) {
+                xeno_xpv4_i8_eval_row(
+                    idx, q_pad, sq, saq, t + r, dq[r], k, gamma,
+                    my_heap, &my_hn, &thr, &cand);
+            }
+        }
+
         #pragma omp for schedule(static)
-        for (int64_t t = 0; t < (int64_t)idx->n; t++) {
-            float sk = idx->ks8[t];
+        for (int64_t t = n_tail_start; t < (int64_t)idx->n; t++) {
             int32_t dq = xeno_xpv4_i8_dot(q16, idx->kq8 + (size_t)t * d_pad, d_pad);
-            float s_hat = (float)dq * sq * sk;
-            float eps = 0.5f * sq * sk * (float)(saq + idx->ksa8[t]) + 0.25f * (float)d * sq * sk;
-            float ub = s_hat + eps;
-            if (gamma) ub -= 0.5f * idx->k_norm2[t];
-            if (my_hn >= k && ub < thr) continue;
-            cand++;
-            float s = xeno_xpv4_dot_f32(query, idx->keys + (size_t)t * d_pad, d);
-            if (gamma) s -= 0.5f * idx->k_norm2[t];
-            xeno_xpv4_heap_push(my_heap, &my_hn, k, s, (uint32_t)t);
-            if (my_hn >= k) thr = my_heap[0].score;
+            xeno_xpv4_i8_eval_row(
+                idx, q_pad, sq, saq, t, dq, k, gamma,
+                my_heap, &my_hn, &thr, &cand);
         }
         t_hn[tid] = my_hn;
     }
@@ -831,7 +913,10 @@ static inline int xeno_xpv4_build_i8(XenoXPv4Index *idx) {
         const float *k = idx->keys + (size_t)t * d_pad;
         float mx = 0.0f;
         for (uint32_t j = 0; j < d; j++) { float a = fabsf(k[j]); if (a > mx) mx = a; }
-        float sk = (mx > 0.0f) ? mx / 127.0f : 1.0f;
+        float sk = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+        if (mx > 0.0f && (double)sk * 127.0 < (double)mx) {
+            sk = nextafterf(sk, FLT_MAX);
+        }
         idx->ks8[t] = sk;
         int32_t sa = 0;
         int8_t *dst = idx->kq8 + (size_t)t * d_pad;

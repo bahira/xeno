@@ -27,7 +27,7 @@ if _XENO_PY_DIR not in sys.path:
     sys.path.insert(0, _XENO_PY_DIR)
 
 import xeno_py
-from xeno_py import VectorDB, XPv4Index
+from xeno_py import VectorDB, XPv4Index, XPv4Mmap
 
 
 def make_clustered_keys(n, d, n_clusters=64, cluster_std=0.06, seed=42):
@@ -282,6 +282,157 @@ def test_vectordb_compat_and_parity():
     print(f"    in-memory & committed parity 0-miss (max_diff_g0={max_sdiff_g0:.2e}, max_diff_g1={max_sdiff_g1:.2e}) PASS")
 
 
+def test_topk_i8_unaligned_and_fallback():
+    print("[6b] INT8 pre-filter on unaligned D=35/63 & k>64 fallback...")
+    rng = np.random.default_rng(901)
+    for d in (35, 63):
+        n = 2048
+        keys = (rng.standard_normal((n, d)).astype(np.float32) * 0.8)
+        q = rng.standard_normal(d).astype(np.float32)
+        with XPv4Index(keys, prefilter="auto") as idx:
+            assert not idx.has_i8
+            for gamma in (0, 1):
+                for k in (1, 8, 16, 80):
+                    got_idx, got_scr, st = idx.topk(q, k=k, gamma=gamma, score_scale=None, return_stats=True, prefilter="i8")
+                    ref_idx, ref_scr = numpy_topk_oracle(keys, q, k=k, gamma=gamma, score_scale=None)
+                    assert_topk_exact(got_idx, got_scr, ref_idx, ref_scr, f"i8 D={d},g={gamma},k={k}")
+                    if k <= 64:
+                        assert st["pages_opened"] == 0 and st["chunks_opened"] == 0
+                    else:
+                        assert st["vecs_evaluated"] <= n
+            assert idx.has_i8
+            assert not idx._use_i8_for_topk
+    print("    unaligned D=35/63 + k=80 fallback 0-miss PASS")
+
+
+def test_auto_prefilter_promotion():
+    print("[6c] Auto INT8 pre-filter stays off on clustered, promotes on diffuse...")
+    rng = np.random.default_rng(902)
+    ckeys, centers = make_clustered_keys(32768, 32, n_clusters=128, cluster_std=0.04, seed=903)
+    cq = (centers[9] + rng.standard_normal(32).astype(np.float32) * 0.02).astype(np.float32)
+    with XPv4Index(ckeys, prefilter="auto") as cidx:
+        cidx.topk(cq, k=8)
+        assert not cidx.has_i8, "Clustered index should not build INT8 tier automatically"
+
+    dkeys = rng.uniform(-1.0, 1.0, size=(16384, 32)).astype(np.float32)
+    dq = rng.uniform(-1.0, 1.0, size=32).astype(np.float32)
+    ref_idx, ref_scr = numpy_topk_oracle(dkeys, dq, k=8, gamma=0, score_scale=1.0)
+    with XPv4Index(dkeys, prefilter="auto") as didx:
+        i1, s1, st1 = didx.topk(dq, k=8, gamma=0, score_scale=1.0, return_stats=True)
+        assert_topk_exact(i1, s1, ref_idx, ref_scr, "auto-diffuse-q1")
+        assert st1["vecs_evaluated"] > 0.55 * 16384
+        assert didx.has_i8, "Diffuse index should lazily promote to INT8 pre-filter"
+        i2, s2, st2 = didx.topk(dq, k=8, gamma=0, score_scale=1.0, return_stats=True)
+        assert_topk_exact(i2, s2, ref_idx, ref_scr, "auto-diffuse-q2")
+        assert st2["pages_opened"] == 0 and st2["chunks_opened"] == 0
+    print("    auto-promotion policy 0-miss PASS")
+
+
+def test_xpv4_mmap_roundtrip_and_i8():
+    print("[6d] Out-of-core XPv4Mmap parity, INT8 persistence & corruption guards...")
+    n, d = 4099, 35
+    keys, centers = make_clustered_keys(n, d, n_clusters=32, cluster_std=0.06, seed=904)
+    rng = np.random.default_rng(905)
+    q = (centers[4] + rng.standard_normal(d).astype(np.float32) * 0.02).astype(np.float32)
+    qb = (0.2 * centers[11] + rng.standard_normal(d).astype(np.float32) * 0.03).astype(np.float32)
+    dens = keys.astype(np.float64) @ qb.astype(np.float64)
+    c_off = float(-np.min(dens) + 2.0)
+
+    with tempfile.TemporaryDirectory() as td:
+        p_plain = os.path.join(td, "idx_plain.xpv4")
+        p_i8 = os.path.join(td, "idx_i8.xpv4")
+
+        with XPv4Index(keys, prefilter="off") as idx:
+            idx.save(p_plain)
+            ref_top, ref_scr = idx.topk(q, k=8, gamma=1, score_scale=None)
+            ref_sm = idx.softmax_o2(q, beta=20.0, gamma=0, score_scale=None)
+            ref_dk = idx.dinkelbach(q, qb, c_offset=c_off)
+            ref_mk, ref_ms = idx.masked_topk(q, 0x555555555, k=8, gamma=1)
+
+            idx.build_i8()
+            idx.save(p_i8)
+
+        with XPv4Index.open_mmap(p_plain, prefilter="off") as mm:
+            assert not mm.closed
+            assert mm.n == n and mm.d == d
+            assert mm.file_size > mm.ram_header_bytes > 0
+            assert not mm.has_i8
+            got_top, got_scr = mm.topk(q, k=8, gamma=1, score_scale=None)
+            assert_topk_exact(got_top, got_scr, ref_top, ref_scr, "mmap-plain-topk")
+            got_sm = mm.softmax_o2(q, beta=20.0, gamma=0, score_scale=None)
+            assert got_sm["best_idx"] == ref_sm["best_idx"]
+            assert abs(got_sm["ln_z"] - ref_sm["ln_z"]) < 1e-8
+            got_dk = mm.dinkelbach(q, qb, c_offset=c_off)
+            assert got_dk["best_idx"] == ref_dk["best_idx"]
+            got_mk, got_ms = mm.masked_topk(q, 0x555555555, k=8, gamma=1)
+            assert_topk_exact(got_mk, got_ms, ref_mk, ref_ms, "mmap-plain-masked")
+
+            # Dynamic INT8 build on an already-opened mmap + clean close
+            mm.build_i8()
+            assert mm.has_i8
+            i8_top, i8_scr, st_i8 = mm.topk_i8(q, k=8, gamma=1, score_scale=None, return_stats=True)
+            assert_topk_exact(i8_top, i8_scr, ref_top, ref_scr, "mmap-dynamic-i8")
+            assert st_i8["pages_opened"] == 0
+        assert mm.closed
+
+        with XPv4Mmap(p_i8, prefilter="auto") as mm_i8:
+            assert mm_i8.has_i8
+            # Clustered data keeps 2-tier pruning under prefilter="auto"
+            got_top, got_scr, st_auto = mm_i8.topk(q, k=8, gamma=1, score_scale=None, return_stats=True)
+            assert_topk_exact(got_top, got_scr, ref_top, ref_scr, "mmap-persisted-auto")
+            assert st_auto["pages_opened"] > 0
+            # Explicit prefilter="i8" uses the mapped INT8 tier directly (0 pages opened)
+            i8_top, i8_scr, st_i8 = mm_i8.topk(q, k=8, gamma=1, score_scale=None, return_stats=True, prefilter="i8")
+            assert_topk_exact(i8_top, i8_scr, ref_top, ref_scr, "mmap-persisted-i8")
+            assert st_i8["pages_opened"] == 0
+
+        # Missing & truncated files must fail cleanly
+        try:
+            XPv4Mmap(os.path.join(td, "missing.xpv4"))
+            raise AssertionError("Expected OSError for missing .xpv4")
+        except OSError:
+            pass
+        bad_path = os.path.join(td, "bad.xpv4")
+        with open(bad_path, "wb") as f:
+            f.write(b"NOT_XPV4")
+        try:
+            XPv4Mmap(bad_path)
+            raise AssertionError("Expected OSError for corrupt .xpv4")
+        except OSError:
+            pass
+    print("    mmap parity, persisted & dynamic INT8, and guards PASS")
+
+
+def test_vectordb_i8_and_mmap():
+    print("[6e] VectorDB save_xpv4 / open_xpv4 / build_i8 parity...")
+    rng = np.random.default_rng(906)
+    d, n = 64, 1024
+    vecs = rng.standard_normal((n, d)).astype(np.float32)
+    names = [f"item_{i}" for i in range(n)]
+    q = (vecs[17] + rng.standard_normal(d).astype(np.float32) * 0.04).astype(np.float32)
+
+    db_np = VectorDB(d, engine="numpy")
+    db_np.add_batch(names, vecs)
+    ref_hits = db_np.search(q, k=8)
+
+    with tempfile.TemporaryDirectory() as td:
+        xpv4_path = os.path.join(td, "vecdb.xpv4")
+        with VectorDB(d, engine="xpv4") as db_xp:
+            db_xp.add_batch(names, vecs)
+            db_xp.save_xpv4(xpv4_path, build_i8=True)
+            i8_hits = db_xp.search(q, k=8, prefilter="i8")
+            assert [h[0] for h in i8_hits] == [h[0] for h in ref_hits]
+
+        with VectorDB(d) as db_mm:
+            mm = db_mm.open_xpv4(xpv4_path, names=names)
+            assert mm.has_i8
+            mm_hits_g0 = db_mm.search(q, k=8, gamma=0)
+            mm_hits_g1 = db_mm.search(q, k=8, gamma=1)
+            assert [h[0] for h in mm_hits_g0] == [h[0] for h in ref_hits]
+            assert [h[0] for h in mm_hits_g1] == [h[0] for h in ref_hits]
+    print("    VectorDB INT8 + mmap parity 0-miss PASS")
+
+
 def benchmark_vectordb_and_xpv4():
     print("\n[7] Live i7-7660U Python Benchmark (VectorDB & XPv4Index vs NumPy brute-force)...")
     d = 64
@@ -365,6 +516,10 @@ def main():
     test_dinkelbach_parity()
     test_masked_topk_parity()
     test_vectordb_compat_and_parity()
+    test_topk_i8_unaligned_and_fallback()
+    test_auto_prefilter_promotion()
+    test_xpv4_mmap_roundtrip_and_i8()
+    test_vectordb_i8_and_mmap()
     benchmark_vectordb_and_xpv4()
     print("\nALL TESTS PASSED (0 misses, 100% PASS)")
 
