@@ -1,31 +1,468 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>XENO-2765 — Bit-Exact Lossless BF16 Compression</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XENO × SuperSpear — Bit-Exact Lossless BF16, XPv4 Pruning &amp; Out-of-Core Mmap</title>
 <style>
-  :root { --bg:#0b0f19; --card:#131b2e; --border:#1e293b; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --emerald:#34d399; }
-  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); line-height:1.6; }
-  .wrap { max-width:920px; margin:0 auto; padding:48px 20px; }
-  h1 { font-size:2.2rem; margin:0 0 8px; }
-  .sub { color:var(--muted); margin-bottom:24px; }
-  .badges { margin-bottom:28px; display:flex; gap:12px; flex-wrap:wrap; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:24px; margin-bottom:20px; }
-  a { color:var(--accent); text-decoration:none; }
+  :root {
+    --bg: #080c16;
+    --bg2: #0f1626;
+    --card: #121b2f;
+    --card-hi: #17233d;
+    --border: #1e2d4a;
+    --fg: #eef3fb;
+    --dim: #94a3b8;
+    --cyan: #22d3ee;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: radial-gradient(1200px 600px at 15% -10%, rgba(34,211,238,0.12), transparent 60%),
+                radial-gradient(900px 500px at 85% 0%, rgba(167,139,250,0.12), transparent 55%),
+                var(--bg);
+    color: var(--fg);
+    line-height: 1.6;
+  }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: rgba(15, 22, 38, 0.9);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  code { padding: 2px 6px; font-size: 0.88em; color: #cbd5e1; }
+  pre { padding: 14px 16px; overflow-x: auto; font-size: 0.85rem; line-height: 1.5; color: #dbeafe; }
+
+  nav {
+    position: sticky; top: 0; z-index: 20;
+    backdrop-filter: blur(12px);
+    background: rgba(8, 12, 22, 0.82);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    max-width: 1120px; margin: 0 auto; padding: 12px 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  .brand { font-weight: 800; letter-spacing: -0.02em; color: var(--fg); font-size: 1.05rem; }
+  .brand span { color: var(--cyan); }
+  .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.9rem; }
+  .nav-links a { color: var(--dim); font-weight: 500; }
+  .nav-links a:hover { color: var(--fg); text-decoration: none; }
+
+  main { max-width: 1120px; margin: 0 auto; padding: 40px 24px 88px; }
+
+  .hero { padding: 24px 0 36px; border-bottom: 1px solid var(--border); }
+  .hero h1 {
+    font-size: clamp(2rem, 4.2vw, 3.1rem);
+    line-height: 1.12;
+    margin: 0 0 12px;
+    letter-spacing: -0.03em;
+    background: linear-gradient(95deg, #f8fafc 10%, #22d3ee 55%, #34d399 95%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .lead { font-size: 1.12rem; color: #cbd5e1; max-width: 820px; margin: 0 0 18px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 11px; border-radius: 999px; font-size: 0.8rem; font-weight: 600;
+    background: var(--card); border: 1px solid var(--border); color: #cbd5e1;
+  }
+  .pill.ok { border-color: rgba(52,211,153,0.4); color: var(--emerald); background: rgba(52,211,153,0.08); }
+  .pill.cy { border-color: rgba(34,211,238,0.4); color: var(--cyan); background: rgba(34,211,238,0.08); }
+
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 10px 18px; border-radius: 10px; font-weight: 700; font-size: 0.92rem;
+    border: 1px solid var(--border); background: var(--card); color: var(--fg);
+  }
+  .btn.primary { background: linear-gradient(135deg, #22d3ee, #34d399); color: #06101c; border-color: transparent; }
+  .btn:hover { transform: translateY(-1px); text-decoration: none; border-color: var(--cyan); }
+
+  h2 {
+    font-size: 1.45rem; margin: 48px 0 14px; padding-bottom: 8px;
+    border-bottom: 1px solid var(--border); letter-spacing: -0.02em;
+  }
+  .subhead { color: var(--dim); margin: -6px 0 20px; font-size: 0.95rem; }
+
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+  }
+  .card .num { font-size: 1.75rem; font-weight: 800; letter-spacing: -0.02em; line-height: 1.15; }
+  .c-cy { color: var(--cyan); }
+  .c-em { color: var(--emerald); }
+  .c-vi { color: var(--violet); }
+  .c-am { color: var(--amber); }
+  .card .title { font-weight: 700; margin: 6px 0 4px; font-size: 0.96rem; color: var(--fg); }
+  .card .desc { font-size: 0.86rem; color: var(--dim); }
+
+  .lab-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+  .lab {
+    background: linear-gradient(180deg, var(--card-hi), var(--card));
+    border: 1px solid var(--border); border-radius: 16px; padding: 22px;
+  }
+  .lab h3 { margin: 0 0 6px; font-size: 1.12rem; }
+  .lab p.hint { margin: 0 0 16px; color: var(--dim); font-size: 0.87rem; }
+
+  .ctrl-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .ctrl-row label { display: flex; justify-content: space-between; font-size: 0.86rem; color: #cbd5e1; font-weight: 600; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+  select {
+    width: 100%; padding: 8px 10px; border-radius: 8px;
+    background: var(--bg2); border: 1px solid var(--border); color: var(--fg); font-size: 0.9rem;
+  }
+
+  .bitbar { display: flex; height: 28px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); margin: 12px 0; font-size: 0.74rem; font-weight: 700; }
+  .bit-s { width: 6.25%; background: #f43f5e; display: grid; place-items: center; color: #fff; }
+  .bit-e { width: 50%; background: #0284c7; display: grid; place-items: center; color: #fff; }
+  .bit-m { width: 43.75%; background: #7c3aed; display: grid; place-items: center; color: #fff; }
+
+  .stat-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .stat-box { background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .stat-box small { display: block; color: var(--dim); font-size: 0.76rem; }
+  .stat-box b { font-size: 1.08rem; color: var(--fg); }
+
+  table {
+    width: 100%; border-collapse: collapse; background: var(--card);
+    border: 1px solid var(--border); border-radius: 12px; overflow: hidden; font-size: 0.9rem;
+  }
+  th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--bg2); color: var(--cyan); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+  tr:last-child td { border-bottom: 0; }
+  .tag-pass {
+    display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.76rem; font-weight: 700;
+    background: rgba(52,211,153,0.14); color: var(--emerald); border: 1px solid rgba(52,211,153,0.35);
+  }
+  .tag-limit {
+    display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.76rem; font-weight: 700;
+    background: rgba(251,191,36,0.12); color: var(--amber); border: 1px solid rgba(251,191,36,0.35);
+  }
+
+  .cols-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  ul.clean { list-style: none; padding: 0; margin: 0; }
+  ul.clean li { padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 0.92rem; }
+  ul.clean li:last-child { border-bottom: 0; }
+
+  footer {
+    margin-top: 64px; padding-top: 20px; border-top: 1px solid var(--border);
+    color: var(--dim); font-size: 0.85rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>XENO-2765</h1>
-  <p class="sub">Bit-Exact Lossless BF16 Weight Compression & Zero-Materialization GEMV Kernels &bull; <a href="https://github.com/bahira/xeno-2765">GitHub Repository</a></p>
-  <div class="badges">
-    <a href="https://doi.org/10.5281/zenodo.25120890"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25120890.svg" alt="DOI 10.5281/zenodo.25120890"></a>
+
+<nav>
+  <div class="nav-inner">
+    <a class="brand" href="#"><span>&#9889; XENO</span> &times; SuperSpear</a>
+    <div class="nav-links">
+      <a href="#benchmarks">Verified Benchmarks</a>
+      <a href="#labs">Interactive Labs</a>
+      <a href="#ci-ledger">CI Proof Ledger</a>
+      <a href="#limits">Honest Limits</a>
+      <a href="t4_v5_showcase.html">T4 Showcase</a>
+      <a href="sponsor_landing.html">Sponsor</a>
+      <a href="https://github.com/bahira/xeno">GitHub</a>
+    </div>
   </div>
-  <div class="card">
-    <h3>Release v0.9.1</h3>
-    <p>Bit-exact lossless compression, 1M-token exact retrieval & pure-C SIMD training/inference (memcmp == 0).</p>
-  </div>
-</div>
+</nav>
+
+<main>
+  <section class="hero">
+    <h1>Bit-Exact Lossless BF16 &amp; Compressed-Domain Compute</h1>
+    <p class="lead">
+      C99 + AVX2/AVX-512 + CUDA (<code>sm_75+</code>) infrastructure for lossless AI weights (<code>memcmp == 0</code>),
+      zero-disk <code>mmap</code> streaming, <code>XPv4</code> exact dual-bound retrieval with INT8 pre-filtering,
+      and Lean&nbsp;4 verified invariants.
+    </p>
+    <div class="badges">
+      <span class="pill ok">memcmp == 0 everywhere</span>
+      <span class="pill cy">v0.9.1 &middot; xenocodec (PyPI)</span>
+      <span class="pill">Lean v4.36.0 Type-Checked</span>
+      <span class="pill">ASAN / UBSAN Clean</span>
+      <span class="pill">XPv4 INT8 + Out-of-Core Mmap</span>
+      <span class="pill">CUDA sm_75 (Tesla T4)</span>
+    </div>
+    <div class="cta-row">
+      <a class="btn primary" href="https://github.com/bahira/xeno">Explore bahira/xeno</a>
+      <a class="btn" href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">Qwen4-35B-A3B-XENO (HF)</a>
+      <a class="btn" href="https://github.com/bahira/xeno/blob/main/papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb">T4 Colab Repro</a>
+      <a class="btn" href="https://github.com/bahira/xeno/blob/main/ROADMAP.md">Ecosystem Roadmap</a>
+    </div>
+  </section>
+
+  <section id="benchmarks">
+    <h2>Measured &amp; Verified Results</h2>
+    <p class="subhead">Every metric links to its runnable script or CI workflow &mdash; no extrapolated numbers.</p>
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="num c-em">66.32%</div>
+        <div class="title">Qwen4-35B-A3B (33/33 Shards)</div>
+        <div class="desc"><code>113.65 GB &rarr; 75.38 GB</code> on Hugging Face. Bit-exact SHA-256 across every shard with zero-copy <code>mmap</code> streaming (<code>qwen4_xnt.py</code>).</div>
+      </div>
+      <div class="card">
+        <div class="num c-cy">PPL = fp16 (0 drift)</div>
+        <div class="title">Equal-Quality vs llama.cpp GGUF</div>
+        <div class="desc"><code>Qwen2.5-0.5B-Instruct</code> on wikitext-2 (CI): XENO sidecar <b>663 MB</b> restores exact <code>fp16</code> PPL <code>14.4849</code> vs <code>q4_k_m</code> <code>14.9989</code> (491 MB) &amp; <code>q2_k</code> <code>16.5222</code>.</div>
+      </div>
+      <div class="card">
+        <div class="num c-vi">285.6&times; / 4.34&times;</div>
+        <div class="title">XPv4 Exact + INT8 Pre-Filter</div>
+        <div class="desc">Clustered 262K&times;64D: <code>0.827 ms</code> locally (<code>0.19 ms/q</code> / <code>107.6&times;</code> on CI AVX-512, <code>99.61%</code> pruned). Diffuse 1M&times;64D INT8: <code>2.09&times;</code> (x86) &amp; <code>4.34&times;</code> (AppleClang scalar), <b>0 misses</b>.</div>
+      </div>
+      <div class="card">
+        <div class="num c-am">314&times; RAM Cut</div>
+        <div class="title">Out-of-Core XPv4Mmap (1M / 2M)</div>
+        <div class="desc"><code>274.9 MiB</code> / <code>549.8 MiB</code> mapped disk vs <code>0.88 MiB</code> / <code>1.75 MiB</code> Super-Page RAM header; <code>1.17 ms</code> / <code>1.70 ms</code> warm, <code>99.95%</code> pages untouched.</div>
+      </div>
+      <div class="card">
+        <div class="num c-cy">71.71% Live RAM</div>
+        <div class="title">Multi-Shard XenoInfLinear</div>
+        <div class="desc"><code>attach_xnt_model</code> streams multi-shard <code>.xnt</code> models: cold Linears stay compressed in host RAM (Mode <code>0x07</code>), hot MoE experts stay dense.</div>
+      </div>
+      <div class="card">
+        <div class="num c-em">Lean v4.36.0</div>
+        <div class="title">Formal Machine-Checked Proofs</div>
+        <div class="desc"><code>proofs/AegisV10.lean</code> type-checks slack, AABB-L2, obstacle, nulling, <code>1T==8T</code> fold, Mersenne <code>2^61-1</code> &amp; 48-bit <code>rANS</code> division in CI.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="labs">
+    <h2>Interactive Engineering Labs</h2>
+    <p class="subhead">Computed live in your browser from the exact container layouts in <code>core/xeno_xpv4.h</code>, <code>core/xeno_xpv4_mmap.h</code>, and Mode <code>0x07</code> / <code>tANS-11</code>.</p>
+    <div class="lab-grid">
+      <!-- Lab 1: BF16 Footprint & Codec Lab -->
+      <div class="lab">
+        <h3>BF16 Bit-Plane &amp; Footprint Estimator</h3>
+        <p class="hint">Inspect why BF16 weight exponents compress cleanly without losing a single mantissa bit.</p>
+        <div class="bitbar" title="IEEE-754 BFloat16: 1 sign, 8 exponent, 7 mantissa bits">
+          <div class="bit-s">1S</div>
+          <div class="bit-e">8 Exponent (Top-7 LUT / tANS)</div>
+          <div class="bit-m">7 Mantissa (Raw)</div>
+        </div>
+        <div class="ctrl-row">
+          <label for="modelPreset">Model Preset</label>
+          <select id="modelPreset">
+            <option value="0.5,66.40,72.54">Qwen2.5-0.5B Dense BF16 (0.942 GiB raw)</option>
+            <option value="7.0,66.40,71.71">7B Dense BF16 (~14.0 GiB raw, estimated from Qwen ratio)</option>
+            <option value="35.0,66.32,71.71" selected>Qwen4-35B-A3B MoE (113.65 GB raw, measured HF 33 shards)</option>
+            <option value="70.0,66.40,71.71">70B Dense BF16 (~140 GiB raw, estimated from Qwen ratio)</option>
+          </select>
+        </div>
+        <div class="ctrl-row">
+          <label for="rawGbRange"><span>Raw BF16 Weight Size</span><span id="rawGbLabel">113.65 GB</span></label>
+          <input id="rawGbRange" type="range" min="1" max="200" step="0.5" value="113.65">
+        </div>
+        <div class="stat-pair">
+          <div class="stat-box"><small>tANS-11 Storage (.xnt, 66.32%)</small><b id="storageOut">75.38 GB</b></div>
+          <div class="stat-box"><small>Mode 0x07 Live RAM (71.71%)</small><b id="ramOut">81.50 GB</b></div>
+          <div class="stat-box"><small>Bytes Saved on Disk</small><b id="savedDiskOut">38.27 GB</b></div>
+          <div class="stat-box"><small>Bit-Exact Integrity</small><b class="c-em">memcmp == 0</b></div>
+        </div>
+      </div>
+
+      <!-- Lab 2: XPv4 Mmap & INT8 Memory Calculator -->
+      <div class="lab">
+        <h3>XPv4 Dual-Bound &amp; Mmap Footprint Lab</h3>
+        <p class="hint">Exact C struct sizing from <code>core/xeno_xpv4.h</code> &amp; <code>core/xeno_xpv4_mmap.h</code> (256-vec Super-Pages, 16-vec Chunks).</p>
+        <div class="ctrl-row">
+          <label for="xpvN"><span>Indexed Vectors (N)</span><span id="xpvNLabel">1,048,576 (1M)</span></label>
+          <input id="xpvN" type="range" min="16" max="24" step="1" value="20">
+        </div>
+        <div class="ctrl-row">
+          <label for="xpvD"><span>Vector Dimension (D)</span><span id="xpvDLabel">64 (d_pad = 64)</span></label>
+          <input id="xpvD" type="range" min="16" max="256" step="16" value="64">
+        </div>
+        <div class="ctrl-row">
+          <label for="xpvI8">INT8 Pre-Filter Tier (<code>XENO_XPV4_MMAP_FLAG_I8</code>)</label>
+          <select id="xpvI8">
+            <option value="0">Off (Clustered / 2-Tier Dual Bounds Only)</option>
+            <option value="1" selected>Persisted (Diffuse Fallback + Exact FP32 Re-Rank)</option>
+          </select>
+        </div>
+        <div class="stat-pair">
+          <div class="stat-box"><small>RAM Resident (Tier-2 Super-Pages)</small><b id="mmRamOut">0.88 MiB</b></div>
+          <div class="stat-box"><small>Mapped .xpv4 File on Disk</small><b id="mmDiskOut">346.9 MiB</b></div>
+          <div class="stat-box"><small>RAM Reduction Ratio</small><b id="mmRatioOut">396&times;</b></div>
+          <div class="stat-box"><small>Super-Pages / Chunks</small><b id="mmBlocksOut">4,096 / 65,536</b></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="ci-ledger">
+    <h2>GitHub Actions CI Proof Ledger</h2>
+    <p class="subhead">Publicly auditable CI runs on <a href="https://github.com/bahira/xeno/actions">github.com/bahira/xeno/actions</a> (Ubuntu GCC/Clang, Windows MinGW64, ASAN/UBSAN, macOS scalar, Python 3.10–3.12, Lean 4).</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Workflow</th>
+          <th>Scope Covered</th>
+          <th>Status</th>
+          <th>Verified Run</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>CI</strong> (<code>ci.yml</code>)</td>
+          <td><code>8/8</code> jobs: Linux GCC/Clang, <code>llm-asm</code> NASM, Windows MSYS2, <code>asan-ubsan</code> (4/4 incl. <code>xpv4_mmap_parity</code>), <code>macos-scalar</code> (<code>4.34&times;</code> @ 1M), Python 3.10–3.12</td>
+          <td><span class="tag-pass">PASS</span></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/49556611856">Run #49556611856</a></td>
+        </tr>
+        <tr>
+          <td><strong>XENO-SPEAR v3–v6 CI</strong> (<code>ci-xeno-spear.yml</code>)</td>
+          <td><code>5/5</code> jobs: GCC/Clang/MinGW64 CTest, PyTorch CPU + <code>xeno_py</code> + <code>XPv4</code> (<code>107.59&times;</code> / <code>419.33&times;</code> @ 256K), Mini-LLaMA (<code>71.0%</code>), wheel</td>
+          <td><span class="tag-pass">PASS</span></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/49556611438">Run #49556611438</a></td>
+        </tr>
+        <tr>
+          <td><strong>PPL &amp; ARC-Easy Parity</strong> (<code>ppl.yml</code>)</td>
+          <td><code>Qwen2.5-0.5B-Instruct</code> wikitext-2 PPL &amp; ARC-Easy vs official GGUFs (<code>fp16</code>, <code>q8_0</code>, <code>q6_k</code>, <code>q4_k_m</code>, <code>q2_k</code>)</td>
+          <td><span class="tag-pass">PASS</span></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/49299917132">Run #49299917132</a></td>
+        </tr>
+        <tr>
+          <td><strong>Lean 4 Proofs</strong> (<code>lean.yml</code>)</td>
+          <td><code>proofs/AegisV10.lean</code> (Lean v4.36.0) bounds, <code>1T==8T</code> associativity, Mersenne <code>2^61-1</code>, 48-bit rANS division</td>
+          <td><span class="tag-pass">PASS</span></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/49173785450">Run #49173785450</a></td>
+        </tr>
+        <tr>
+          <td><strong>GitHub Pages</strong> (<code>pages-build-deployment</code>)</td>
+          <td>Static publication of <code>/docs</code> at <code>https://bahira.github.io/xeno/</code></td>
+          <td><span class="tag-pass">PASS</span></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/49535131780">Run #49535131780</a></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3 style="margin-top:26px;">Quickstart</h3>
+    <pre><code>pip install xenocodec
+git clone https://github.com/bahira/xeno.git &amp;&amp; cd xeno
+python benchmarks/bench_xpv4_int8_mmap_repro.py</code></pre>
+  </section>
+
+  <section id="limits">
+    <h2>Honest Scope, Negative Controls &amp; Ecosystem</h2>
+    <div class="cols-2">
+      <div class="card">
+        <h3 style="margin-top:0;">Verified Boundaries &amp; Negative Controls</h3>
+        <ul class="clean">
+          <li><span class="tag-limit">Negative</span> <code>lm_head</code> spectral pruning measured <code>0.91&times;</code> (slower than dense baseline) and is kept out of inference claims.</li>
+          <li><span class="tag-limit">Blocked</span> Lossy <code>GGML_TYPE_XENO_Q6/Q8</code> in <code>xeno-llamacpp</code> regresses PPL <code>14.9&times;–22.5&times;</code>; only the lossless GGUF sidecar (<code>xeno_gguf.py</code>, exact SHA-256) is recommended.</li>
+          <li><span class="tag-limit">Hardware</span> <code>x86_64</code> AVX2/AVX-512 is the optimized CPU target; Arm64 uses a bit-exact C99 scalar fallback (NEON pending). CUDA kernels are tested on Tesla T4 (<code>sm_75</code>) only.</li>
+          <li><span class="tag-limit">Scope</span> XENO preserves BF16 weights bit-for-bit (<code>memcmp == 0</code>); it is not a 2/4-bit lossy quantizer.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">Evidence Docs &amp; Ecosystem Repositories</h3>
+        <ul class="clean">
+          <li><a href="https://github.com/bahira/xeno/blob/main/benchmarks/RESULTS_XPV4_INT8_MMAP.md">RESULTS_XPV4_INT8_MMAP.md</a> &mdash; INT8 pre-filter, XPv4Mmap &amp; <code>attach_xnt_model</code> numbers</li>
+          <li><a href="https://github.com/bahira/xeno/blob/main/benchmarks/RESULTS_LLAMACPP_VS_XENO.md">RESULTS_LLAMACPP_VS_XENO.md</a> &mdash; GGUF PPL-vs-size &amp; ARC-Easy CI audit</li>
+          <li><a href="t4_v5_showcase.html">Tesla T4 Showcase</a> &middot; <a href="ROADMAP.md">Docs Roadmap</a> &middot; <a href="sponsor_landing.html">Sponsor Console</a></li>
+          <li><a href="https://github.com/bahira/xeno-lang">xeno-lang</a> (XL compiler) &middot; <a href="https://github.com/bahira/xeno-jepa">xeno-jepa</a> &middot; <a href="https://github.com/bahira/xnt-gpu">xnt-gpu</a> &middot; <a href="https://github.com/bahira/xpv4-moe-d128">xpv4-moe-d128</a></li>
+          <li><a href="https://github.com/bahira/xeno-llamacpp">xeno-llamacpp</a> &middot; <a href="https://github.com/bahira/omega-inference">omega-inference</a> &middot; <a href="https://github.com/bahira/experiments">experiments</a> &middot; <a href="https://github.com/bahira/superspear">superspear</a></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>XENO &middot; MIT License &middot; DOI <a href="https://doi.org/10.5281/zenodo.25122211">10.5281/zenodo.25122211</a></span>
+    <span>Every claim maps to a runnable test or CI artifact &mdash; <code>memcmp == 0</code> or it is not claimed.</span>
+  </footer>
+</main>
+
+<script>
+(function () {
+  var preset = document.getElementById("modelPreset");
+  var rawRange = document.getElementById("rawGbRange");
+  var rawLbl = document.getElementById("rawGbLabel");
+  var storageOut = document.getElementById("storageOut");
+  var ramOut = document.getElementById("ramOut");
+  var savedDiskOut = document.getElementById("savedDiskOut");
+
+  var storPct = 66.32, ramPct = 71.71;
+  function updateCodec() {
+    var gb = parseFloat(rawRange.value);
+    rawLbl.textContent = gb.toFixed(2) + " GB";
+    var st = gb * (storPct / 100.0);
+    var rm = gb * (ramPct / 100.0);
+    storageOut.textContent = st.toFixed(2) + " GB (" + storPct.toFixed(2) + "%)";
+    ramOut.textContent = rm.toFixed(2) + " GB (" + ramPct.toFixed(2) + "%)";
+    savedDiskOut.textContent = (gb - st).toFixed(2) + " GB";
+  }
+  preset.addEventListener("change", function () {
+    var parts = preset.value.split(",");
+    var sz = parseFloat(parts[0]);
+    storPct = parseFloat(parts[1]);
+    ramPct = parseFloat(parts[2]);
+    if (sz === 0.5) rawRange.value = 1.0;
+    else if (sz === 7.0) rawRange.value = 14.0;
+    else if (sz === 35.0) rawRange.value = 113.65;
+    else rawRange.value = 140.0;
+    updateCodec();
+  });
+  rawRange.addEventListener("input", updateCodec);
+  updateCodec();
+
+  var xpvN = document.getElementById("xpvN");
+  var xpvD = document.getElementById("xpvD");
+  var xpvI8 = document.getElementById("xpvI8");
+  function alignUp(v, a) { return Math.ceil(v / a) * a; }
+  function updateMmap() {
+    var pow = parseInt(xpvN.value, 10);
+    var n = Math.pow(2, pow);
+    var d = parseInt(xpvD.value, 10);
+    var hasI8 = parseInt(xpvI8.value, 10) === 1;
+    var dPad = alignUp(d, 32);
+    var nChunks = Math.ceil(n / 16);
+    var nPages = Math.ceil(n / 256);
+    var blockMeta = 28 + 4; // sizeof(XenoXPv4BlockMeta) = 32 bytes
+    var blockStride = alignUp(blockMeta + 3 * dPad, 32);
+
+    var szPages = nPages * blockStride;
+    var szChunks = nChunks * blockStride;
+    var szKnorm2 = n * 4;
+    var szKeys = n * dPad * 4;
+    var endKeys = alignUp(4096 + szPages, 4096);
+    endKeys = alignUp(endKeys + szChunks, 4096);
+    endKeys = alignUp(endKeys + szKnorm2, 4096);
+    var fileSize = alignUp(endKeys + szKeys, 4096);
+    if (hasI8) {
+      var offKq8 = fileSize;
+      var offKs8 = alignUp(offKq8 + n * dPad, 4096);
+      var offKsa8 = alignUp(offKs8 + n * 4, 4096);
+      fileSize = alignUp(offKsa8 + n * 4, 4096);
+    }
+
+    document.getElementById("xpvNLabel").textContent = n.toLocaleString("en-US");
+    document.getElementById("xpvDLabel").textContent = d + " (d_pad = " + dPad + ")";
+    document.getElementById("mmRamOut").textContent =
+      szPages < 1048576 ? (szPages / 1024).toFixed(1) + " KiB" : (szPages / 1048576).toFixed(2) + " MiB";
+    document.getElementById("mmDiskOut").textContent =
+      fileSize >= 1073741824 ? (fileSize / 1073741824).toFixed(2) + " GiB" : (fileSize / 1048576).toFixed(1) + " MiB";
+    document.getElementById("mmRatioOut").textContent = Math.round(fileSize / szPages) + "×";
+    document.getElementById("mmBlocksOut").textContent =
+      nPages.toLocaleString("en-US") + " / " + nChunks.toLocaleString("en-US");
+  }
+  xpvN.addEventListener("input", updateMmap);
+  xpvD.addEventListener("input", updateMmap);
+  xpvI8.addEventListener("change", updateMmap);
+  updateMmap();
+})();
+</script>
 </body>
 </html>

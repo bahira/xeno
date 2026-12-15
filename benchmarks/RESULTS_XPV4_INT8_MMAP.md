@@ -63,3 +63,19 @@ python tests/test_xeno_py_xpv4.py
 python benchmarks/bench_xpv4_int8_mmap_repro.py
 python -m pytest tests/test_xeno_py_xpv4.py tests/test_xeno_inf.py tests/test_qwen4_xnt_stream.py tests/test_qwen4_xnt_generic.py tests/test_notebooks_syntax.py xeno_py/tests -q
 ```
+
+---
+
+## 4. Verified GitHub Actions CI Runs (Commit `0ad6b41`)
+
+All jobs passed on public GitHub Actions runners:
+
+- **Main CI (`ci.yml`) — [Run #49556611856](https://github.com/bahira/xeno/actions/runs/49556611856)** (`8/8` jobs `success`: `linux`, `llm-asm`, `windows`, `asan-ubsan`, `macos-scalar`, `python 3.10/3.11/3.12`):
+  - **`asan-ubsan`** (`-fsanitize=address,undefined`, leak detection enabled): `100% tests passed out of 4` (`xpv4_codex_v8_verification` `1.55 sec`, `xpv4_unprecedented_engines` `0.95 sec`, `xpv4_topk_i8_exactness` `2.58 sec`, `xpv4_mmap_parity` `0.02 sec`).
+  - **`macos-scalar`** (`AppleClang 21.0.0`, no `-mavx2`, scalar path): `topk vs topk_i8: 400 checks, 0 mismatches -- PASS`, `unaligned D=35 + k=80 fallback: PASS`, `N=1048576: topk(parallel)=29.0 ms | topk_i8(parallel)=6.7 ms | speedup=4.34x`.
+- **XENO-SPEAR v3–v6 CI (`ci-xeno-spear.yml`) — [Run #49556611438](https://github.com/bahira/xeno/actions/runs/49556611438)** (`5/5` jobs `success`: `ubuntu-gcc`, `ubuntu-clang`, `windows-mingw64`, `PyTorch CPU Bindings, CLI & Mini-LLaMA Parity`, `xeno_py wheel`):
+  - **`PyTorch CPU Bindings` (`[ISA] AVX-512`)**:
+    - `pytest tests/`: `61 passed, 1 skipped in 5.12s` (`test_qwen4_xnt_generic.py` skipped without `safetensors`; `test_xeno_inf.py` including `test_attach_xnt_model_multishard_and_hot_experts` passed) + `pytest xeno_py/tests`: `9 passed in 0.97s`.
+    - `test_xeno_py_xpv4.py`: `ALL TESTS PASSED (0 misses, 100% PASS)` — `Clustered-64K`: `VectorDB(xpv4) 0.05 ms/q` (**`92.25x`** vs in-memory NumPy `4.56 ms/q`, **`536.13x`** vs committed `28.92 ms/q`); `Clustered-256K`: `VectorDB(xpv4) 0.19 ms/q` (**`107.59x`** vs in-memory `20.76 ms/q`, **`419.33x`** vs committed `116.87 ms/q` at `0.28 ms/q`), `99.61%` pruned.
+    - `Mini-LLaMA`: `[CI PASS] ratio=71.0% | max_loss_diff=5.70e-05`.
+
