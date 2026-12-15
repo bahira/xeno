@@ -154,6 +154,10 @@ jobs:
           # CPU-only torch: the tests below import torch; the full GPU/compiled
           # suite runs in ci-xeno-spear.yml, this job checks version compat.
           pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Build the XPv4 shared library (the ctypes bindings load it from core/)
+        run: |
+          gcc -O3 -mavx2 -mfma -fopenmp -ffp-contract=off -std=c99 -shared -fPIC \
+              -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
       - name: Python tests (torch, no compiled library)
         env:
           PYTHONPATH: bindings/python
@@ -162,4 +166,5 @@ jobs:
           # xeno_spear_v3 library is absent, which is expected here.
           python -m pytest tests/test_qwen4_xnt_generic.py tests/test_qwen4_xnt_stream.py \
             tests/test_xeno_inf.py tests/test_notebooks_syntax.py tests/test_xpv4_mcp.py \
-            tests/test_vocab_horizon.py tests/test_omarchy_integration.py xeno_py/tests/test_xeno_py.py -q --maxfail=1
+            tests/test_vocab_horizon.py tests/test_exact_kv.py tests/test_omarchy_integration.py \
+            xeno_py/tests/test_xeno_py.py -q --maxfail=1

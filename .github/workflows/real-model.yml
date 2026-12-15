@@ -1,0 +1,75 @@
+name: Real-model validation (Qwen2.5-0.5B, CPU)
+
+# Runs the two end-to-end validations that need a real checkpoint on a clean
+# runner instead of a noisy laptop. The logs are the evidence and are kept as
+# artifacts plus the job summary. Speedups are printed, not asserted: the
+# VocabHorizon result on the real LM head is a documented negative.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'benchmarks/validate_exact_kv_qwen.py'
+      - 'benchmarks/validate_vocab_horizon_qwen.py'
+      - 'xeno_py/xeno_py/exact_kv.py'
+      - 'xeno_py/xeno_py/vocab_horizon.py'
+      - 'core/xeno_xpv4*'
+      - 'core/xeno_vocab_horizon*'
+      - '.github/workflows/real-model.yml'
+
+jobs:
+  qwen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numpy, CPU torch and transformers
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy transformers
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: HF cache (Qwen2.5-0.5B is ~1 GB)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-qwen2.5-0.5b-v1
+      - name: Build the native libraries the ctypes bindings load
+        run: |
+          gcc -O3 -mavx2 -mfma -fopenmp -ffp-contract=off -std=c99 -shared -fPIC \
+              -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
+      - name: XenoExactKVHead end-to-end (plain + private rotation)
+        run: |
+          set -o pipefail
+          python benchmarks/validate_exact_kv_qwen.py --prompt-tokens 128 --decode-steps 4 | tee /tmp/exact_kv.txt
+          python benchmarks/validate_exact_kv_qwen.py --prompt-tokens 128 --decode-steps 4 --ortho-seed 12345 | tee -a /tmp/exact_kv.txt
+      - name: VocabHorizon on the real LM head
+        run: |
+          set -o pipefail
+          python benchmarks/validate_vocab_horizon_qwen.py --positions 4 | tee /tmp/vocab_horizon.txt
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Real-model validation ${{ github.run_id }}"
+            echo '### XenoExactKVHead'
+            echo '```'
+            cat /tmp/exact_kv.txt 2>/dev/null || echo 'no log'
+            echo '```'
+            echo '### VocabHorizon (exactness asserted; speedup is a documented negative)'
+            echo '```'
+            cat /tmp/vocab_horizon.txt 2>/dev/null || echo 'no log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Artifact (raw logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-model-logs-${{ github.run_id }}
+          path: |
+            /tmp/exact_kv.txt
+            /tmp/vocab_horizon.txt
+          if-no-files-found: warn
+          retention-days: 90
