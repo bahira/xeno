@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="380" viewBox="0 0 960 380" role="img" aria-label="XENO Adjoint Plato Key and LFM3-1.7B Animated Architecture">
+  <defs>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="0.5" stop-color="#3fb950"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <style>
+      @keyframes flowDash {
+        from { stroke-dashoffset: 36; }
+        to   { stroke-dashoffset: 0; }
+      }
+      @keyframes pulseGlow {
+        0%, 100% { opacity: 0.65; }
+        50%      { opacity: 1.0; }
+      }
+      .flow-cyan   { stroke-dasharray: 10 8; animation: flowDash 1.4s linear infinite; }
+      .flow-purple { stroke-dasharray: 10 8; animation: flowDash 1.4s linear infinite reverse; }
+      .pulse       { animation: pulseGlow 2.4s ease-in-out infinite; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="958" height="378" rx="14" fill="#0d1117" stroke="#30363d"/>
+  <rect x="1" y="1" width="958" height="5" rx="3" fill="url(#accentGrad)"/>
+
+  <text x="32" y="42" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#e6edf3">
+    Adjoint Plato's Key · Zero-Rebuild Cross-Model RAG (576D &#8596; 2048D)
+  </text>
+  <text x="32" y="64" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#8b949e">
+    Empirically verified on local Hugging Face weights: Anurich/Jeeves-Small-95M &#8596; LiquidAI/LFM3-1.7B + Tesla T4 sm_75
+  </text>
+
+  <!-- Left box: Model B query -->
+  <rect x="32" y="92" width="236" height="128" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="50" y="120" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#58a6ff">Query Space B (2048D)</text>
+  <text x="50" y="142" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">LiquidAI/LFM3-1.7B (native BF16)</text>
+  <text x="50" y="168" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#3fb950">66.57% lossless</text>
+  <text x="50" y="188" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">32/32 memcmp==0 · 1086 &#8594; 723 MiB</text>
+  <text x="50" y="206" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#d2a8ff">FWHT 4-bit: -24.20% (-38.52% max)</text>
+
+  <!-- Animated flow B -> Adjoint -->
+  <line x1="272" y1="156" x2="348" y2="156" stroke="#22d3ee" stroke-width="2.5" class="flow-cyan"/>
+  <polygon points="348,150 360,156 348,162" fill="#22d3ee"/>
+
+  <!-- Center box: Adjoint Operator -->
+  <rect x="364" y="92" width="232" height="128" rx="10" fill="#161b22" stroke="#a78bfa" stroke-width="1.8" class="pulse"/>
+  <text x="384" y="120" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#d2a8ff">Adjoint Plato Transform</text>
+  <text x="384" y="146" font-family="Consolas, monospace" font-size="13.5" fill="#e6edf3">Q_A_adj = R^T (Q_B - mu_B)</text>
+  <text x="384" y="172" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#3fb950">orth_err = 1.158e-13 (SVD)</text>
+  <text x="384" y="192" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">xpv4_plato_search_mmap (.plato)</text>
+  <text x="384" y="209" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">8,191 shared vocab tokens · 0 index rebuild</text>
+
+  <!-- Animated flow Adjoint -> Bank A -->
+  <line x1="600" y1="156" x2="676" y2="156" stroke="#3fb950" stroke-width="2.5" class="flow-purple"/>
+  <polygon points="676,150 688,156 676,162" fill="#3fb950"/>
+
+  <!-- Right box: Frozen Bank A -->
+  <rect x="692" y="92" width="236" height="128" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="710" y="120" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#3fb950">Frozen Bank A (576D)</text>
+  <text x="710" y="142" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">Jeeves-Small-95M (32,000 rows)</text>
+  <text x="710" y="170" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="23" font-weight="700" fill="#22d3ee">95.1% Top-10</text>
+  <text x="710" y="190" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">390/410 unseen tokens (51.5% Top-1)</text>
+  <text x="710" y="208" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#3fb950">Controlled 8,192 bank: 16/16 Top-1</text>
+
+  <!-- Bottom 4 verified KPI cards -->
+  <rect x="32" y="244" width="214" height="106" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="48" y="278" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#3fb950">49.08%</text>
+  <text x="48" y="300" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">VocabHorizon rows pruned</text>
+  <text x="48" y="318" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Qwen2.5-0.5B real head (0 misses)</text>
+  <text x="48" y="334" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">honest 5.439ms vs 2.511ms AVX2</text>
+
+  <rect x="260" y="244" width="214" height="106" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="276" y="278" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#58a6ff">85.01x</text>
+  <text x="276" y="300" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">T4 2-pass GPU reduction</text>
+  <text x="276" y="318" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">67M FP32: 1.019 ms (263.5 GB/s)</text>
+  <text x="276" y="334" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Pinned H2D: 98.8% compute overlap</text>
+
+  <rect x="488" y="244" width="214" height="106" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="504" y="278" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#22d3ee">5.69x / 100%</text>
+  <text x="504" y="300" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">XL Compiler &amp; XENO-OS</text>
+  <text x="504" y="318" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">xeno-lang: 75/77 vs -O2 (0 fails)</text>
+  <text x="504" y="334" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">xeno-osfs: tiny_lm 100.0% Linux/Win</text>
+
+  <rect x="716" y="244" width="212" height="106" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="732" y="278" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#d2a8ff">4/4 Wheels</text>
+  <text x="732" y="300" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#c9d1d9">x86_64 + ARM64 NEON CI</text>
+  <text x="732" y="318" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Linux, ARM64, macOS, Windows</text>
+  <text x="732" y="334" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">MCP: Smithery, Glama &amp; Claude/Cursor</text>
+</svg>

@@ -8,9 +8,10 @@
  *     --mcp        Run newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout (default)
  *
  *   MCP Tools (protocolVersion 2024-11-05):
- *     1. xpv4_build_mmap      Build 4 KiB-paged .xpv4 index on disk from float32 binary file
- *     2. xpv4_search_mmap     Open .xpv4 via XPv4Mmap and run exact Top-K (with INT8 prefilter)
- *     3. xeno_compress_check  Compress & memcmp==0 round-trip verify BF16 binary via core/xeno_cross.h
+ *     1. xpv4_build_mmap         Build 4 KiB-paged .xpv4 index on disk from float32 binary file
+ *     2. xpv4_search_mmap        Open .xpv4 via XPv4Mmap and run exact Top-K (with INT8 prefilter)
+ *     3. xpv4_plato_search_mmap  Cross-model Adjoint Plato search via .plato header (0 rebuild)
+ *     4. xeno_compress_check     Compress & memcmp==0 round-trip verify BF16 binary via core/xeno_cross.h
  *
  * Compile (Windows MinGW):
  *   gcc -O2 -mavx2 -mbmi2 -mfma -ffp-contract=off -std=c99 -Wall -Wextra -Icore tools/xeno_xpv4_mcp.c -o xeno_xpv4_mcp.exe -lm
@@ -972,42 +973,47 @@ static int tool_xpv4_build_mmap(
     return 0;
 }
 
-static int tool_xpv4_search_mmap(
+static int arg_parse_float_array(
     const JsonVal *args,
-    StrBuf *out_json,
+    const char *key,
+    float *out,
+    uint32_t max_len,
+    uint32_t *out_len,
     int *err_code,
     char *err_buf,
     size_t err_cap)
 {
-    const char *index_path = NULL;
-    int64_t k_i64 = 0;
-    if (arg_get_str(args, "index_path", &index_path) != 0 ||
-        arg_get_i64(args, "k", &k_i64, NULL) != 0 ||
-        k_i64 <= 0 || k_i64 > (int64_t)INT_MAX) {
+    const JsonVal *vq = json_obj_get(args, key);
+    if (!vq || vq->type != JSON_ARR || vq->u.arr.len == 0u || vq->u.arr.len > max_len) {
         *err_code = -32602;
-        snprintf(err_buf, err_cap, "xpv4_search_mmap requires index_path, query float array, and positive integer k");
+        snprintf(err_buf, err_cap, "%s must be a non-empty float array of length <= %u", key, max_len);
         return -1;
     }
-
-    const JsonVal *vq = json_obj_get(args, "query");
-    if (!vq || vq->type != JSON_ARR || vq->u.arr.len == 0u || vq->u.arr.len > XENO_XPV4_MAX_D) {
-        *err_code = -32602;
-        snprintf(err_buf, err_cap, "query must be a non-empty float array of length <= %u", XENO_XPV4_MAX_D);
-        return -1;
-    }
-
-    float query[XENO_XPV4_MAX_D];
     uint32_t q_len = (uint32_t)vq->u.arr.len;
     for (uint32_t i = 0; i < q_len; i++) {
         const JsonVal *elem = &vq->u.arr.items[i];
         if (elem->type != JSON_NUM || !isfinite(elem->u.num.dval)) {
             *err_code = -32602;
-            snprintf(err_buf, err_cap, "query[%u] must be a finite number", i);
+            snprintf(err_buf, err_cap, "%s[%u] must be a finite number", key, i);
             return -1;
         }
-        query[i] = (float)elem->u.num.dval;
+        out[i] = (float)elem->u.num.dval;
     }
+    *out_len = q_len;
+    return 0;
+}
 
+static int xpv4_run_mmap_search_with_query(
+    const JsonVal *args,
+    const char *index_path,
+    int64_t k_i64,
+    float *query,
+    uint32_t q_len,
+    StrBuf *out_json,
+    int *err_code,
+    char *err_buf,
+    size_t err_cap)
+{
     /* Optional prefilter: "auto" (default), "i8", "off", true, or false */
     int pref_mode = 0; /* 0=auto, 1=i8, 2=off */
     const JsonVal *vp = json_obj_get(args, "prefilter");
@@ -1178,6 +1184,120 @@ static int tool_xpv4_search_mmap(
         return -1;
     }
     return 0;
+}
+
+static int tool_xpv4_search_mmap(
+    const JsonVal *args,
+    StrBuf *out_json,
+    int *err_code,
+    char *err_buf,
+    size_t err_cap)
+{
+    const char *index_path = NULL;
+    int64_t k_i64 = 0;
+    if (arg_get_str(args, "index_path", &index_path) != 0 ||
+        arg_get_i64(args, "k", &k_i64, NULL) != 0 ||
+        k_i64 <= 0 || k_i64 > (int64_t)INT_MAX) {
+        *err_code = -32602;
+        snprintf(err_buf, err_cap, "xpv4_search_mmap requires index_path, query float array, and positive integer k");
+        return -1;
+    }
+
+    float query[XENO_XPV4_MAX_D];
+    uint32_t q_len = 0;
+    if (arg_parse_float_array(args, "query", query, XENO_XPV4_MAX_D, &q_len, err_code, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    return xpv4_run_mmap_search_with_query(args, index_path, k_i64, query, q_len, out_json, err_code, err_buf, err_cap);
+}
+
+static int tool_xpv4_plato_search_mmap(
+    const JsonVal *args,
+    StrBuf *out_json,
+    int *err_code,
+    char *err_buf,
+    size_t err_cap)
+{
+    const char *index_path = NULL;
+    const char *plato_key_path = NULL;
+    int64_t k_i64 = 0;
+    if (arg_get_str(args, "index_path", &index_path) != 0 ||
+        arg_get_str(args, "plato_key_path", &plato_key_path) != 0 ||
+        arg_get_i64(args, "k", &k_i64, NULL) != 0 ||
+        k_i64 <= 0 || k_i64 > (int64_t)INT_MAX) {
+        *err_code = -32602;
+        snprintf(err_buf, err_cap, "xpv4_plato_search_mmap requires index_path, plato_key_path, query float array, and positive integer k");
+        return -1;
+    }
+
+    float q_b[XENO_XPV4_MAX_D];
+    uint32_t q_b_len = 0;
+    if (arg_parse_float_array(args, "query", q_b, XENO_XPV4_MAX_D, &q_b_len, err_code, err_buf, err_cap) != 0) {
+        return -1;
+    }
+
+    FILE *fp = fopen(plato_key_path, "rb");
+    if (!fp) {
+        *err_code = -32000;
+        snprintf(err_buf, err_cap, "failed to open plato_key_path: %s", plato_key_path);
+        return -1;
+    }
+
+    uint8_t hdr[16];
+    if (fread(hdr, 1u, sizeof(hdr), fp) != sizeof(hdr) || memcmp(hdr, "PLTO", 4) != 0) {
+        fclose(fp);
+        *err_code = -32000;
+        snprintf(err_buf, err_cap, "invalid .plato magic header in %s", plato_key_path);
+        return -1;
+    }
+    uint32_t d_A = 0, d_B = 0;
+    float s_fit = 1.0f;
+    memcpy(&d_A, hdr + 4, 4);
+    memcpy(&d_B, hdr + 8, 4);
+    memcpy(&s_fit, hdr + 12, 4);
+    if (d_A == 0u || d_A > XENO_XPV4_MAX_D || d_B == 0u || d_B > XENO_XPV4_MAX_D || !isfinite(s_fit)) {
+        fclose(fp);
+        *err_code = -32602;
+        snprintf(err_buf, err_cap, "invalid .plato dimensions (%u -> %u)", d_A, d_B);
+        return -1;
+    }
+    if (q_b_len != d_B) {
+        fclose(fp);
+        *err_code = -32602;
+        snprintf(err_buf, err_cap, "query length (%u) does not match .plato target dim d_B (%u)", q_b_len, d_B);
+        return -1;
+    }
+
+    size_t n_floats = (size_t)d_A + (size_t)d_B + (size_t)d_B * (size_t)d_A;
+    float *plato_buf = (float *)malloc(n_floats * sizeof(float));
+    if (!plato_buf) {
+        fclose(fp);
+        *err_code = -32000;
+        snprintf(err_buf, err_cap, "out of memory reading .plato transform");
+        return -1;
+    }
+    if (fread(plato_buf, sizeof(float), n_floats, fp) != n_floats) {
+        free(plato_buf);
+        fclose(fp);
+        *err_code = -32000;
+        snprintf(err_buf, err_cap, "truncated .plato payload in %s", plato_key_path);
+        return -1;
+    }
+    fclose(fp);
+
+    const float *muB = plato_buf + (size_t)d_A;
+    const float *R   = muB + (size_t)d_B; /* row-major d_B x d_A */
+    float q_adj[XENO_XPV4_MAX_D];
+    for (uint32_t j = 0; j < d_A; j++) {
+        double acc = 0.0;
+        for (uint32_t i = 0; i < d_B; i++) {
+            acc += (double)R[(size_t)i * (size_t)d_A + (size_t)j] * ((double)q_b[i] - (double)muB[i]);
+        }
+        q_adj[j] = (float)acc;
+    }
+    free(plato_buf);
+
+    return xpv4_run_mmap_search_with_query(args, index_path, k_i64, q_adj, d_A, out_json, err_code, err_buf, err_cap);
 }
 
 static int tool_xeno_compress_check(
@@ -1381,6 +1501,24 @@ static const char *k_tools_list_json =
         "}"
       "},"
       "{"
+        "\"name\":\"xpv4_plato_search_mmap\","
+        "\"description\":\"Query a frozen space-A .xpv4 index from a different embedder space-B (d_B != d_A) via a binary .plato Procrustes adjoint key with zero rebuild.\","
+        "\"inputSchema\":{"
+          "\"type\":\"object\","
+          "\"properties\":{"
+            "\"index_path\":{\"type\":\"string\",\"description\":\"Path to .xpv4 index file built in space A\"},"
+            "\"plato_key_path\":{\"type\":\"string\",\"description\":\"Path to binary PLTO .plato transform file\"},"
+            "\"query\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"Query float vector in space B (length d_B)\"},"
+            "\"k\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of top results to return\"},"
+            "\"prefilter\":{\"type\":[\"string\",\"boolean\"],\"description\":\"Optional INT8 prefilter ('auto', 'i8', 'off', true, false)\"},"
+            "\"gamma\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"Optional metric: 0=IP (default), 1=isometric L2\"},"
+            "\"score_scale\":{\"type\":\"number\",\"description\":\"Optional score multiplier (default 1.0; 0 uses 1/sqrt(dim))\"},"
+            "\"ortho_seed\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional: non-negative seed for Secret Orthogonal Walsh-Hadamard transform (0 = disabled)\"}"
+          "},"
+          "\"required\":[\"index_path\",\"plato_key_path\",\"query\",\"k\"]"
+        "}"
+      "},"
+      "{"
         "\"name\":\"xeno_compress_check\","
         "\"description\":\"Compress and round-trip verify (memcmp == 0) a uint16 BF16 raw binary file using core/xeno_cross.h.\","
         "\"inputSchema\":{"
@@ -1430,6 +1568,8 @@ static void handle_tools_call(const JsonVal *id, const JsonVal *params) {
         rc = tool_xpv4_build_mmap(args, &tool_out, &err_code, err_buf, sizeof(err_buf));
     } else if (strcmp(tname, "xpv4_search_mmap") == 0) {
         rc = tool_xpv4_search_mmap(args, &tool_out, &err_code, err_buf, sizeof(err_buf));
+    } else if (strcmp(tname, "xpv4_plato_search_mmap") == 0) {
+        rc = tool_xpv4_plato_search_mmap(args, &tool_out, &err_code, err_buf, sizeof(err_buf));
     } else if (strcmp(tname, "xeno_compress_check") == 0) {
         rc = tool_xeno_compress_check(args, &tool_out, &err_code, err_buf, sizeof(err_buf));
     } else {

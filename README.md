@@ -95,6 +95,10 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 
 <img src="docs/xpv4_showcase.png" alt="XPv4 Exact Retrieval Speedup, Out-of-Core RAM, and BF16 Perplexity Parity" width="840"/>
 
+<br/><br/>
+
+<img src="docs/adjoint_plato_showcase.svg" alt="Adjoint Plato's Key Cross-Model 0-Rebuild RAG, LFM3-1.7B, and T4 Verified Telemetry" width="900"/>
+
 </div>
 
 ---
@@ -113,7 +117,8 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 | **Real-Model `Qwen2.5-0.5B` (CPU)** | `XenoExactKVHead` **`0/8`** argmax drift (`cos 0.999999762`) & `0/4` `ortho_seed=12345` · `VocabHorizon` clustered 2-stage Coordinate Horizon: **`49.08%`** rows pruned (`77,359/151,936`, `fallback=0/4`, `0/4` argmax, `0/4` top-10, `0/16` Gumbel misses, `4/4` fp32 agreement); honest speed: `5.439 ms` vs `2.511 ms` 8-row dense AVX2 (`0.46×`) | [docs/VALIDATION_REAL_QWEN_2026-12-15.md](docs/VALIDATION_REAL_QWEN_2026-12-15.md) · [`real-model` #49670897673](https://github.com/bahira/xeno/actions/runs/49670897673) · [#49672132792](https://github.com/bahira/xeno/actions/runs/49672132792) |
 | **`XENO-OS` VFS, `XL` Bridge & `XVM`** | Linux `LD_PRELOAD` (**`17/17`** v2 + **`25/25`** lazy) · Windows `IAT` · `XVM` **`36 MiB` in `2 MiB` window** (`0` drift) + `tiny_lm` **`100.0%`** (Linux `50.326 ms` `1.04×`, Win `38.317 ms` `1.41×`) + `ACT` **`3.28×–43.53×`** + `asm v7` `5.9`/`6.3 GB/s` | [`xeno-osfs` docs/CI.md](https://github.com/bahira/xeno-osfs/blob/main/docs/CI.md) · [`xeno-osfs` #49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739) · [#49672244342](https://github.com/bahira/xeno-osfs/actions/runs/49672244342) |
 | **Formal Proofs (`proofs/AegisV10.lean`)** | Decoder invariants (slack, AABB-L2, obstacle, nulling, `1T==8T` fold, Mersenne `2^61-1`, 48-bit `rANS` reciprocal division) type-check | [`lean.yml` #49173785450](https://github.com/bahira/xeno/actions/runs/49173785450), Lean `v4.36.0` |
-| **Standalone CUDA (`sm_75` Tesla T4)** | Top7 GEMV `0.209 ms` (`320.38 GB/s`) · Hölder KV `16.48×–19.15×` (`97.50%` pruned, `100%` recall) · Wave3D `55.67×–60.78×` (`0` diffs) · XPv4 `dp4a` `0.908 ms` `B=1` | [core/cuda/README.md](core/cuda/README.md) · [Colab T4 Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
+| **Standalone CUDA (`sm_75` Tesla T4)** | Top7 GEMV `0.200 ms` (**`335.84 GB/s`**) · Hölder KV `19.41×` (`97.50%` pruned, `100%` recall) · Wave3D **`62.65×`** (`0` diffs) · 2-Pass reduction **`85.01×`** (`263.5 GB/s`) · Pinned H2D `2.67×` (**`98.8%`** overlap) | [core/cuda/README.md](core/cuda/README.md) · [`t4_next_2026-12-15.json`](docs/data/t4_next_2026-12-15.json) · [Colab T4 Next](papers/notebooks/XENO_T4_NEXT_2026_12_15.ipynb) |
+| **Universal Transposition & Adjoint Plato's Key (`LFM3-1.7B` ↔ `Jeeves-95M`)** | `LiquidAI/LFM3-1.7B`: **`66.57%`** lossless (`32/32 memcmp==0`), FWHT **`−24.20%`** 4-bit (**`−38.52%`** max) / **`−32.94%`** 2-bit · Rectangular **`576D → 2048D` 0-rebuild retrieval**: **`95.1%` Top-10** (`390/410` unseen tokens, `51.5%` Top-1, `orth_err 1.158e-13`) & **`xpv4_plato_search_mmap`** MCP tool | [BENCHMARK_LFM3_JEEVES_2026-12-15.md](docs/BENCHMARK_LFM3_JEEVES_2026-12-15.md) · [PLAN_FRONTIER_WAVE2.md](docs/PLAN_FRONTIER_WAVE2.md) |
 
 ---
 
@@ -125,13 +130,13 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 | **XPv4 Exact Pruning & Mmap** | [`core/xeno_xpv4.h`](core/xeno_xpv4.h), [`core/xeno_xpv4_mmap.h`](core/xeno_xpv4_mmap.h) | Dual-bound (`UB_box`/`UB_ball`) exact pruning, `INT8` pre-filter (`2.09×` at 1M), `XPv4Mmap` (`314×` RAM cut), `XenoExactKVHead`, & private FWHT (`XPv4PrivateIndex`) |
 | **Vocabulary Horizon** | [`core/xeno_vocab_horizon.h`](core/xeno_vocab_horizon.h), [`xeno_py/vocab_horizon.py`](xeno_py/xeno_py/vocab_horizon.py) | Certified AVX2 INT8 `argmax`, `topk`, and Top-Down Gumbel-Max sampling (`VocabHorizon`) via [`core/xeno_vocab_horizon_dll.c`](core/xeno_vocab_horizon_dll.c) |
 | **`XENO-OS` VFS & `XL` Bridge** | [`osfs/`](osfs/libxenofs.c), [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | Transparent compressed VFS (`LD_PRELOAD` `PROT_NONE`/`SIGSEGV` lazy memfd + Windows `GetFileAttributesEx`/`CreateFileMapping` IAT) executing compiled `xeno-lang` kernels |
-| **`xeno-xpv4-mcp` (C99 MCP/CLI)** | [`tools/xeno_xpv4_mcp.c`](tools/xeno_xpv4_mcp.c) | Zero-dependency C99 stdio MCP JSON-RPC 2.0 server & CLI (`xpv4_build_mmap`, `xpv4_search_mmap` incl. `ortho_seed` FWHT private search, `xeno_compress_check`, `--health`) |
+| **`xeno-xpv4-mcp` (C99 MCP/CLI)** | [`tools/xeno_xpv4_mcp.c`](tools/xeno_xpv4_mcp.c) | Zero-dependency C99 stdio MCP JSON-RPC 2.0 server & CLI (`xpv4_build_mmap`, `xpv4_search_mmap`, `xpv4_plato_search_mmap` cross-model `.plato`, `xeno_compress_check`, `--health`) |
 | **Omarchy Local-AI & Podman** | [`integrations/omarchy/`](integrations/omarchy/README.md), [`bahira/omarchy-xeno`](https://github.com/bahira/omarchy-xeno) | Offline Podman `llama-server` + `XENO-OS` sidecar, `local.json` collector preset, Quickshell bar widget/panel & Arch `PKGBUILD` |
 | **CUDA Kernels** | [`core/cuda/`](core/cuda/README.md) | 6 standalone `sm_75+` kernels + [T4 Reproducibility Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
 | **`xenocodec` & `xeno_py`** | [`xeno_py/`](xeno_py/README.md) | PyPI `xenocodec` distribution + Python/PyTorch bindings: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `XPv4PrivateIndex`, `XenoExactKVHead`, `VocabHorizon`, `VectorDB`, `XenoInfLinear` |
 | **CLI & Model Tools** | `cli/`, `qwen4_xnt.py`, `scripts/` | `.xnt` packer/unpacker, multi-shard `attach_xnt_model` (cold compressed + hot MoE experts), and `SHA-256` shard verification |
 | **`llama.cpp` Hook** | [`integrations/llama.cpp/`](integrations/llama.cpp/README.md) | `ggml_compute_forward_mul_mat` hook packing 2D `BF16` matrices lossless (`75.75%` weight RAM, `96.86 tok/s` `pp512`) |
-| **Docs & Roadmap** | [`docs/`](docs/README.md), [`ROADMAP.md`](ROADMAP.md) | Research audits, acceptance gates, prioritized roadmap, and interactive hub ([`bahira.github.io/xeno`](https://bahira.github.io/xeno/)) |
+| **Docs & Roadmap** | [`docs/`](docs/README.md), [`ROADMAP.md`](ROADMAP.md) | Research audits, acceptance gates, [Frontier Wave 2 Plan](docs/PLAN_FRONTIER_WAVE2.md), prioritized roadmap, and interactive hub ([`bahira.github.io/xeno`](https://bahira.github.io/xeno/)) |
 
 > **Distribution note (`xenocodec` vs `xeno_py`):** `xenocodec` (`pip install xenocodec`) is the published PyPI package shipping prebuilt Windows/Linux native libraries for `BF16` packing, `VectorDB`, and `XPv4`; `xeno_py` in this repo adds PyTorch integration (`XenoInfLinear`, `attach_xnt_model`). See [`docs/BUILD.md`](docs/BUILD.md) for source builds.
 

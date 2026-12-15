@@ -196,7 +196,12 @@ def test_mcp_initialize_and_tools_list(mcp_bin):
         tools_resp = sess.request("tools/list")
         tools = tools_resp["result"]["tools"]
         names = [t["name"] for t in tools]
-        assert names == ["xpv4_build_mmap", "xpv4_search_mmap", "xeno_compress_check"]
+        assert names == [
+            "xpv4_build_mmap",
+            "xpv4_search_mmap",
+            "xpv4_plato_search_mmap",
+            "xeno_compress_check",
+        ]
         for t in tools:
             assert "description" in t and t["description"]
             assert t["inputSchema"]["type"] == "object"
