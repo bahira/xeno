@@ -74,6 +74,10 @@ def main():
         miss_arg = miss_topk = miss_sample = 0
         agree_fp32 = 0
         skipped = []
+        blocks_skipped = []
+        rows_pruned = []
+        rows_eval_list = []
+        fallback_list = []
         rows = []
         t_dense = t_arg = t_topk = t_samp = 0.0
         for x in xs:
@@ -93,7 +97,12 @@ def main():
             agree_fp32 += int(amax == int(W.matmul(torch.from_numpy(x)).argmax()))
 
             pages_total = max(int(st.get("pages_total", 1)), 1)
+            blocks_total = max(int(st.get("blocks_total", 1)), 1)
             skipped.append(100.0 * (1.0 - int(st.get("pages_opened", pages_total)) / pages_total))
+            blocks_skipped.append(100.0 * (1.0 - int(st.get("blocks_opened", blocks_total)) / blocks_total))
+            rows_pruned.append(100.0 * float(st.get("prune_ratio", 0.0)))
+            rows_eval_list.append(int(st.get("rows_eval", W.shape[0])))
+            fallback_list.append(int(bool(st.get("used_fallback", False))))
             rows.append((dt, at, tt, stm))
         t_dense = min(r[0] for r in rows)
         t_arg = min(r[1] for r in rows)
@@ -106,6 +115,8 @@ def main():
         print(f"Gumbel sample misses (4 seeds)  : {miss_sample}/{4 * n}")
         print(f"argmax agreement vs fp32 head  : {agree_fp32}/{n}")
         print(f"pages skipped (argmax)         : mean {np.mean(skipped):.2f}%")
+        print(f"blocks skipped (argmax)        : mean {np.mean(blocks_skipped):.2f}%")
+        print(f"rows pruned (argmax)           : mean {np.mean(rows_pruned):.2f}%  (rows_eval={np.mean(rows_eval_list):.0f}/{W.shape[0]}, fallback={sum(fallback_list)}/{n})")
         print(f"latency  dense INT8            : {t_dense * 1e3:.3f} ms")
         print(f"latency  argmax                : {t_arg * 1e3:.3f} ms  ({t_dense / t_arg:.2f}x)")
         print(f"latency  top-{cfg.topk}                : {t_topk * 1e3:.3f} ms  ({t_dense / t_topk:.2f}x)")
