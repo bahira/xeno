@@ -1,0 +1,41 @@
+# XENO ecosystem roadmap
+
+This roadmap separates verified capabilities from research targets. A green CI means the checks in that workflow pass; it does not imply production readiness or independent replication of every published benchmark.
+
+## Top 10 priorities
+
+1. **Reproducible CI** — GCC/Clang builds, sanitizers, deterministic fixtures, and retained machine-readable reports for every satellite repository.
+2. **Reference parity** — compare codec outputs, tensor metadata, and numerical kernels against independent reference implementations.
+3. **Real-model validation** — publish model-level storage, load-time, peak-RAM, throughput, and quality measurements with exact model revisions and commands.
+4. **Codec quality gates** — keep lossy Q6/Q8 experiments out of inference paths until held-out perplexity and task-quality regressions meet explicit acceptance thresholds.
+5. **GGUF interoperability** — maintain lossless sidecar roundtrips and test metadata/tensor alignment, corruption handling, and multiple real GGUF variants.
+6. **XPv4 robustness** — validate exact top-M results against exhaustive oracles across distributions, dimensions, expert counts, tie cases, and adversarial bounds.
+7. **JEPA implementation honesty** — distinguish the implemented Python predictor and XPv4 world-memory engine from the not-yet-implemented native C JEPA predictor.
+8. **GPU reproducibility** — provide a Colab T4 notebook with pinned dependencies, checkpoint/tokenizer provenance, parity tests, and downloadable raw outputs.
+9. **Stable developer experience** — versioned APIs, install/build instructions, minimal examples, and compatibility matrices.
+10. **Research-grade reporting** — archive raw logs, hardware/software manifests, seeds, confidence intervals, negative results, and limitations.
+
+## Current known blockers
+
+| Area | Verified state | Next action |
+|---|---|---|
+| XENO core (bahira/xeno) | Existing CI and benchmark assets; this roadmap is a planning document, not a new benchmark result. | Keep the core as the canonical source of truth and add independent real-model validation. |
+| XL (bahira/xeno-lang) | Pages deployment workflow was changed to use a run-and-attempt-specific artifact name. The first run after the change completed successfully. | Monitor the other CI jobs from the same commit and ensure later Pages runs remain green. |
+| JEPA (bahira/xeno-jepa) | Python predictor exists; native XPv4 world-memory engine exists; native C JEPA predictor is not implemented. README now states this explicitly. | Implement native C only with a real scalar oracle, AVX2 parity tests, and sanitizer coverage. |
+| llama.cpp (bahira/xeno-llamacpp) | Lossless GGUF sidecar is the usable path documented today. Q6/Q8 quality measurements are not suitable for inference; no upstream ggml registration patch exists. | Improve quantization design and quality before attempting runtime registration. |
+| XPv4 MoE (bahira/xpv4-moe-d128) | Synthetic exact top-64 benchmark is documented; no CI workflow was added because the connected GitHub integration returned HTTP 403 for repository writes. | Enable repository write access, then add GCC/Clang/sanitizer CI and broaden oracle tests. |
+
+## Acceptance gates
+
+- **Correctness:** exact byte equality for lossless formats; numerical tolerances stated per kernel; exhaustive oracle agreement for exact pruning.
+- **Quality:** publish perplexity and task metrics on held-out data; no inference claim based only on weight cosine similarity.
+- **Performance:** compare against a named baseline on the same hardware, with warm-up, repeated trials, variance, and end-to-end measurements.
+- **Reproducibility:** pinned dependencies, model/tokenizer revisions, seeds, hardware details, scripts, and raw outputs.
+- **Release:** versioned artifacts, changelog, license, security contact, and a tested installation path.
+
+## Non-goals until gates pass
+
+- Do not claim native C JEPA support before its implementation and tests exist.
+- Do not advertise XENO Q6/Q8 as inference-ready while the measured perplexity regression remains severe.
+- Do not call synthetic XPv4 results proof of performance on a trained MoE model.
+- Do not call the GGUF sidecar compressed-domain inference; it is a lossless storage/transfer path that restores the original GGUF.
