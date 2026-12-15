@@ -21,9 +21,9 @@ This roadmap separates verified capabilities from research targets. A green CI m
 |---|---|---|
 | XENO core (bahira/xeno) | Existing CI and benchmark assets; this roadmap is a planning document, not a new benchmark result. | Keep the core as the canonical source of truth and add independent real-model validation. |
 | XL (bahira/xeno-lang) | Pages deployment workflow was changed to use a run-and-attempt-specific artifact name. The first run after the change completed successfully. | Monitor the other CI jobs from the same commit and ensure later Pages runs remain green. |
-| JEPA (bahira/xeno-jepa) | Python predictor exists; native XPv4 world-memory engine exists; native C JEPA predictor is not implemented. README now states this explicitly. | Implement native C only with a real scalar oracle, AVX2 parity tests, and sanitizer coverage. |
+| JEPA (bahira/xeno-jepa) | Python two-layer predictor and native XPv4 world-memory engine exist; a new native C BF16-to-FP32 linear-projection primitive is implemented and passes scalar/AVX2 oracle and sanitizer CI. Full two-layer native JEPA forward, native SIGReg, and Python-to-C dispatch remain unimplemented. A Colab T4 reproducibility notebook is published. README now states this explicitly. | Extend the tested projection primitive into a full native two-layer forward path, then add native SIGReg and Python binding only with parity and performance evidence. |
 | llama.cpp (bahira/xeno-llamacpp) | Lossless GGUF sidecar is the usable path documented today. Q6/Q8 quality measurements are not suitable for inference; no upstream ggml registration patch exists. | Improve quantization design and quality before attempting runtime registration. |
-| XPv4 MoE (bahira/xpv4-moe-d128) | Synthetic exact top-64 benchmark is documented; no CI workflow was added because the connected GitHub integration returned HTTP 403 for repository writes. | Enable repository write access, then add GCC/Clang/sanitizer CI and broaden oracle tests. |
+| XPv4 MoE (bahira/xpv4-moe-d128) | Synthetic exact top-64 benchmark is documented; CI workflow creation is still blocked: both the contents API and Git-data blob creation returned HTTP 403 from the connected GitHub integration. | Enable repository write access, then add GCC/Clang/sanitizer CI and broaden oracle tests. |
 
 ## Acceptance gates
 
