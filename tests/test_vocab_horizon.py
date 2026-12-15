@@ -228,3 +228,45 @@ def test_flat_unprunable_fallback_exactness():
         cid, cgs = vh.sample_certified(x, seed=123, temperature=0.7)
         oid, ogs = vh.sample_dense_oracle(x, seed=123, temperature=0.7)
         assert (cid, cgs) == (oid, ogs)
+
+
+def test_shuffled_clusters_reordered_and_pruned():
+    """Shuffled clustered weights must still prune >30% via principal-axis bisection with 0 misses."""
+    rng = np.random.default_rng(2026)
+    v, d = 4096, 64
+    weights, centers = _make_clustered_weights(v, d, n_clusters=32, cluster_std=0.04, seed=2026)
+    bias = rng.standard_normal(v).astype(np.float32) * 0.05
+    perm = rng.permutation(v)
+    weights = np.ascontiguousarray(weights[perm])
+    bias = np.ascontiguousarray(bias[perm])
+
+    with VocabHorizon(weights, bias=bias) as vh:
+        for ci in range(4):
+            x = (centers[ci] + rng.standard_normal(d).astype(np.float32) * 0.02).astype(np.float32)
+            logits, tk_stats = _assert_topk_exact(vh, x, k=10)
+            assert tk_stats["prune_ratio"] > 0.30, f"Expected >30% pruning after shuffle, got {tk_stats}"
+            bid, bscore, am_stats = vh.argmax(x, return_stats=True)
+            assert bid == int(np.argmax(logits))
+            assert bscore == float(logits[bid])
+            assert am_stats["prune_ratio"] > 0.30
+            for seed in (0, 42, 999):
+                cid, cgs = vh.sample_certified(x, seed=seed, temperature=0.7)
+                oid, ogs = vh.sample_dense_oracle(x, seed=seed, temperature=0.7)
+                assert (cid, cgs) == (oid, ogs)
+
+
+def test_degenerate_all_equal_rows():
+    """All-equal weights must not stall quickselect and must tie-break to smallest original token ID."""
+    v, d = 512, 32
+    weights = np.ones((v, d), dtype=np.float32) * 0.25
+    x = np.ones(d, dtype=np.float32) * 0.5
+    with VocabHorizon(weights) as vh:
+        logits, _ = _assert_topk_exact(vh, x, k=10)
+        bid, bscore = vh.argmax(x)
+        assert bid == 0
+        assert bscore == float(logits[0])
+        ids, _ = vh.topk(x, k=5)
+        assert np.array_equal(ids, np.arange(5, dtype=np.uint32))
+        cid, cgs = vh.sample_certified(x, seed=7, temperature=1.0)
+        oid, ogs = vh.sample_dense_oracle(x, seed=7, temperature=1.0)
+        assert (cid, cgs) == (oid, ogs)

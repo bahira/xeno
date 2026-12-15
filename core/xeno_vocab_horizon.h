@@ -217,6 +217,9 @@ typedef struct {
     uint32_t n_pages;        /* ceil(V / 256) */
     int      has_bias;
 
+    /* Permutation mapping internal clustered row r -> original caller token id */
+    uint32_t *orig_id;       /* [V] */
+
     /* Row-wise INT8 weights: [V x d_pad], stored as (int8 + 128) in uint8 */
     uint8_t *wq;
     float   *wsc;            /* [V] per-row scale */
@@ -398,12 +401,19 @@ static inline void xeno_vh_free_query(XenoVHQuery *q) {
     memset(q, 0, sizeof(*q));
 }
 
-/* Certified outward-rounded L2 Ball upper bound (1 AVX2 dot) */
-static inline double xeno_vh_ball_ub(const XenoVHMeta *m, const uint8_t *mu_u8,
-                                     const XenoVHQuery *q, uint32_t d_pad) {
+/* Certified outward-rounded L2 Ball upper bound + centroid logit (1 dot) */
+static inline double xeno_vh_ball_ub_and_center(const XenoVHMeta *m, const uint8_t *mu_u8,
+                                               const XenoVHQuery *q, uint32_t d_pad,
+                                               double *center_out) {
     int32_t raw = xeno_vh_dot_u8s8(mu_u8, q->xq, d_pad) - 128 * q->xsum;
     double center = (double)raw * (double)m->s_mu * (double)q->xsc;
+    if (center_out) *center_out = center + (double)m->b_max;
     return center + (double)m->radius * q->norm2 + (double)m->b_max + XENO_VH_EPS;
+}
+
+static inline double xeno_vh_ball_ub(const XenoVHMeta *m, const uint8_t *mu_u8,
+                                     const XenoVHQuery *q, uint32_t d_pad) {
+    return xeno_vh_ball_ub_and_center(m, mu_u8, q, d_pad, NULL);
 }
 
 /* Certified outward-rounded Dual AABB upper bound */
@@ -520,8 +530,218 @@ static inline void xeno_vh_compute_region_bounds(const XenoVHIndex *idx,
     meta->_pad   = 0u;
 }
 
+static inline void xeno_vh_swap_row(uint32_t *perm, float *proj, uint32_t a, uint32_t b) {
+    uint32_t tp = perm[a];
+    perm[a] = perm[b];
+    perm[b] = tp;
+    float tf = proj[a];
+    proj[a] = proj[b];
+    proj[b] = tf;
+}
+
+/* 3-way Dutch-National-Flag quickselect partitioning [lo, hi) at target index */
+static inline void xeno_vh_nth_select(uint32_t *perm, float *proj,
+                                      uint32_t lo, uint32_t hi, uint32_t target) {
+    int64_t l = (int64_t)lo;
+    int64_t r = (int64_t)hi - 1;
+    int64_t tgt = (int64_t)target;
+    while (l < r) {
+        int64_t m = l + (r - l) / 2;
+        float a = proj[l], b = proj[m], c = proj[r];
+        float pivot;
+        if ((a <= b && b <= c) || (c <= b && b <= a)) pivot = b;
+        else if ((b <= a && a <= c) || (c <= a && a <= b)) pivot = a;
+        else pivot = c;
+
+        int64_t lt = l, i = l, gt = r;
+        while (i <= gt) {
+            float v = proj[i];
+            if (v < pivot) {
+                xeno_vh_swap_row(perm, proj, (uint32_t)lt, (uint32_t)i);
+                lt++;
+                i++;
+            } else if (v > pivot) {
+                xeno_vh_swap_row(perm, proj, (uint32_t)i, (uint32_t)gt);
+                gt--;
+            } else {
+                i++;
+            }
+        }
+        if (tgt < lt) {
+            r = lt - 1;
+        } else if (tgt > gt) {
+            l = gt + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/* Deterministic 256/16-aligned recursive principal-axis bisection */
+static inline void xeno_vh_cluster_rows(const float *W, uint32_t vocab, uint32_t dim,
+                                        uint32_t *perm, float *proj, float *dir) {
+    uint32_t stack_lo[64];
+    uint32_t stack_hi[64];
+    int sp = 0;
+    stack_lo[sp] = 0u;
+    stack_hi[sp] = vocab;
+    sp++;
+
+    while (sp > 0) {
+        sp--;
+        uint32_t lo = stack_lo[sp];
+        uint32_t hi = stack_hi[sp];
+        uint32_t len = hi - lo;
+        if (len <= XENO_VH_BLOCK) continue;
+
+        uint32_t align = (len > XENO_VH_SUPERPAGE) ? XENO_VH_SUPERPAGE : XENO_VH_BLOCK;
+        uint32_t half = len / 2u;
+        uint32_t left = (half + align / 2u) & ~(align - 1u);
+        if (left < align) left = align;
+        uint32_t max_left = (len - 1u) & ~(align - 1u);
+        if (left > max_left) left = max_left;
+        uint32_t mid = lo + left;
+
+        /* Sample up to 32 evenly spaced rows to find an antipodal pair (a, b) */
+        uint32_t s_cnt = (len < 32u) ? len : 32u;
+        uint32_t samp[32];
+        for (uint32_t s = 0; s < s_cnt; s++) {
+            uint32_t off = (s_cnt > 1u)
+                ? (uint32_t)(((uint64_t)s * (uint64_t)(len - 1u)) / (uint64_t)(s_cnt - 1u))
+                : 0u;
+            samp[s] = lo + off;
+        }
+
+        const float *w_seed = W + (size_t)perm[samp[0]] * dim;
+        uint32_t idx_a = samp[0];
+        double best_d2 = -1.0;
+        for (uint32_t s = 1u; s < s_cnt; s++) {
+            const float *ws = W + (size_t)perm[samp[s]] * dim;
+            double d2 = 0.0;
+            for (uint32_t d = 0; d < dim; d++) {
+                double df = (double)ws[d] - (double)w_seed[d];
+                d2 += df * df;
+            }
+            if (d2 > best_d2) { best_d2 = d2; idx_a = samp[s]; }
+        }
+
+        const float *wa = W + (size_t)perm[idx_a] * dim;
+        uint32_t idx_b = samp[0];
+        best_d2 = -1.0;
+        for (uint32_t s = 0; s < s_cnt; s++) {
+            const float *ws = W + (size_t)perm[samp[s]] * dim;
+            double d2 = 0.0;
+            for (uint32_t d = 0; d < dim; d++) {
+                double df = (double)ws[d] - (double)wa[d];
+                d2 += df * df;
+            }
+            if (d2 > best_d2) { best_d2 = d2; idx_b = samp[s]; }
+        }
+
+        const float *wb = W + (size_t)perm[idx_b] * dim;
+        double n2 = 0.0;
+        for (uint32_t d = 0; d < dim; d++) {
+            float df = wb[d] - wa[d];
+            dir[d] = df;
+            n2 += (double)df * (double)df;
+        }
+
+        if (n2 <= 1e-24) {
+            /* Fallback: all sampled rows look identical; push subintervals with smaller last */
+            if (sp < 62) {
+                uint32_t llen = mid - lo, rlen = hi - mid;
+                if (llen >= rlen) {
+                    if (llen > XENO_VH_BLOCK) { stack_lo[sp] = lo;  stack_hi[sp] = mid; sp++; }
+                    if (rlen > XENO_VH_BLOCK) { stack_lo[sp] = mid; stack_hi[sp] = hi;  sp++; }
+                } else {
+                    if (rlen > XENO_VH_BLOCK) { stack_lo[sp] = mid; stack_hi[sp] = hi;  sp++; }
+                    if (llen > XENO_VH_BLOCK) { stack_lo[sp] = lo;  stack_hi[sp] = mid; sp++; }
+                }
+            }
+            continue;
+        }
+
+        float inv_n = (float)(1.0 / sqrt(n2));
+        for (uint32_t d = 0; d < dim; d++) dir[d] *= inv_n;
+
+        /* Refine principal axis via 1-step mean-difference on up to 64 samples (dir + dim scratch) */
+        uint32_t s2_cnt = (len < 64u) ? len : 64u;
+        float *dir2 = dir + dim;
+        for (uint32_t d = 0; d < dim; d++) dir2[d] = 0.0f;
+        double samp_dot[64];
+        uint32_t s2_idx[64];
+        double mean_dot = 0.0;
+        for (uint32_t s = 0; s < s2_cnt; s++) {
+            uint32_t off = (s2_cnt > 1u)
+                ? (uint32_t)(((uint64_t)s * (uint64_t)(len - 1u)) / (uint64_t)(s2_cnt - 1u))
+                : 0u;
+            uint32_t ri = lo + off;
+            s2_idx[s] = ri;
+            const float *ws = W + (size_t)perm[ri] * dim;
+            double dt = 0.0;
+            for (uint32_t d = 0; d < dim; d++) dt += (double)ws[d] * (double)dir[d];
+            samp_dot[s] = dt;
+            mean_dot += dt;
+        }
+        mean_dot /= (double)s2_cnt;
+
+        uint32_t n_pos = 0, n_neg = 0;
+        for (uint32_t s = 0; s < s2_cnt; s++) {
+            if (samp_dot[s] >= mean_dot) n_pos++;
+            else n_neg++;
+        }
+        if (n_pos > 0u && n_neg > 0u) {
+            float w_pos = 1.0f / (float)n_pos;
+            float w_neg = -1.0f / (float)n_neg;
+            for (uint32_t s = 0; s < s2_cnt; s++) {
+                const float *ws = W + (size_t)perm[s2_idx[s]] * dim;
+                float wt = (samp_dot[s] >= mean_dot) ? w_pos : w_neg;
+                for (uint32_t d = 0; d < dim; d++) dir2[d] += wt * ws[d];
+            }
+            double rn2 = 0.0;
+            for (uint32_t d = 0; d < dim; d++) rn2 += (double)dir2[d] * (double)dir2[d];
+            if (rn2 > 1e-24) {
+                float rinv = (float)(1.0 / sqrt(rn2));
+                for (uint32_t d = 0; d < dim; d++) dir[d] = dir2[d] * rinv;
+            }
+        }
+
+        /* Project all rows in [lo, hi) onto dir */
+        if (len >= 4096u) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = (int64_t)lo; i < (int64_t)hi; i++) {
+                const float *wr = W + (size_t)perm[i] * dim;
+                float s = 0.0f;
+                for (uint32_t d = 0; d < dim; d++) s += wr[d] * dir[d];
+                proj[i] = s;
+            }
+        } else {
+            for (uint32_t i = lo; i < hi; i++) {
+                const float *wr = W + (size_t)perm[i] * dim;
+                float s = 0.0f;
+                for (uint32_t d = 0; d < dim; d++) s += wr[d] * dir[d];
+                proj[i] = s;
+            }
+        }
+
+        xeno_vh_nth_select(perm, proj, lo, hi, mid);
+
+        if (sp < 62) {
+            uint32_t llen = mid - lo, rlen = hi - mid;
+            if (llen >= rlen) {
+                if (llen > XENO_VH_BLOCK) { stack_lo[sp] = lo;  stack_hi[sp] = mid; sp++; }
+                if (rlen > XENO_VH_BLOCK) { stack_lo[sp] = mid; stack_hi[sp] = hi;  sp++; }
+            } else {
+                if (rlen > XENO_VH_BLOCK) { stack_lo[sp] = mid; stack_hi[sp] = hi;  sp++; }
+                if (llen > XENO_VH_BLOCK) { stack_lo[sp] = lo;  stack_hi[sp] = mid; sp++; }
+            }
+        }
+    }
+}
+
 static inline void xeno_vh_free(XenoVHIndex *idx) {
     if (!idx) return;
+    xeno_vh_aligned_free(idx->orig_id);
     xeno_vh_aligned_free(idx->wq);
     xeno_vh_aligned_free(idx->wsc);
     xeno_vh_aligned_free(idx->bias);
@@ -552,6 +772,7 @@ static inline int xeno_vh_build(XenoVHIndex *idx, const float *weights, const fl
     idx->n_pages  = n_pages;
     idx->has_bias = (bias != NULL) ? 1 : 0;
 
+    idx->orig_id  = (uint32_t *)xeno_vh_aligned_alloc((size_t)vocab * sizeof(uint32_t));
     idx->wq       = (uint8_t *)xeno_vh_aligned_alloc((size_t)vocab * d_pad);
     idx->wsc      = (float *)xeno_vh_aligned_alloc((size_t)vocab * sizeof(float));
     idx->bias     = bias ? (float *)xeno_vh_aligned_alloc((size_t)vocab * sizeof(float)) : NULL;
@@ -564,19 +785,35 @@ static inline int xeno_vh_build(XenoVHIndex *idx, const float *weights, const fl
     idx->pg_lo    = (uint8_t *)xeno_vh_aligned_alloc((size_t)n_pages * d_pad);
     idx->pg_hi    = (uint8_t *)xeno_vh_aligned_alloc((size_t)n_pages * d_pad);
 
-    if (!idx->wq || !idx->wsc || (bias && !idx->bias) ||
+    if (!idx->orig_id || !idx->wq || !idx->wsc || (bias && !idx->bias) ||
         !idx->blk_meta || !idx->blk_mu || !idx->blk_lo || !idx->blk_hi ||
         !idx->pg_meta  || !idx->pg_mu  || !idx->pg_lo  || !idx->pg_hi) {
         xeno_vh_free(idx);
         return -1;
     }
 
-    if (bias) memcpy(idx->bias, bias, (size_t)vocab * sizeof(float));
+    /* Step 0: Deterministic 256/16-aligned principal-axis clustering */
+    for (uint32_t r = 0; r < vocab; r++) idx->orig_id[r] = r;
+    if (vocab > XENO_VH_BLOCK) {
+        float *proj = (float *)malloc((size_t)vocab * sizeof(float));
+        float *dir  = (float *)malloc((size_t)dim * 2u * sizeof(float));
+        if (proj && dir) {
+            xeno_vh_cluster_rows(weights, vocab, dim, idx->orig_id, proj, dir);
+        }
+        free(proj);
+        free(dir);
+    }
 
-    /* Step 1: Row-wise symmetric INT8 quantization (OpenMP parallel) */
+    if (bias) {
+        for (uint32_t r = 0; r < vocab; r++) {
+            idx->bias[r] = bias[idx->orig_id[r]];
+        }
+    }
+
+    /* Step 1: Row-wise symmetric INT8 quantization (OpenMP parallel, permuted order) */
     #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < (int64_t)vocab; r++) {
-        const float *wr = weights + (size_t)r * dim;
+        const float *wr = weights + (size_t)idx->orig_id[r] * dim;
         uint8_t *dst = idx->wq + (size_t)r * d_pad;
         float mx = 0.0f;
         for (uint32_t d = 0; d < dim; d++) {
@@ -691,7 +928,7 @@ static inline int xeno_vh_dense_logits(const XenoVHIndex *idx, const float *h, f
                 uint32_t r = start + i + k;
                 float z = (float)((double)(dots[k] - bias_x) * (double)idx->wsc[r] * xsc);
                 if (idx->has_bias) z += idx->bias[r];
-                logits_out[r] = z;
+                logits_out[idx->orig_id[r]] = z;
             }
         }
         for (; i < len; i++) {
@@ -699,7 +936,7 @@ static inline int xeno_vh_dense_logits(const XenoVHIndex *idx, const float *h, f
             int32_t dot = xeno_vh_dot_u8s8(idx->wq + (size_t)r * d_pad, q.xq, d_pad);
             float z = (float)((double)(dot - bias_x) * (double)idx->wsc[r] * xsc);
             if (idx->has_bias) z += idx->bias[r];
-            logits_out[r] = z;
+            logits_out[idx->orig_id[r]] = z;
         }
     }
 
@@ -753,20 +990,23 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
     const uint32_t n_blocks = idx->n_blocks;
     const uint32_t d_pad    = idx->d_pad;
 
-    /* Phase 1: Score all Super-Pages by Ball UB (L3-resident, ~0.05 ms for 152k vocab) */
+    /* Phase 1: Score all Super-Pages by min(Ball UB, Dual AABB UB); seed by centroid score */
     double *pg_ub = (double *)malloc((size_t)n_pages * sizeof(double));
     if (!pg_ub) { xeno_vh_free_query(&q); return -1; }
 
     uint32_t seed_p0 = 0, seed_p1 = 0;
-    double best_u0 = -DBL_MAX, best_u1 = -DBL_MAX;
+    double best_c0 = -DBL_MAX, best_c1 = -DBL_MAX;
     for (uint32_t p = 0; p < n_pages; p++) {
-        double ub = xeno_vh_ball_ub(&idx->pg_meta[p], idx->pg_mu + (size_t)p * d_pad, &q, d_pad);
-        pg_ub[p] = ub;
-        if (ub > best_u0) {
-            best_u1 = best_u0; seed_p1 = seed_p0;
-            best_u0 = ub;      seed_p0 = p;
-        } else if (ub > best_u1) {
-            best_u1 = ub;      seed_p1 = p;
+        double center_p = 0.0;
+        double b_ub = xeno_vh_ball_ub_and_center(&idx->pg_meta[p], idx->pg_mu + (size_t)p * d_pad, &q, d_pad, &center_p);
+        double a_ub = xeno_vh_box_ub(&idx->pg_meta[p], idx->pg_lo + (size_t)p * d_pad,
+                                     idx->pg_hi + (size_t)p * d_pad, &q, d_pad);
+        pg_ub[p] = (b_ub < a_ub) ? b_ub : a_ub;
+        if (center_p > best_c0) {
+            best_c1 = best_c0; seed_p1 = seed_p0;
+            best_c0 = center_p; seed_p0 = p;
+        } else if (center_p > best_c1) {
+            best_c1 = center_p; seed_p1 = p;
         }
     }
 
@@ -789,7 +1029,7 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
             uint32_t len   = idx->blk_meta[b].len;
             xeno_vh_eval_block_logits(idx, &q, start, len, bl);
             for (uint32_t i = 0; i < len; i++) {
-                xeno_vh_topk_insert(seed_top, k, &seed_cnt, start + i, bl[i]);
+                xeno_vh_topk_insert(seed_top, k, &seed_cnt, idx->orig_id[start + i], bl[i]);
             }
             rows_seed += len;
         }
@@ -797,16 +1037,16 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
 
     double tau_init = (seed_cnt == k) ? (double)seed_top[k - 1u].score : -DBL_MAX;
 
-    /* Adaptive flat-logit check: how many Super-Pages survive ball UB? */
+    /* Adaptive flat-logit check: how many Super-Pages survive min(Ball, Box) UB? */
     uint32_t surviving_pages = 0;
     for (uint32_t p = 0; p < n_pages; p++) {
         if (p == seed_p0 || (n_seed_pages > 1u && p == seed_p1)) continue;
         if (pg_ub[p] >= tau_init) surviving_pages++;
     }
 
-    /* If >85% of Super-Pages survive ball UB (flat/unprunable), skip block bounds
-     * and run dense 8-row-blocked AVX2 GEMV directly for minimal overhead. */
-    int use_fallback = (n_pages > 8u && surviving_pages * 100u > (n_pages - n_seed_pages) * 85u);
+    /* If >97% of Super-Pages survive Dual UB (genuinely unprunable/isotropic),
+     * run dense 8-row-blocked GEMV directly to avoid block-bound overhead. */
+    int use_fallback = (n_pages > 8u && surviving_pages * 100u > (n_pages - n_seed_pages) * 97u);
 
     int max_t = 1;
 #if defined(_OPENMP)
@@ -846,21 +1086,23 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
                     xeno_vh_dot8_u8s8(idx->wq + (size_t)(start + i) * d_pad, d_pad, q.xq, dots);
                     for (uint32_t j = 0; j < 8u; j++) {
                         uint32_t r = start + i + j;
+                        uint32_t tok_id = idx->orig_id[r];
                         float z = (float)((double)(dots[j] - bias_x) * (double)idx->wsc[r] * xsc);
                         if (idx->has_bias) z += idx->bias[r];
                         if (my_cnt < k || z >= my_tau_f) {
-                            xeno_vh_topk_insert(my_top, k, &my_cnt, r, z);
+                            xeno_vh_topk_insert(my_top, k, &my_cnt, tok_id, z);
                             if (my_cnt == k) my_tau_f = my_top[k - 1u].score;
                         }
                     }
                 }
                 for (; i < len; i++) {
                     uint32_t r = start + i;
+                    uint32_t tok_id = idx->orig_id[r];
                     int32_t dot = xeno_vh_dot_u8s8(idx->wq + (size_t)r * d_pad, q.xq, d_pad);
                     float z = (float)((double)(dot - bias_x) * (double)idx->wsc[r] * xsc);
                     if (idx->has_bias) z += idx->bias[r];
                     if (my_cnt < k || z >= my_tau_f) {
-                        xeno_vh_topk_insert(my_top, k, &my_cnt, r, z);
+                        xeno_vh_topk_insert(my_top, k, &my_cnt, tok_id, z);
                         if (my_cnt == k) my_tau_f = my_top[k - 1u].score;
                     }
                 }
@@ -922,13 +1164,7 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
             if (pid == seed_p0 || (n_seed_pages > 1u && pid == seed_p1)) continue;
 
             if (!use_fallback) {
-                double t_cur = my_tau;
-                if (pg_ub[pid] < t_cur) continue;
-                double box_p = xeno_vh_box_ub(&idx->pg_meta[pid],
-                                              idx->pg_lo + (size_t)pid * d_pad,
-                                              idx->pg_hi + (size_t)pid * d_pad,
-                                              &q, d_pad);
-                if (box_p < t_cur) continue;
+                if (pg_ub[pid] < my_tau) continue;
             }
 
             total_pages_opened++;
@@ -958,7 +1194,7 @@ static inline int xeno_vh_topk(const XenoVHIndex *idx, const float *h, uint32_t 
 
                 for (uint32_t i = 0; i < len; i++) {
                     if (my_cnt < k || (double)bl[i] >= my_tau) {
-                        xeno_vh_topk_insert(my_top, k, &my_cnt, start + i, bl[i]);
+                        xeno_vh_topk_insert(my_top, k, &my_cnt, idx->orig_id[start + i], bl[i]);
                         if (my_cnt == k) {
                             double nt = (double)my_top[k - 1u].score;
                             if (nt > my_tau) my_tau = nt;
@@ -1072,11 +1308,11 @@ static inline int xeno_vh_sample_dense_oracle(const XenoVHIndex *idx, const floa
             xeno_vh_split_block_gumbels(seed, b, len, g_blk[bi], g_row);
 
             for (uint32_t i = 0; i < len; i++) {
-                uint32_t r = start + i;
-                double s = (double)logits[r] * inv_t + g_row[i];
-                if (s > best_s || (s == best_s && r < best_r)) {
+                uint32_t tok_id = idx->orig_id[start + i];
+                double s = (double)logits[tok_id] * inv_t + g_row[i];
+                if (s > best_s || (s == best_s && tok_id < best_r)) {
                     best_s = s;
-                    best_r = r;
+                    best_r = tok_id;
                 }
             }
         }
@@ -1109,20 +1345,25 @@ static inline int xeno_vh_sample_certified(const XenoVHIndex *idx, const float *
         return -1;
     }
 
-    /* Phase 1: Compute Super-Page Gumbel max G_P and certified upper bound U_P / T + G_P */
+    /* Phase 1: Compute Super-Page Gumbel max G_P and certified min(Ball, Box) UB / T + G_P */
     uint32_t seed_p0 = 0, seed_p1 = 0;
-    double best_u0 = -DBL_MAX, best_u1 = -DBL_MAX;
+    double best_c0 = -DBL_MAX, best_c1 = -DBL_MAX;
     for (uint32_t p = 0; p < n_pages; p++) {
         double gp = xeno_vh_gumbel_max_n(seed, (uint64_t)(p + 1u), idx->pg_meta[p].len);
-        double ub_z = xeno_vh_ball_ub(&idx->pg_meta[p], idx->pg_mu + (size_t)p * d_pad, &q, d_pad);
+        double center_p = 0.0;
+        double b_ub = xeno_vh_ball_ub_and_center(&idx->pg_meta[p], idx->pg_mu + (size_t)p * d_pad, &q, d_pad, &center_p);
+        double a_ub = xeno_vh_box_ub(&idx->pg_meta[p], idx->pg_lo + (size_t)p * d_pad,
+                                     idx->pg_hi + (size_t)p * d_pad, &q, d_pad);
+        double ub_z = (b_ub < a_ub) ? b_ub : a_ub;
         double ub_g = ub_z * inv_t + gp;
+        double cg   = center_p * inv_t + gp;
         pg_g[p]  = gp;
         pg_ub[p] = ub_g;
-        if (ub_g > best_u0) {
-            best_u1 = best_u0; seed_p1 = seed_p0;
-            best_u0 = ub_g;    seed_p0 = p;
-        } else if (ub_g > best_u1) {
-            best_u1 = ub_g;    seed_p1 = p;
+        if (cg > best_c0) {
+            best_c1 = best_c0; seed_p1 = seed_p0;
+            best_c0 = cg;      seed_p0 = p;
+        } else if (cg > best_c1) {
+            best_c1 = cg;      seed_p1 = p;
         }
     }
 
@@ -1163,11 +1404,11 @@ static inline int xeno_vh_sample_certified(const XenoVHIndex *idx, const float *
             double g_row[XENO_VH_BLOCK];
             xeno_vh_split_block_gumbels(seed, b, len, g_blk[bi], g_row);
             for (uint32_t i = 0; i < len; i++) {
-                uint32_t r = start + i;
+                uint32_t tok_id = idx->orig_id[start + i];
                 double s = (double)bl[i] * inv_t + g_row[i];
-                if (s > tau_init || (s == tau_init && r < best_id)) {
+                if (s > tau_init || (s == tau_init && tok_id < best_id)) {
                     tau_init = s;
-                    best_id = r;
+                    best_id = tok_id;
                 }
             }
         }
@@ -1179,7 +1420,7 @@ static inline int xeno_vh_sample_certified(const XenoVHIndex *idx, const float *
         if (p == seed_p0 || (n_seed_pages > 1u && p == seed_p1)) continue;
         if (pg_ub[p] + 1e-9 >= tau_init) surviving_pages++;
     }
-    int use_fallback = (n_pages > 8u && surviving_pages * 100u > (n_pages - n_seed_pages) * 85u);
+    int use_fallback = (n_pages > 8u && surviving_pages * 100u > (n_pages - n_seed_pages) * 97u);
 
     double global_best_s = tau_init;
     uint32_t global_best_id = best_id;
@@ -1198,11 +1439,6 @@ static inline int xeno_vh_sample_certified(const XenoVHIndex *idx, const float *
 
             if (!use_fallback) {
                 if (pg_ub[pid] + 1e-9 < my_tau) continue;
-                double box_p = xeno_vh_box_ub(&idx->pg_meta[pid],
-                                              idx->pg_lo + (size_t)pid * d_pad,
-                                              idx->pg_hi + (size_t)pid * d_pad,
-                                              &q, d_pad) * inv_t + pg_g[pid];
-                if (box_p + 1e-9 < my_tau) continue;
             }
 
             total_pages_opened++;
@@ -1240,11 +1476,11 @@ static inline int xeno_vh_sample_certified(const XenoVHIndex *idx, const float *
                 xeno_vh_split_block_gumbels(seed, b, len, g_blk[bi], g_row);
 
                 for (uint32_t i = 0; i < len; i++) {
-                    uint32_t r = start + i;
+                    uint32_t tok_id = idx->orig_id[start + i];
                     double s = (double)bl[i] * inv_t + g_row[i];
-                    if (s > my_best_s || (s == my_best_s && r < my_best_id)) {
+                    if (s > my_best_s || (s == my_best_s && tok_id < my_best_id)) {
                         my_best_s = s;
-                        my_best_id = r;
+                        my_best_id = tok_id;
                         if (s > my_tau) my_tau = s;
                     }
                 }
