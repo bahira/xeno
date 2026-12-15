@@ -70,7 +70,8 @@ class ExactKVReplacement:
     def _hook(self, module, args, kwargs, output):
         hidden = kwargs.get("hidden_states", args[0] if args else None)
         pos_emb = kwargs.get("position_embeddings", args[1] if len(args) > 1 else None)
-        cache = kwargs.get("past_key_values")
+        # transformers renamed the cache argument twice: past_key_value -> past_key_values -> cache
+        cache = kwargs.get("cache") or kwargs.get("past_key_values") or kwargs.get("past_key_value")
         if cache is None:
             for a in args:
                 if hasattr(a, "layers") or hasattr(a, "key_cache"):

@@ -168,3 +168,6 @@ jobs:
             tests/test_xeno_inf.py tests/test_notebooks_syntax.py tests/test_xpv4_mcp.py \
             tests/test_vocab_horizon.py tests/test_exact_kv.py tests/test_omarchy_integration.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
+      - name: Demand-chunk .xnt microbench (bit-exact + accounting)
+        if: matrix.python-version == '3.12'
+        run: python benchmarks/bench_xnt_demand_chunks.py --quick
