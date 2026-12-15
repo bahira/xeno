@@ -1,14 +1,105 @@
-# XENO — Bit-Exact Lossless BF16 Compression & Compressed-Domain Compute
+<div align="center">
+
+# XENO
+
+**Bit-Exact Lossless `BF16` Compression & Compressed-Domain Compute in C99 / SIMD / CUDA**
 
 [![CI](https://github.com/bahira/xeno/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno/actions/workflows/ci.yml)
 [![XENO-SPEAR CI](https://github.com/bahira/xeno/actions/workflows/ci-xeno-spear.yml/badge.svg)](https://github.com/bahira/xeno/actions/workflows/ci-xeno-spear.yml)
-[![PyPI](https://img.shields.io/pypi/v/xenocodec.svg)](https://pypi.org/project/xenocodec/)
+[![PPL & ARC](https://github.com/bahira/xeno/actions/workflows/ppl.yml/badge.svg)](https://github.com/bahira/xeno/actions/workflows/ppl.yml)
+[![Lean 4 Proofs](https://github.com/bahira/xeno/actions/workflows/lean.yml/badge.svg)](https://github.com/bahira/xeno/actions/workflows/lean.yml)
+[![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Hub-1f6feb?logo=github)](https://bahira.github.io/xeno/)
+[![PyPI](https://img.shields.io/pypi/v/xenocodec?color=3fb950&label=PyPI%20xenocodec)](https://pypi.org/project/xenocodec/)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25122211.svg)](https://doi.org/10.5281/zenodo.25122211)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-sm__75%2B%20T4-76b900?logo=nvidia&logoColor=white)](core/cuda/README.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
-Canonical repository: **`https://github.com/bahira/xeno`** (successor to `bahira/xeno-2765`) · Interactive hub & proof ledger: **[`https://bahira.github.io/xeno/`](https://bahira.github.io/xeno/)**
+**[Interactive Hub (`bahira.github.io/xeno`)](https://bahira.github.io/xeno/)** · **[Quickstart](#quickstart)** · **[Showcase](#live-demo--xpv4-benchmark)** · **[Verified Results](#measured--verified-results)** · **[Architecture](#architecture--components)** · **[Honest Limits](#scope-compatibility--honest-limits)**
 
-XENO is a lossless `BF16` codec and compressed-domain compute toolkit written in C99 with `AVX2`/`AVX-512` and standalone `CUDA` (`sm_75+`) paths. It stores and streams `BF16` tensors bit-exactly (`memcmp == 0`) while exposing compressed layouts directly to inference, retrieval, and exact-arithmetic kernels.
+Canonical repository: **`https://github.com/bahira/xeno`** *(successor to `bahira/xeno-2765`)*
+
+<br/>
+
+<img src="docs/dashboard.svg" alt="XENO Verified Telemetry Dashboard" width="900"/>
+
+</div>
+
+XENO is a lossless `BF16` codec and compressed-domain compute toolkit written in C99 with `AVX2`/`AVX-512` and standalone `CUDA` (`sm_75+`) paths. Every compressed tensor round-trips bit-for-bit identically (`memcmp == 0`), while compressed representations stay directly queryable for exact Top-K retrieval (`XPv4`), out-of-core memory mapping (`XPv4Mmap`), formal Lean 4 verification, and shard-streamed inference (`attach_xnt_model`).
+
+---
+
+## Quickstart
+
+### 1. Install PyPI Codec (`xenocodec`)
+
+```bash
+pip install xenocodec
+# Optional PyTorch bindings for XenoInfLinear & attach_xnt_model:
+pip install "xenocodec[torch]"
+```
+
+```python
+import numpy as np, xeno_py
+
+# Lossless BF16 round-trip (memcmp == 0 on uint16 BF16 bits)
+w_bf16 = np.random.randn(65536).astype(np.float32).view(np.float32)
+xeno_py.save("weights.xn16", w_bf16)
+restored = xeno_py.load("weights.xn16")
+
+# Out-of-core exact Top-K over 4 KiB-paged .xpv4 + 4-row unrolled INT8 pre-filter
+with xeno_py.XPv4Mmap.build(vectors, "index.xpv4") as idx:
+    ids, scores = idx.search(query, k=10, prefilter="auto")  # 0 misses vs brute force
+```
+
+### 2. Multi-Shard MoE Streaming (`attach_xnt_model`)
+
+```python
+from qwen4_xnt import attach_xnt_model
+
+# Keep hot modules dense while packing cold MoE expert layers in Mode 0x07 RAM (71.71% density)
+attach_xnt_model(model, shard_paths, hot_modules=("lm_head", "embed_tokens"), exact_check=True)
+```
+
+### 3. Local Reproducibility & Verification
+
+```bash
+bash bench_repro.sh                                    # 3 XPv4 pruning benches + Python codec check
+python benchmarks/bench_xpv4_int8_mmap_repro.py        # INT8 pre-filter + 1M/2M XPv4Mmap verification
+python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tests
+```
+
+> **Note on `bench_repro.sh`:** It compiles and runs three XPv4 pruning benchmarks and one Python codec round-trip test without downloading the 33-shard `Qwen4-35B-A3B` checkpoint. To audit all Hugging Face shards sequentially with ~3 GB peak disk, run `python scripts/verify_all_shards.py` against [`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO).
+
+---
+
+## Live Demo & XPv4 Benchmark
+
+<div align="center">
+
+<img src="docs/readme-demo.gif" alt="XENO INT8 Prefilter and Out-of-Core Mmap Live Terminal Run" width="760"/>
+
+<br/><br/>
+
+<img src="docs/xpv4_showcase.png" alt="XPv4 Exact Retrieval Speedup, Out-of-Core RAM, and BF16 Perplexity Parity" width="840"/>
+
+</div>
+
+---
+
+## Measured & Verified Results
+
+| Benchmark / Suite | Measured Result | Verification & Source |
+| :--- | :--- | :--- |
+| **`Qwen4-35B-A3B` (MoE, 33 shards)** | `113.65 GB` → `75.38 GB` (**`66.32%`** storage, zero quality drift) | Per-tensor `SHA-256` + `memcmp == 0` across `33/33` shards ([`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO)) |
+| **`Qwen2.5-0.5B` (`BF16`, dense)** | **`66.40%`** disk (`942 → 626 MiB`), **`72.54%`** live RAM | `290/290` tensors verified `memcmp == 0` |
+| **`Qwen2.5-0.5B-Instruct` PPL vs GGUF** | XENO sidecar `663 MB` with **PPL = `fp16` (`14.4849 ± 0.419`)** · `ARC-Easy` `72/100` vs `q4_k_m` `15.00` (`491 MB`) / `q2_k` `16.52` (`415 MB`, `67/100`) | [RESULTS_LLAMACPP_VS_XENO.md](benchmarks/RESULTS_LLAMACPP_VS_XENO.md) ([`ppl.yml` #49299917132](https://github.com/bahira/xeno/actions/runs/49299917132)) |
+| **XPv4 `INT8` Pre-Filter & `XPv4Mmap`** | Clustered `262K` (`D=64`): `0.827 ms` locally (`0.19 ms/q`, **`107.6×`** on CI `AVX-512`) · Diffuse `1M`: **`2.09×`** (`AVX2`) & **`4.34×`** (`macos-scalar`) · Mmap `1M/2M`: **`314×`** RAM cut (`0.88`/`1.75 MiB`), **`0`** recall misses | [RESULTS_XPV4_INT8_MMAP.md](benchmarks/RESULTS_XPV4_INT8_MMAP.md) ([`CI` #49556611856](https://github.com/bahira/xeno/actions/runs/49556611856)) |
+| **Multi-Shard `attach_xnt_model`** | **`71.71%`** live linear RAM (`Mode 0x07`), `hot_modules` dense, `0` SHA-256 mismatches | `tests/test_xeno_inf.py` (`exact_check=True`) |
+| **`llama.cpp` `ggml-cpu` Hook (`BF16 v4`)** | **`713.66 MiB`** (`75.75%`), `169/169 PASS`, `pp512` `96.86 tok/s` (`0.97×` parity vs `99.97`), `tg128` `5.27` vs `12.86 tok/s` (`0.41×`) | [integrations/llama.cpp/README.md](integrations/llama.cpp/README.md) |
+| **C99 Core & Python CI** | **`8/8`** `ci.yml` (`asan-ubsan` `4/4` incl. `xpv4_mmap_parity` `0.02s`, `macos-scalar`, Py `3.10–3.12`) + **`5/5`** `ci-xeno-spear.yml` (`ctest` + `71` local Python tests) | [`ci.yml` #49557368781](https://github.com/bahira/xeno/actions/runs/49557368781) · [`spear` #49557368710](https://github.com/bahira/xeno/actions/runs/49557368710) |
+| **Formal Proofs (`proofs/AegisV10.lean`)** | Decoder invariants (slack, AABB-L2, obstacle, nulling, `1T==8T` fold, Mersenne `2^61-1`, 48-bit `rANS` reciprocal division) type-check | [`lean.yml` #49173785450](https://github.com/bahira/xeno/actions/runs/49173785450), Lean `v4.36.0` |
+| **Standalone CUDA (`sm_75` Tesla T4)** | Top7 GEMV `0.209 ms` (`320.38 GB/s`) · Hölder KV `16.48×–19.15×` (`97.50%` pruned, `100%` recall) · Wave3D `55.67×–60.78×` (`0` diffs) · XPv4 `dp4a` `0.908 ms` `B=1` | [core/cuda/README.md](core/cuda/README.md) · [Colab T4 Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
 
 ---
 
@@ -16,69 +107,43 @@ XENO is a lossless `BF16` codec and compressed-domain compute toolkit written in
 
 | Component | Path / Artifact | Role |
 | :--- | :--- | :--- |
-| **C99 / SIMD Core** | `core/`, `CMakeLists.txt` | Lossless `BF16` codecs, `XENO-SIMD v7` (`vpshufb`), `XENO-CPU v6` (`tANS`), and `24` CTest suites (`ASAN`/`UBSAN` audited, incl. `xpv4_mmap_parity`) |
-| **XPv4 Exact Pruning & Mmap** | `core/xeno_xpv4.h`, `core/xeno_xpv4_mmap.h`, `bench_repro.sh` | Dual-bound (`UB_box` / `UB_ball`) pruning, 4-row unrolled `INT8` pre-filter (`2.09x` at 1M), and 4 KiB-paged out-of-core `.xpv4` mmap |
-| **CUDA Kernels** | `core/cuda/` | 6 standalone `sm_75+` kernels validated on Tesla T4 |
-| **`xenocodec` (PyPI)** | `pip install xenocodec` | Published Python distribution for lossless `BF16` storage (`pack_bf16_storage` / `.xnt` container) |
-| **`xeno_py` (In-Repo Bindings)** | `xeno_py/` | In-repo Python/PyTorch extension: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `VectorDB`, `XenoInfLinear`, and streaming `.xnt` loader |
+| **C99 / SIMD Core** | [`core/`](core/), `CMakeLists.txt` | Lossless `BF16` codecs, `XENO-SIMD v7` (`vpshufb`), `XENO-CPU v6` (`tANS`), and `24` CTest suites (`ASAN`/`UBSAN` audited, incl. `xpv4_mmap_parity`) |
+| **XPv4 Exact Pruning & Mmap** | [`core/xeno_xpv4.h`](core/xeno_xpv4.h), [`core/xeno_xpv4_mmap.h`](core/xeno_xpv4_mmap.h) | Dual-bound (`UB_box` / `UB_ball`) exact pruning, 4-row unrolled `INT8` pre-filter (`2.09×` at 1M), and 4 KiB-paged out-of-core `.xpv4` mmap |
+| **CUDA Kernels** | [`core/cuda/`](core/cuda/README.md) | 6 standalone `sm_75+` kernels + [T4 Reproducibility Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
+| **`xenocodec` & `xeno_py`** | [`xeno_py/`](xeno_py/README.md) | PyPI `xenocodec` distribution + in-repo Python/PyTorch bindings: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `VectorDB`, `XenoInfLinear` |
 | **CLI & Model Tools** | `cli/`, `qwen4_xnt.py`, `scripts/` | `.xnt` packer/unpacker, multi-shard `attach_xnt_model` (cold compressed + hot MoE experts), and `SHA-256` shard verification |
+| **`llama.cpp` Hook** | [`integrations/llama.cpp/`](integrations/llama.cpp/README.md) | `ggml_compute_forward_mul_mat` hook packing 2D `BF16` matrices lossless (`75.75%` weight RAM, `96.86 tok/s` `pp512`) |
+| **Docs & Roadmap** | [`docs/`](docs/README.md), [`ROADMAP.md`](ROADMAP.md) | Research audits, acceptance gates, prioritized roadmap, and interactive hub ([`bahira.github.io/xeno`](https://bahira.github.io/xeno/)) |
 
-> **Distribution distinction (`xenocodec` vs `xeno_py`):** `xenocodec` is the published PyPI package for standalone `BF16` packing/unpacking, whereas `xeno_py` is the in-repo native extension providing PyTorch integration and zero-disk `mmap` `.xnt` streaming. See `docs/BUILD.md` for build instructions and dependencies.
-
----
-
-## Measured & Verified Results
-
-| Benchmark / Model | Measured Result | Verification Method |
-| :--- | :--- | :--- |
-| **`Qwen4-35B-A3B` (MoE, 33 shards)** | `113.65 GB` -> `75.38 GB` (`66.32%` storage) | Per-tensor `SHA-256` + `memcmp == 0` across 33/33 shards ([`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO)) |
-| **`Qwen2.5-0.5B` (`BF16`, dense)** | `66.40%` storage (`942 -> 626 MiB`), `72.54%` live RAM | `290/290` tensors verified `memcmp == 0` |
-| **`Qwen2.5-0.5B-Instruct` PPL vs GGUF** | XENO sidecar `663 MB` with **PPL = `fp16` (`14.4849`)** vs `q4_k_m` (`15.00`) / `q2_k` (`16.52`) | [RESULTS_LLAMACPP_VS_XENO.md](benchmarks/RESULTS_LLAMACPP_VS_XENO.md) ([`ppl.yml` CI](https://github.com/bahira/xeno/actions/runs/49299917132)) |
-| **XPv4 `INT8` Pre-Filter & `XPv4Mmap`** | Clustered 262K: `0.827 ms` locally (`0.19 ms/q` / `107.6x` on CI AVX-512) · Diffuse 1M: `2.09x` (x86) & `4.34x` (AppleClang scalar) · Mmap 1M/2M: `314x` RAM cut (`0.88`/`1.75 MiB`), `0` misses | [RESULTS_XPV4_INT8_MMAP.md](benchmarks/RESULTS_XPV4_INT8_MMAP.md) ([`CI` #49556611856](https://github.com/bahira/xeno/actions/runs/49556611856)) |
-| **Multi-Shard `attach_xnt_model`** | `71.71%` live linear RAM (`Mode 0x07`), `hot_modules` dense, `0` SHA-256 mismatches | `tests/test_xeno_inf.py` (`exact_check=True`) |
-| **C99 Core & Python Suites** | `8/8` `ci.yml` jobs (`asan-ubsan` 4/4, `macos-scalar`, Python `3.10–3.12`) + `5/5` `ci-xeno-spear.yml` jobs (`ctest` + `71` local Python tests) | [`ci.yml` #49556611856](https://github.com/bahira/xeno/actions/runs/49556611856) · [`spear` #49556611438](https://github.com/bahira/xeno/actions/runs/49556611438) |
-| **Formal proofs (`proofs/AegisV10.lean`)** | Decoder invariants (slack, AABB-L2, obstacle, nulling, `1T==8T` fold, Mersenne `2^61-1` and 48-bit `rANS` reciprocal division) type-check | [`lean.yml` CI](https://github.com/bahira/xeno/actions/runs/49173785450), Lean v4.36.0 pinned in `proofs/lean-toolchain` |
-
----
-
-## Quickstart & Reproducibility
-
-### 1. Install PyPI Codec
-```bash
-pip install xenocodec
-```
-
-### 2. Run Local Reproducibility Scripts
-```bash
-bash bench_repro.sh
-python benchmarks/bench_xpv4_int8_mmap_repro.py
-```
-**What `bench_repro.sh` actually reproduces:** It compiles and runs **three XPv4 pruning benchmarks** and **one Python codec round-trip test**. It does **not** download or re-benchmark the 33-shard `Qwen4-35B-A3B` checkpoint (use `scripts/verify_all_shards.py` against [`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO) to verify Hugging Face shards sequentially with ~3 GB peak disk).
+> **Distribution note (`xenocodec` vs `xeno_py`):** `xenocodec` (`pip install xenocodec`) is the published PyPI package shipping prebuilt Windows/Linux native libraries for `BF16` packing, `VectorDB`, and `XPv4`; `xeno_py` in this repo adds PyTorch integration (`XenoInfLinear`, `attach_xnt_model`). See [`docs/BUILD.md`](docs/BUILD.md) for source builds.
 
 ---
 
 ## Scope, Compatibility & Honest Limits
 
-- **Lossless vs Lossy:** `BF16` payloads round-trip bit-exactly (`memcmp == 0`). It does not quantize, abliterate, or alter model weights.
-- **Container Compatibility:** `.xnt` (`XNT1`) is XENO's native container and is not directly readable by stock `vLLM`, `SGLang`, or `ExLlamaV3` without streaming via `load_xnt_into_model()` or unpacking back to `.safetensors` (`python qwen4_xnt.py unpack --shards 1-33`).
-- **CPU & GPU Support:** `x86_64` (`AVX2`/`AVX-512`) is the optimized CPU path; `Arm64` runs via a bit-exact scalar fallback (`NEON` not yet implemented, full CTest suite is `x86_64`-only). Standalone `CUDA` kernels (`sm_75+`) were benchmarked on Tesla T4; newer architectures such as `sm_121` are not covered by published runs.
-- **Negative Controls:** Spectral pruning on `lm_head` weights measured at `0.91x` (slower than baseline) and is documented as a negative result.
+- **Lossless `BF16` vs Float32 projection:** Compression on `uint16` BF16 bit-patterns is strictly `memcmp == 0`. Converting a `float32` array via `xeno_py.save()` performs standard round-to-nearest-even `BF16` projection before lossless packing.
+- **Container compatibility:** `.xnt` (`XNT1`) is XENO's native block-indexed container. Stock `vLLM`, `SGLang`, and `ExLlamaV3` require streaming via `load_xnt_into_model()` or unpacking back to `.safetensors` (`python qwen4_xnt.py unpack --shards 1-33`).
+- **CPU & GPU targets:** `x86_64` (`AVX2`/`AVX-512`) is the optimized CPU path; `Arm64` runs via a bit-exact scalar fallback (`NEON` not yet implemented, full CTest suite is `x86_64`-only). CUDA targets (`core/cuda/`) are validated on Tesla T4 (`sm_75`) outside CPU CI; newer architectures (`sm_121`) have no published verification runs yet.
+- **Negative controls & compute trade-offs:**
+  - Spectral pruning on dense `lm_head` weights measured `0.91×` (slower than dense baseline).
+  - Eager `XenoInfLinear` (`71.71%` RAM) trades speed for memory on CPU: `0.24–0.58×` vs `oneDNN`; similarly, `llama.cpp` single-token `tg128` at batch 1 runs `0.41×` (`5.27` vs `12.86 tok/s`).
+  - Never fuse WMMA with compressed decompression at large batch (`B=256` dropped to `0.14×` vs cuBLAS on T4; always unpack to an FP16 scratchpad first).
+  - On the 2026-12-04 T4 control rerun ([`papers/XENO_T4_RERUN_2026-12-04.md`](papers/XENO_T4_RERUN_2026-12-04.md)), eager Top15 dropped `27.44 → 17.9 tok/s` while `Exact=68/68` and `-24.7%` VRAM held.
 
 ---
 
-## Satellite Ecosystem & Support
+## Ecosystem, Support & Citation
 
-- **Canonical Core:** [`bahira/xeno`](https://github.com/bahira/xeno)
-- **AI-Native Compiler (`XL`):** [`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)
-- **Symbolic Kernels & MCP:** [`bahira/superspear`](https://github.com/bahira/superspear)
-- **llama.cpp Integration:** [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp)
-- **Audit CLI:** [`bahira/xeno-audit-cli`](https://github.com/bahira/xeno-audit-cli)
-- **Sponsorship & Engineering Audits:** [Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira)
+| Project | Repository | Role |
+| :--- | :--- | :--- |
+| **Canonical Core** | [`bahira/xeno`](https://github.com/bahira/xeno) | C99/SIMD codec, XPv4 pruning & mmap, PyTorch streaming, Lean proofs |
+| **Compiled Kernels (`XL`)** | [`bahira/xeno-lang`](https://github.com/bahira/xeno-lang) | AI-native domain compiler (`74/77` kernels beat `gcc -O2`) + WebGPU/CUDA |
+| **Dual-Bound Atlas** | [`bahira/xen0`](https://github.com/bahira/xen0) | Interactive dual-bound atlas & verifiable RAG (`167×` / `200×` certs) |
+| **CUDA `.xnt` Decoder** | [`bahira/xnt-gpu`](https://github.com/bahira/xnt-gpu) | Standalone `sm_75` `.xnt` GPU decoder (`3.9×` GPU/CPU bit-exact on T4) |
+| **Symbolic & MCP** | [`bahira/superspear`](https://github.com/bahira/superspear) | Symbolic verification kernels & MCP toolchain |
+| **GGUF Sidecar** | [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp) | Lossless GGUF sidecar (`66.68%` SHA-256 verified) & CLI wrapper |
+| **Fact-Audit CLI** | [`bahira/xeno-audit-cli`](https://github.com/bahira/xeno-audit-cli) | Automated claim & benchmark ledger auditor |
 
-## Reproducible GPU validation
-
-The [Tesla T4 Colab notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) rebuilds the CUDA targets for `sm_75`, runs three standalone correctness/performance probes, and exports raw logs plus a hardware/software manifest. See [ROADMAP.md](ROADMAP.md) for the prioritized top-10 plan, verified implementation status, blockers, and release acceptance gates.
-
-## License & Citation
-
-Released under the [MIT License](LICENSE). If you use XENO in research, cite DOI [`10.5281/zenodo.25122211`](https://doi.org/10.5281/zenodo.25122211).
+- **Reproducible GPU validation:** Run [`papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb`](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) on Google Colab Tesla T4 and inspect [`ROADMAP.md`](ROADMAP.md) for acceptance gates.
+- **Sponsorship & Engineering Audits:** Support development on [Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira).
+- **License & Citation:** Released under the [MIT License](LICENSE). Cite DOI [`10.5281/zenodo.25122211`](https://doi.org/10.5281/zenodo.25122211).

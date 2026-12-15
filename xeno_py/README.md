@@ -1,87 +1,92 @@
-# xeno_py
+<div align="center">
+
+# `xeno_py` / `xenocodec`
+
+**Python & PyTorch Bindings for Lossless `BF16` Storage, Out-of-Core `XPv4Mmap`, and Streamed Inference**
+
+[![PyPI](https://img.shields.io/pypi/v/xenocodec?color=3fb950&label=PyPI%20xenocodec)](https://pypi.org/project/xenocodec/)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-3776ab?logo=python&logoColor=white)](https://pypi.org/project/xenocodec/)
+[![Roundtrip](https://img.shields.io/badge/BF16-memcmp%20%3D%3D%200-3fb950)](#what-it-is-honestly)
+[![CI](https://github.com/bahira/xeno/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
+
+**[XENO Root](../README.md)** · **[Interactive Hub](https://bahira.github.io/xeno/)** · **[XPv4 Benchmarks](../benchmarks/RESULTS_XPV4_INT8_MMAP.md)** · **[Streaming Load](../benchmarks/RESULTS_XNT_STREAM_LOAD.md)**
 
 PyPI distribution: **`xenocodec`** (`pip install xenocodec`, then `import xeno_py`).
 
-Python bindings for the XENO BF16 codec (`core/xeno_cross.h`), plus a small
-compressed tensor container and a vector index.
+</div>
+
+Python bindings for the XENO `BF16` codec (`core/xeno_cross.h`), out-of-core exact Top-K retrieval (`core/xeno_xpv4.h`, `core/xeno_xpv4_mmap.h`), compressed vector indexing (`VectorDB`), and optional PyTorch weight packing (`XenoInfLinear`, `attach_xnt_model`).
+
+---
+
+## Quickstart
+
+### Lossless `BF16` Container
 
 ```python
 import numpy as np, xeno_py
+
 w = np.random.randn(16384 * 4).astype(np.float32)   # any float32 tensor
-xeno_py.save("w.xn16", w)                            # BF16 + XENO, bit-exact
+xeno_py.save("w.xn16", w)                            # BF16 + XENO, bit-exact on BF16
 back = xeno_py.load("w.xn16")                        # float32 (BF16 projection)
 ```
 
-What it is, honestly:
+### Exact `XPv4` Search (`INT8` Pre-Filter & 4 KiB Out-of-Core `XPv4Mmap`)
 
-- `compress_bf16` / `decompress_bf16` are **lossless on the BF16 payload**: the
-  roundtrip is `memcmp == 0` on uint16 BF16 values.
-- `save` / `load` convert float32 to BF16 first (round-to-nearest-even), so a
-  float32 tensor comes back as its BF16 projection, not bit-identical float32.
-  That projection is the only loss, and it is the same bijection the C core uses.
-- Each 16384-weight block picks the smallest of three encodings: **v7** (fixed
-  4-bit exponent codes), **v7e** (the 16-symbol code stream range-coded with a
-  per-block model) or **raw**. Incompressible input can no longer expand.
-- Measured here (2 MiB, best of 3), gaussian weights: **66.17%** vs zlib -9
-  79.46% / lzma 71.76%, close to the 65.38% BF16 Shannon bound (Codex v2.0,
-  section 4.1). v7 alone is 75.13%. Uniform random BF16: 100.05% (v7 alone:
-  216.21%). `proof.png` bytes: 100.05% (v7: 186.09%).
-- Trade-off, measured: the single-stream entropy-coded block decodes at
-  ~0.35 GB/s here (2 threads) versus ~3.8 GB/s for v7, because v7e uses a scalar
-  range coder. **Mode 3** (`XENO_V7E_NS = 4` independent range coders over the same
-  model, `core/xeno_cross.h`) decodes at **~0.70 GB/s (2 threads), i.e. 2.0–2.2×
-  faster**, for **+0.06 pt of ratio** (74.08 % vs 74.02 %): the symbols and
-  frequencies are identical, only 3 extra 4-byte flushes plus a wider header are
-  paid. Old mode-1 files stay readable — it is a new mode, not a new format.
-  `compress_bf16_v7` / `decompress_bf16_v7` keep the fixed format when size
-  matters less than speed.
-- `VectorDB` keeps normalized vectors compressed on disk and materializes them
-  for the search pass. The GEMV-on-compressed path is not wired here yet.
+```python
+from xeno_py import XPv4Index, XPv4Mmap
 
-The package loads a prebuilt `xeno_core.dll` shipped inside `xeno_py/` on
-Windows. On Linux/macOS the wheel **ships `libxeno_core.so`, built at wheel-build
-time** from the bundled header-only `xeno_cross.h` (see `xeno_py/setup.py`), so an
-installed wheel needs no compiler and no PyTorch. If the library is missing, the
-import falls back to compiling the header with gcc on first use (AVX2 + OpenMP on
-x86_64; a portable scalar path on Arm64 such as DGX Spark, slower but bit-identical),
-caching the `.so` next to the package or in the system temp dir; in the
-repo it also falls back to `core/`.
+# In-memory exact dual-bound search (4-row unrolled INT8 pre-filter enabled automatically)
+idx = XPv4Index.build(vectors)
+ids, scores = idx.search(query, k=10, prefilter="auto")
 
-PyTorch is optional: `pip install xenocodec` gives the codec, `VectorDB` and the
-xpv4 index; `XenoInfLinear` / `replace_linear_with_xeno` need
-`pip install xenocodec[torch]` and raise an explicit `ImportError` otherwise
-(previously `import xeno_py` itself failed without torch).
-
-Tests: `python -m pytest tests/ xeno_py/tests -q` (the repo-level
-`conftest.py` puts `xeno_py/` on `sys.path` so both suites run in one session).
-
-Install from the repo: `pip install ./xeno_py` (needs numpy for the tensor API).
-
-Benchmark (bit-exactness is asserted, ratio is compared to zlib -9 and lzma):
-
-```powershell
-python xeno_py/benchmarks/bench.py
+# Out-of-core 4 KiB-paged .xpv4 mmap (314x lower resident RAM at 1M/2M vectors, 0 misses)
+with XPv4Mmap.build(vectors, "vectors.xpv4") as mmap_idx:
+    ids, scores = mmap_idx.search(query, k=10, prefilter="auto")
 ```
 
-## Streaming load (`qwen4_xnt.py`, v0.4.1)
-
-`iter_xnt_tensors` / `load_xnt_into_model` decode a `.xnt` shard **in place**
-into `torch.bfloat16` tensors straight from `memoryview` slices of the mmap
-(one pass, no NumPy staging copy), verify tensors by hashing a `memoryview`
-(no second copy), and let the codec's own OpenMP loop own every core.
-New helpers: `native.decompress_to_uint16`, `native.decompressor()`,
-`decompress_bf16_into()`. Measured numbers and reproduction commands:
-`benchmarks/RESULTS_XNT_STREAM_LOAD.md`.
-
-## Poids compressés en RAM (`XenoInfLinear`)
+### Compressed Weights in RAM (`XenoInfLinear` & Multi-Shard `attach_xnt_model`)
 
 ```python
 from xeno_py import XenoInfLinear, replace_linear_with_xeno
-replace_linear_with_xeno(model, min_features=512)   # nn.Linear -> Mode 0x07 packé
+from qwen4_xnt import attach_xnt_shard, attach_xnt_model
+
+replace_linear_with_xeno(model, min_features=512)   # nn.Linear -> Mode 0x07 packed (71.71% dense RAM)
+
+# Or stream directly from a single/multi-shard .xnt checkpoint without dense peak RAM:
+attach_xnt_model(model, shard_paths, hot_modules=("lm_head", "embed_tokens"), exact_check=True)
 ```
 
-`memcmp == 0` sur les poids (71,71 % de la RAM dense) ; le forward reste
-**équivalent** à `F.linear` (≤ 1–3 ULP, pas bit-identique) et **plus lent** sur
-CPU que oneDNN : `0,24–0,58×`. Chiffres : `benchmarks/RESULTS_XENO_INF_LINEAR.md`.
-Depuis un shard `.xnt`, sans jamais matérialiser les poids denses :
-`from qwen4_xnt import attach_xnt_shard`.
+---
+
+## What It Is, Honestly
+
+| Property / Mode | Measured Reality |
+| :--- | :--- |
+| **`compress_bf16` / `decompress_bf16`** | Strictly **lossless on the `BF16` payload**: round-trip is `memcmp == 0` on `uint16` BF16 bits. |
+| **`save` / `load`** | Converts `float32` → `BF16` first (round-to-nearest-even), returning its `BF16` projection—the same bijection as C core. |
+| **Per-block auto-mode (`16,384` weights)** | Picks smallest of **v7** (fixed 4-bit exponent codes), **v7e** (16-symbol stream range-coded per block), or **raw** (`<= 100.05%`; incompressible data never expands). |
+| **Compression vs baselines (`2 MiB`)** | Gaussian weights: **`66.17%`** vs `zlib -9` `79.46%` / `lzma` `71.76%` (near `65.38%` BF16 Shannon bound, Codex v2.0 §4.1); `v7` alone `75.13%`. Uniform random BF16: `100.05%` (`v7`: `216.21%`). `proof.png`: `100.05%` (`v7`: `186.09%`). |
+| **Mode 1 vs Mode 3 throughput** | Mode 1 single-stream decodes at `~0.35 GB/s` (2 threads) vs `~3.8 GB/s` for `v7`. **Mode 3** (`XENO_V7E_NS = 4`) decodes at **`~0.70 GB/s`** (**`2.0–2.2×`** faster) for `+0.06 pt` (`74.08%` vs `74.02%`) while staying backward-compatible with Mode 1 files. |
+| **`VectorDB`, `XPv4Index`, `XPv4Mmap`** | `VectorDB` stores normalized vectors compressed on disk and materializes them per search pass; **`XPv4Index`** and **`XPv4Mmap`** provide native exact dual-bound pruning with `INT8` pre-filtering (`0` misses vs brute force). |
+| **`XenoInfLinear` trade-off** | `memcmp == 0` on weights (**`71.71%`** dense RAM), forward equivalent to `F.linear` (`<= 1–3 ULP`, not bitwise identical), and slower on CPU than `oneDNN` (`0.24–0.58×`). Numbers in [`benchmarks/RESULTS_XENO_INF_LINEAR.md`](../benchmarks/RESULTS_XENO_INF_LINEAR.md). |
+
+---
+
+## Packaging, Fallbacks & Streaming Load
+
+- **No compiler required for wheels:** Windows ships prebuilt `xeno_core.dll`; Linux/macOS wheels bundle `libxeno_core.so` compiled from header-only `xeno_cross.h` (`xeno_py/setup.py`). On Windows source checkouts, `_dll.py` registers DLL search paths and loads the MinGW/MSVC artifact reliably.
+- **Compiler fallback:** If no prebuilt shared library is found, import falls back to `gcc` (`AVX2` + OpenMP on `x86_64`, portable scalar on `Arm64` such as DGX Spark) and caches in the package or temp directory, or falls back to repo `core/`.
+- **Optional PyTorch:** `pip install xenocodec` provides the codec, `VectorDB`, `XPv4Index`, and `XPv4Mmap`; `pip install "xenocodec[torch]"` enables `XenoInfLinear` / `replace_linear_with_xeno` (explicit `ImportError` without Torch).
+- **Zero-copy `.xnt` streaming (`qwen4_xnt.py`, `v0.4.1`):** `iter_xnt_tensors` and `load_xnt_into_model` decode `.xnt` shards **in place** into `torch.bfloat16` via `mmap` `memoryview` slices (using `native.decompress_to_uint16`, `native.decompressor()`, `decompress_bf16_into()`) and verify `SHA-256` directly over `memoryview`. Numbers in [`benchmarks/RESULTS_XNT_STREAM_LOAD.md`](../benchmarks/RESULTS_XNT_STREAM_LOAD.md).
+
+---
+
+## Build & Verify
+
+```bash
+pip install ./xeno_py                                   # source install (requires numpy)
+python -m pytest tests/ xeno_py/tests -q                # full root + xeno_py test suites
+python xeno_py/benchmarks/bench.py                      # bit-exactness + ratio vs zlib -9 & lzma
+```

@@ -1,33 +1,48 @@
-# XENO-2765 CUDA Kernels (`core/cuda/`)
+<div align="center">
 
-Standalone, auditable CUDA kernel sources extracted verbatim from
-[`papers/notebooks/XENOCLEAN_T4_2026-12-04.ipynb`](../../papers/notebooks/XENOCLEAN_T4_2026-12-04.ipynb)
-(closing the "notebook-only GPU source" gap flagged in [`docs/XENO_PAPERS_GAP_ANALYSIS.md`](../../docs/XENO_PAPERS_GAP_ANALYSIS.md)).
+# XENO CUDA Kernels (`core/cuda/`)
+
+**Standalone, Auditable `sm_75+` CUDA Sources Verified on Tesla T4**
+
+[![CUDA](https://img.shields.io/badge/CUDA-sm__75%2B%20T4-76b900?logo=nvidia&logoColor=white)](#kernels)
+[![Colab T4](https://img.shields.io/badge/Colab-XENO__T4__REPRODUCIBILITY-f9ab00?logo=googlecolab&logoColor=white)](../../papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb)
+[![Audit](https://img.shields.io/badge/Gap%20Closure-Notebook%20Extracted-3fb950)](../../docs/XENO_PAPERS_GAP_ANALYSIS.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
+
+**[XENO Root](../../README.md)** · **[T4 Reproducibility Notebook](../../papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb)** · **[T4 Rerun Audit](../../papers/XENO_T4_RERUN_2026-12-04.md)** · **[Codex v8 XPv4 Audit](../../docs/research/CODEX_V8_XPV4_VERIFICATION.md)**
+
+</div>
+
+Standalone CUDA kernel sources extracted verbatim from [`papers/notebooks/XENOCLEAN_T4_2026-12-04.ipynb`](../../papers/notebooks/XENOCLEAN_T4_2026-12-04.ipynb) (closing the "notebook-only GPU source" gap flagged in [`docs/XENO_PAPERS_GAP_ANALYSIS.md`](../../docs/XENO_PAPERS_GAP_ANALYSIS.md)).
+
+---
 
 ## Kernels
 
 | File | Kernels | Target & Verified T4 (`sm_75`) Numbers |
-|---|---|---|
-| [`xeno_top7_3bit_v2.cu`](xeno_top7_3bit_v2.cu) | `gemv_top7_3bit_v2`, `gemv_bf16_raw_u4` | Warp-coalesced 1024-weight super-tile + 64-bit register `lut64` (`0` spill). T4 rerun: `0.209 ms` (`320.38 GB/s` effective vs `0.685 ms` raw `uint4`). |
-| [`xeno_dp4a_exact.cu`](xeno_dp4a_exact.cu) | `bucket_dp4a_kernel` | Exact 9-bit $\to$ INT8 `__dp4a` split on Turing `sm_75`. Verified on real `Qwen2.5-0.5B down_proj`: `Run1 == Run2` bit-exact, `max|dy| = 6.77e-8..8.18e-8` vs FP64. |
-| [`xeno_qwen_top15.cu`](xeno_qwen_top15.cu) | `gemv_t15_1w`, `gemv_t15_sk`, `embed_t15`, `unpack_t15` | Lossless Top15-4Bit (`−24.7%` VRAM, `68/68` exact tokens) + FP16 scratchpad unpack for hybrid cuBLAS prefill. |
-| [`xeno_holder_kv.cu`](xeno_holder_kv.cu) | `kv_hf`, `kv_bf` | Fused Hölder exponent-envelope KV pruning (`524,288` tokens): `97.50%` pruned, `100%` recall (`2136 == 2136`), `16.48×–19.15×` on T4. |
-| [`xeno_wave3d.cu`](xeno_wave3d.cu) | `wave3d_xeno_step`, `xeno_mark`, `xeno_init`, `verify_3d` | Compressed-space 3D wave PDE (`512^3` = `134.2M` voxels): `98.61%` pruned, `1536 → 24.3 MiB`, `0` diffs (`--fmad=false`), `55.67×–60.78×`. |
-| [`xeno_xpv4_dp4a.cu`](xeno_xpv4_dp4a.cu) | `xpv4_quantize_query_kernel`, `xpv4_dual_ub_dp4a_kernel`, `xpv4_l0_argmax_dp4a_kernel` | Codex v8.0 XPv4 15-bit `__dp4a` dual `min(UB_box, UB_ball)` + branchless `b4` + lock-free 64-bit `atomicMax` `phi(f)` + `extern "C"` ABI for `ctypes.CDLL` (`~1.7 s` build, T4 `D=64`: `0.908 ms` B=1 / `2.105 ms` B=16). |
+| :--- | :--- | :--- |
+| [`xeno_top7_3bit_v2.cu`](xeno_top7_3bit_v2.cu) | `gemv_top7_3bit_v2`, `gemv_bf16_raw_u4` | Warp-coalesced 1024-weight super-tile + 64-bit register `lut64` (`0` spill). T4 rerun: **`0.209 ms`** (**`320.38 GB/s`** effective vs `0.685 ms` raw `uint4`). |
+| [`xeno_dp4a_exact.cu`](xeno_dp4a_exact.cu) | `bucket_dp4a_kernel` | Exact 9-bit → INT8 `__dp4a` split on Turing `sm_75`. Verified on real `Qwen2.5-0.5B down_proj`: `Run1 == Run2` bit-exact, `max|dy| = 6.77e-8..8.18e-8` vs FP64. |
+| [`xeno_qwen_top15.cu`](xeno_qwen_top15.cu) | `gemv_t15_1w`, `gemv_t15_sk`, `embed_t15`, `unpack_t15` | Lossless Top15-4Bit (**`−24.7%` VRAM**, **`68/68` exact tokens**) + FP16 scratchpad unpack for hybrid cuBLAS prefill. |
+| [`xeno_holder_kv.cu`](xeno_holder_kv.cu) | `kv_hf`, `kv_bf` | Fused Hölder exponent-envelope KV pruning (`524,288` tokens): **`97.50%`** pruned, **`100%` recall** (`2136 == 2136`), **`16.48×–19.15×`** on T4. |
+| [`xeno_wave3d.cu`](xeno_wave3d.cu) | `wave3d_xeno_step`, `xeno_mark`, `xeno_init`, `verify_3d` | Compressed-space 3D wave PDE (`512^3 = 134.2M` voxels): **`98.61%`** pruned, `1536 → 24.3 MiB`, **`0` diffs** (`--fmad=false`), **`55.67×–60.78×`**. |
+| [`xeno_xpv4_dp4a.cu`](xeno_xpv4_dp4a.cu) | `xpv4_quantize_query_kernel`, `xpv4_dual_ub_dp4a_kernel`, `xpv4_l0_argmax_dp4a_kernel` | Codex v8.0 XPv4 15-bit `__dp4a` dual `min(UB_box, UB_ball)` + branchless `b4` + lock-free 64-bit `atomicMax` `phi(f)` + `extern "C"` ABI for `ctypes.CDLL` (`~1.7 s` build, T4 `D=64`: **`0.908 ms`** `B=1` / **`2.105 ms`** `B=16`). |
 
-## Reproducible Colab T4 run
+---
 
-Open [`papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb`](../../papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) in Google Colab, select a Tesla T4, and run all cells. It rebuilds the checked-in CUDA targets for `sm_75`, executes Top7 GEMV, Hölder KV pruning, and Wave3D, checks runtime assertions, and exports raw logs plus a hardware/software manifest. Fresh notebook outputs—not historical README figures—are the acceptance evidence.
+## Reproducible Colab T4 Run & Local Build
 
-## Build (requires CUDA Toolkit / `nvcc`)
+Open [`papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb`](../../papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) in Google Colab, select a Tesla T4 runtime, and run all cells. It rebuilds the checked-in CUDA targets for `sm_75`, executes Top7 GEMV, Hölder KV pruning, and Wave3D, checks runtime assertions, and exports raw logs plus a hardware/software manifest. Fresh notebook outputs—not historical README figures—are the acceptance evidence.
 
 ```bash
 cd core/cuda
 make ARCH=sm_75   # Tesla T4 (use sm_86/sm_89/sm_90 for Ampere/Ada/Hopper)
 ```
 
+---
+
 ## Honest Caveats
 
 - These files are **not built in CPU-only CI** (no NVIDIA GPU on GitHub Actions CPU runners).
 - In the 2026-12-04 T4 control rerun ([`papers/XENO_T4_RERUN_2026-12-04.md`](../../papers/XENO_T4_RERUN_2026-12-04.md)), eager Top15-4Bit inference dropped from `27.44` to `17.9 tok/s` (`−35%`) while `Exact=68/68` and `−24.7%` VRAM reproduced identically; root cause remains open.
-- Never fuse WMMA with on-the-fly decompression at large batch (`B=256` collapsed to `0.14×` vs cuBLAS); always unpack via `unpack_t15` into an FP16 scratchpad + cuBLAS.
+- Never fuse WMMA with on-the-fly decompression at large batch (`B=256` collapsed to **`0.14×`** vs cuBLAS); always unpack via `unpack_t15` into an FP16 scratchpad + cuBLAS.

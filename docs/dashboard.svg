@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" role="img" aria-label="XENO verified benchmark dashboard">
+  <defs>
+    <linearGradient id="topacc" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="0.5" stop-color="#3fb950"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="558" rx="14" fill="#0d1117" stroke="#30363d"/>
+  <rect x="1" y="1" width="958" height="5" rx="3" fill="url(#topacc)"/>
+
+  <text x="40" y="52" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#e6edf3">XENO &times; SuperSpear &mdash; Verified Lossless BF16 &amp; Exact Pruning</text>
+  <text x="40" y="78" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">C99 / AVX2 / AVX-512 / CUDA sm_75+ &middot; memcmp == 0 everywhere &middot; Ubuntu GCC/Clang, Windows MinGW64, ASAN/UBSAN, macOS scalar, Lean 4</text>
+
+  <!-- Row 1 KPI cards -->
+  <rect x="40" y="100" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="56" y="142" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#3fb950">66.32%</text>
+  <text x="56" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Qwen4-35B storage (33/33 HF)</text>
+
+  <rect x="262" y="100" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="278" y="142" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#58a6ff">0 drift</text>
+  <text x="278" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">PPL = fp16 (14.4849) vs GGUF</text>
+
+  <rect x="484" y="100" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="500" y="142" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#22d3ee">71.71%</text>
+  <text x="500" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Mode 0x07 live RAM (XNT)</text>
+
+  <rect x="706" y="100" width="214" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="722" y="142" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#d29922">314x</text>
+  <text x="722" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">XPv4Mmap RAM cut (1M / 2M)</text>
+
+  <!-- Row 2 KPI cards -->
+  <rect x="40" y="186" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="56" y="228" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#58a6ff">285.6x</text>
+  <text x="56" y="248" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">XPv4 clustered 262K (0 misses)</text>
+
+  <rect x="262" y="186" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="278" y="228" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#3fb950">2.09x / 4.34x</text>
+  <text x="278" y="248" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">1M INT8 (x86 / AppleClang)</text>
+
+  <rect x="484" y="186" width="210" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="500" y="228" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#a78bfa">Lean 4</text>
+  <text x="500" y="248" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">AegisV10.lean invariants CI</text>
+
+  <rect x="706" y="186" width="214" height="74" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="722" y="228" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#3fb950">24 / 24</text>
+  <text x="722" y="248" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">CTest + 71 local Python tests</text>
+
+  <!-- Bar chart header -->
+  <text x="40" y="294" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#e6edf3">Lossless BF16 Compression Size (% of raw 988.1 MB Qwen2.5-0.5B weights, lower is better)</text>
+
+  <text x="270" y="328" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9">XENO tANS-11 (storage)</text>
+  <rect x="284" y="316" width="332" height="16" rx="4" fill="#3fb950"/>
+  <text x="626" y="328" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#3fb950">66.40% (memcmp == 0)</text>
+
+  <text x="270" y="356" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9">lzma -9 (baseline)</text>
+  <rect x="284" y="344" width="354" height="16" rx="4" fill="#58a6ff"/>
+  <text x="648" y="356" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">70.85%</text>
+
+  <text x="270" y="384" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9">XENO Mode 0x07 (live RAM)</text>
+  <rect x="284" y="372" width="359" height="16" rx="4" fill="#22d3ee"/>
+  <text x="653" y="384" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#22d3ee">71.71% (XenoInfLinear)</text>
+
+  <text x="270" y="412" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9">zstd -19 (baseline)</text>
+  <rect x="284" y="400" width="386" height="16" rx="4" fill="#8b949e"/>
+  <text x="680" y="412" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">77.24%</text>
+
+  <text x="270" y="440" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9">zlib -9 (baseline)</text>
+  <rect x="284" y="428" width="397" height="16" rx="4" fill="#6e7681"/>
+  <text x="691" y="440" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">79.33%</text>
+
+  <text x="270" y="468" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9">Raw BF16 (uncompressed)</text>
+  <rect x="284" y="456" width="500" height="16" rx="4" fill="#30363d"/>
+  <text x="794" y="468" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#8b949e">100.00%</text>
+
+  <text x="40" y="512" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Provenance: RESULTS_HEAD_TO_HEAD.md · RESULTS_LLAMACPP_VS_XENO.md · RESULTS_XPV4_INT8_MMAP.md</text>
+  <text x="40" y="532" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Green CI: CI #49557368781 (8/8) · XENO-SPEAR #49557368710 (5/5) · PPL #49299917132 · Lean #49173785450</text>
+</svg>
