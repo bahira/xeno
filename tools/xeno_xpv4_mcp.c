@@ -678,6 +678,85 @@ static int arg_get_i64(const JsonVal *args, const char *key, int64_t *out, int *
     return 0;
 }
 
+static int arg_get_ortho_seed(
+    const JsonVal *args,
+    uint64_t *out_seed,
+    int *err_code,
+    char *err_buf,
+    size_t err_cap)
+{
+    int64_t seed_i64 = 0;
+    int has_seed = 0;
+    if (arg_get_i64(args, "ortho_seed", &seed_i64, &has_seed) != 0 ||
+        (has_seed && seed_i64 < 0)) {
+        *err_code = -32602;
+        snprintf(err_buf, err_cap, "optional parameter 'ortho_seed' must be a non-negative integer");
+        return -1;
+    }
+    *out_seed = has_seed ? (uint64_t)seed_i64 : 0ULL;
+    return 0;
+}
+
+/* ============================================================================
+ * Secret Orthogonal Walsh-Hadamard + Rademacher Sign Transform
+ * ============================================================================ */
+
+static uint32_t next_pow2_u32(uint32_t x) {
+    if (x <= 1u) return 1u;
+    uint32_t p = 1u;
+    while (p < x) {
+        if (p > UINT32_MAX / 2u) return 0u;
+        p <<= 1u;
+    }
+    return p;
+}
+
+static uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static int fwht_orthogonal_transform(
+    const float *src,
+    float *dst,
+    uint32_t src_dim,
+    uint32_t d_rot,
+    uint64_t ortho_seed)
+{
+    if (!src || !dst || ortho_seed == 0ULL ||
+        src_dim == 0u || src_dim > d_rot ||
+        d_rot == 0u || d_rot > XENO_XPV4_MAX_D ||
+        (d_rot & (d_rot - 1u)) != 0u) {
+        return -1;
+    }
+
+    double buf[XENO_XPV4_MAX_D];
+    uint64_t rng_state = ortho_seed;
+    for (uint32_t j = 0u; j < d_rot; j++) {
+        double sign = (splitmix64_next(&rng_state) & 1ULL) ? -1.0 : 1.0;
+        buf[j] = (j < src_dim) ? ((double)src[j] * sign) : 0.0;
+    }
+
+    for (uint32_t len = 1u; len < d_rot; len <<= 1u) {
+        for (uint32_t i = 0u; i < d_rot; i += (len << 1u)) {
+            for (uint32_t j = 0u; j < len; j++) {
+                double u = buf[i + j];
+                double v = buf[i + j + len];
+                buf[i + j] = u + v;
+                buf[i + j + len] = u - v;
+            }
+        }
+    }
+
+    double inv_sqrt_d = 1.0 / sqrt((double)d_rot);
+    for (uint32_t j = 0u; j < d_rot; j++) {
+        dst[j] = (float)(buf[j] * inv_sqrt_d);
+    }
+    return 0;
+}
+
 /* ============================================================================
  * MCP Tool Handlers
  * ============================================================================ */
@@ -727,8 +806,24 @@ static int tool_xpv4_build_mmap(
         build_i8 = vi8->u.bval;
     }
 
+    uint64_t ortho_seed = 0ULL;
+    if (arg_get_ortho_seed(args, &ortho_seed, err_code, err_buf, err_cap) != 0) {
+        return -1;
+    }
+
     uint32_t rows = (uint32_t)rows_i64;
     uint32_t dim = (uint32_t)dim_i64;
+    uint32_t build_dim = dim;
+
+    if (ortho_seed != 0ULL) {
+        uint32_t d_rot = next_pow2_u32(dim);
+        if (d_rot == 0u || d_rot > XENO_XPV4_MAX_D) {
+            *err_code = -32602;
+            snprintf(err_buf, err_cap, "next_pow2(dim=%u) exceeds max dim (%u) for ortho_seed", dim, XENO_XPV4_MAX_D);
+            return -1;
+        }
+        build_dim = d_rot;
+    }
 
     uint64_t n_floats = (uint64_t)rows * (uint64_t)dim;
     if (n_floats > (uint64_t)SIZE_MAX / sizeof(float)) {
@@ -772,8 +867,51 @@ static int tool_xpv4_build_mmap(
     }
     fclose(fp);
 
+    if (ortho_seed != 0ULL) {
+        if (build_dim == dim) {
+            for (uint32_t r = 0u; r < rows; r++) {
+                float *row = keys + (size_t)r * (size_t)dim;
+                if (fwht_orthogonal_transform(row, row, dim, build_dim, ortho_seed) != 0) {
+                    free(keys);
+                    *err_code = -32000;
+                    snprintf(err_buf, err_cap, "fwht_orthogonal_transform failed");
+                    return -1;
+                }
+            }
+        } else {
+            uint64_t rot_floats = (uint64_t)rows * (uint64_t)build_dim;
+            if (rot_floats > (uint64_t)SIZE_MAX / sizeof(float)) {
+                free(keys);
+                *err_code = -32602;
+                snprintf(err_buf, err_cap, "rows * ortho_dim overflows host address space");
+                return -1;
+            }
+            size_t rot_bytes = (size_t)(rot_floats * sizeof(float));
+            float *rot_keys = (float *)malloc(rot_bytes);
+            if (!rot_keys) {
+                free(keys);
+                *err_code = -32000;
+                snprintf(err_buf, err_cap, "out of memory allocating %zu bytes for rotated keys", rot_bytes);
+                return -1;
+            }
+            for (uint32_t r = 0u; r < rows; r++) {
+                const float *src_row = keys + (size_t)r * (size_t)dim;
+                float *dst_row = rot_keys + (size_t)r * (size_t)build_dim;
+                if (fwht_orthogonal_transform(src_row, dst_row, dim, build_dim, ortho_seed) != 0) {
+                    free(rot_keys);
+                    free(keys);
+                    *err_code = -32000;
+                    snprintf(err_buf, err_cap, "fwht_orthogonal_transform failed");
+                    return -1;
+                }
+            }
+            free(keys);
+            keys = rot_keys;
+        }
+    }
+
     XenoXPv4Index idx;
-    if (xeno_xpv4_build(&idx, keys, rows, dim) != 0) {
+    if (xeno_xpv4_build(&idx, keys, rows, build_dim) != 0) {
         free(keys);
         *err_code = -32000;
         snprintf(err_buf, err_cap, "xeno_xpv4_build failed");
@@ -815,11 +953,18 @@ static int tool_xpv4_build_mmap(
         sb_appendf(
             out_json,
             ",\"rows\":%u,\"dim\":%u,\"d_pad\":%u,\"n_pages\":%u,\"n_chunks\":%u,"
-            "\"page_bytes\":%llu,\"file_bytes\":%llu,\"has_i8\":%s}",
+            "\"page_bytes\":%llu,\"file_bytes\":%llu,\"has_i8\":%s",
             out_n, out_d, out_d_pad, out_pages, out_chunks,
             (unsigned long long)XENO_XPV4_MMAP_PAGE,
             (unsigned long long)out_file_bytes,
-            out_has_i8 ? "true" : "false") != 0) {
+            out_has_i8 ? "true" : "false") != 0 ||
+        (ortho_seed != 0ULL &&
+         sb_appendf(
+             out_json,
+             ",\"ortho_seed\":%llu,\"ortho_dim\":%u",
+             (unsigned long long)ortho_seed,
+             build_dim) != 0) ||
+        sb_append_ch(out_json, '}') != 0) {
         *err_code = -32000;
         snprintf(err_buf, err_cap, "out of memory formatting build response");
         return -1;
@@ -906,6 +1051,11 @@ static int tool_xpv4_search_mmap(
         score_scale = (float)vs->u.num.dval;
     }
 
+    uint64_t ortho_seed = 0ULL;
+    if (arg_get_ortho_seed(args, &ortho_seed, err_code, err_buf, err_cap) != 0) {
+        return -1;
+    }
+
     XenoXPv4Mmap mm;
     if (xeno_xpv4_mmap_open(&mm, index_path) != 0) {
         *err_code = -32000;
@@ -913,12 +1063,34 @@ static int tool_xpv4_search_mmap(
         return -1;
     }
 
-    if (mm.view.d != q_len) {
-        uint32_t expected_d = mm.view.d;
-        xeno_xpv4_mmap_close(&mm);
-        *err_code = -32602;
-        snprintf(err_buf, err_cap, "query length (%u) does not match index dim (%u)", q_len, expected_d);
-        return -1;
+    if (ortho_seed == 0ULL) {
+        if (mm.view.d != q_len) {
+            uint32_t expected_d = mm.view.d;
+            xeno_xpv4_mmap_close(&mm);
+            *err_code = -32602;
+            snprintf(err_buf, err_cap, "query length (%u) does not match index dim (%u)", q_len, expected_d);
+            return -1;
+        }
+    } else {
+        uint32_t d_rot = mm.view.d;
+        if (d_rot == 0u || d_rot > XENO_XPV4_MAX_D || (d_rot & (d_rot - 1u)) != 0u) {
+            xeno_xpv4_mmap_close(&mm);
+            *err_code = -32602;
+            snprintf(err_buf, err_cap, "index dim (%u) must be a power of 2 <= %u when ortho_seed is nonzero", d_rot, XENO_XPV4_MAX_D);
+            return -1;
+        }
+        if (q_len > d_rot) {
+            xeno_xpv4_mmap_close(&mm);
+            *err_code = -32602;
+            snprintf(err_buf, err_cap, "query length (%u) exceeds rotated index dim (%u)", q_len, d_rot);
+            return -1;
+        }
+        if (fwht_orthogonal_transform(query, query, q_len, d_rot, ortho_seed) != 0) {
+            xeno_xpv4_mmap_close(&mm);
+            *err_code = -32000;
+            snprintf(err_buf, err_cap, "fwht_orthogonal_transform failed on query");
+            return -1;
+        }
     }
 
     int k_eff = ((uint64_t)k_i64 > (uint64_t)mm.view.n) ? (int)mm.view.n : (int)k_i64;
@@ -982,13 +1154,20 @@ static int tool_xpv4_search_mmap(
             out_json,
             "],\"k\":%d,\"n\":%u,\"d\":%u,\"prefilter_used\":%s,"
             "\"stats\":{\"pages_total\":%llu,\"pages_opened\":%llu,"
-            "\"chunks_total\":%llu,\"chunks_opened\":%llu,\"vecs_evaluated\":%llu}}",
+            "\"chunks_total\":%llu,\"chunks_opened\":%llu,\"vecs_evaluated\":%llu}",
             got, n_vecs, dim, use_i8 ? "true" : "false",
             (unsigned long long)st.pages_total,
             (unsigned long long)st.pages_opened,
             (unsigned long long)st.chunks_total,
             (unsigned long long)st.chunks_opened,
             (unsigned long long)st.vecs_evaluated) != 0) {
+        ok = -1;
+    }
+    if (ok == 0 && ortho_seed != 0ULL &&
+        sb_appendf(out_json, ",\"ortho_seed\":%llu", (unsigned long long)ortho_seed) != 0) {
+        ok = -1;
+    }
+    if (ok == 0 && sb_append_ch(out_json, '}') != 0) {
         ok = -1;
     }
 
@@ -1178,7 +1357,8 @@ static const char *k_tools_list_json =
             "\"rows\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of vectors (rows)\"},"
             "\"dim\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"description\":\"Vector dimension (1..512)\"},"
             "\"pages\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Optional page budget or super-page hint\"},"
-            "\"i8\":{\"type\":\"boolean\",\"description\":\"Optional: persist INT8 prefilter tier (default true)\"}"
+            "\"i8\":{\"type\":\"boolean\",\"description\":\"Optional: persist INT8 prefilter tier (default true)\"},"
+            "\"ortho_seed\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional: non-negative seed for Secret Orthogonal Walsh-Hadamard transform (0 = disabled)\"}"
           "},"
           "\"required\":[\"input_path\",\"output_path\",\"rows\",\"dim\"]"
         "}"
@@ -1194,7 +1374,8 @@ static const char *k_tools_list_json =
             "\"k\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of top results to return\"},"
             "\"prefilter\":{\"type\":[\"string\",\"boolean\"],\"description\":\"Optional INT8 prefilter ('auto', 'i8', 'off', true, false)\"},"
             "\"gamma\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"Optional metric: 0=IP (default), 1=isometric L2\"},"
-            "\"score_scale\":{\"type\":\"number\",\"description\":\"Optional score multiplier (default 1.0; 0 uses 1/sqrt(dim))\"}"
+            "\"score_scale\":{\"type\":\"number\",\"description\":\"Optional score multiplier (default 1.0; 0 uses 1/sqrt(dim))\"},"
+            "\"ortho_seed\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional: non-negative seed for Secret Orthogonal Walsh-Hadamard query transform (0 = disabled)\"}"
           "},"
           "\"required\":[\"index_path\",\"query\",\"k\"]"
         "}"

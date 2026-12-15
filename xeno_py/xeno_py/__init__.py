@@ -4,6 +4,8 @@ from .v7 import (compress_bf16, decompress_bf16, compress_bf16_v7, decompress_bf
 from .tensors import save, load
 from .vectordb import VectorDB
 from .xpv4 import XPv4Index, XPv4Mmap
+from .vocab_horizon import VocabHorizon, XenoVHStats
+from .exact_kv import orthogonal_rotate, XPv4PrivateIndex, XenoExactKVHead
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -34,6 +36,11 @@ __all__ = [
     "VectorDB",
     "XPv4Index",
     "XPv4Mmap",
+    "VocabHorizon",
+    "XenoVHStats",
+    "orthogonal_rotate",
+    "XPv4PrivateIndex",
+    "XenoExactKVHead",
     "lib",
     "native",
     "XenoInfLinear",

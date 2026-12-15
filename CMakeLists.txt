@@ -218,6 +218,18 @@ if(XENO_HAS_OPENMP)
 endif()
 add_test(NAME xpv4_mmap_parity COMMAND test_xpv4_mmap)
 
+# libFuzzer / standalone C99 fuzz harness (core/xeno_xpv4_mmap.h + core/xeno_cross.h)
+add_executable(fuzz_xeno
+    tests/fuzz_xeno.c
+)
+target_compile_definitions(fuzz_xeno PRIVATE FUZZ_STANDALONE=1)
+target_include_directories(fuzz_xeno PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(fuzz_xeno PRIVATE xeno_compile_opts)
+if(XENO_HAS_OPENMP)
+    target_link_libraries(fuzz_xeno PRIVATE OpenMP::OpenMP_C)
+endif()
+add_test(NAME xeno_fuzz_standalone COMMAND fuzz_xeno)
+
 add_test(
     NAME v6_mcp_xenocc_bridge
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/codegen/mcp_xenocc_bridge.py"

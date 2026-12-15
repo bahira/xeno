@@ -108,13 +108,14 @@ python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tes
 
 | Component | Path / Artifact | Role |
 | :--- | :--- | :--- |
-| **C99 / SIMD Core** | [`core/`](core/), `CMakeLists.txt` | Lossless `BF16` codecs, `XENO-SIMD v7` (`vpshufb`), `XENO-CPU v6` (`tANS`), and `24` CTest suites (`ASAN`/`UBSAN` audited, incl. `xpv4_mmap_parity`) |
-| **XPv4 Exact Pruning & Mmap** | [`core/xeno_xpv4.h`](core/xeno_xpv4.h), [`core/xeno_xpv4_mmap.h`](core/xeno_xpv4_mmap.h) | Dual-bound (`UB_box` / `UB_ball`) exact pruning, 4-row unrolled `INT8` pre-filter (`2.09×` at 1M), and 4 KiB-paged out-of-core `.xpv4` mmap |
+| **C99 / SIMD Core** | [`core/`](core/), `CMakeLists.txt` | Lossless `BF16` codecs, `XENO-SIMD v7` (`vpshufb`), `XENO-CPU v6` (`tANS`), [`tests/fuzz_xeno.c`](tests/fuzz_xeno.c) (`libFuzzer`/ASan+UBSan), and CTest suites |
+| **XPv4 Exact Pruning & Mmap** | [`core/xeno_xpv4.h`](core/xeno_xpv4.h), [`core/xeno_xpv4_mmap.h`](core/xeno_xpv4_mmap.h) | Dual-bound (`UB_box`/`UB_ball`) exact pruning, `INT8` pre-filter (`2.09×` at 1M), `XPv4Mmap` (`314×` RAM cut), `XenoExactKVHead`, & private FWHT (`XPv4PrivateIndex`) |
+| **Vocabulary Horizon** | [`core/xeno_vocab_horizon.h`](core/xeno_vocab_horizon.h), [`xeno_py/vocab_horizon.py`](xeno_py/xeno_py/vocab_horizon.py) | Certified AVX2 INT8 `argmax`, `topk`, and Top-Down Gumbel-Max sampling (`VocabHorizon`) via [`core/xeno_vocab_horizon_dll.c`](core/xeno_vocab_horizon_dll.c) |
 | **`XENO-OS` VFS & `XL` Bridge** | [`osfs/`](osfs/libxenofs.c), [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | Transparent compressed VFS (`LD_PRELOAD` `PROT_NONE`/`SIGSEGV` lazy memfd + Windows `GetFileAttributesEx`/`CreateFileMapping` IAT) executing compiled `xeno-lang` kernels |
-| **`xeno-xpv4-mcp` (C99 MCP/CLI)** | [`tools/xeno_xpv4_mcp.c`](tools/xeno_xpv4_mcp.c) | Zero-dependency C99 stdio MCP JSON-RPC 2.0 server & CLI (`xpv4_build_mmap`, `xpv4_search_mmap`, `xeno_compress_check`, `--health`) |
+| **`xeno-xpv4-mcp` (C99 MCP/CLI)** | [`tools/xeno_xpv4_mcp.c`](tools/xeno_xpv4_mcp.c) | Zero-dependency C99 stdio MCP JSON-RPC 2.0 server & CLI (`xpv4_build_mmap`, `xpv4_search_mmap` incl. `ortho_seed` FWHT private search, `xeno_compress_check`, `--health`) |
 | **Omarchy Local-AI & Podman** | [`integrations/omarchy/`](integrations/omarchy/README.md), [`bahira/omarchy-xeno`](https://github.com/bahira/omarchy-xeno) | Offline Podman `llama-server` + `XENO-OS` sidecar, `local.json` collector preset, Quickshell bar widget/panel & Arch `PKGBUILD` |
 | **CUDA Kernels** | [`core/cuda/`](core/cuda/README.md) | 6 standalone `sm_75+` kernels + [T4 Reproducibility Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
-| **`xenocodec` & `xeno_py`** | [`xeno_py/`](xeno_py/README.md) | PyPI `xenocodec` distribution + in-repo Python/PyTorch bindings: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `VectorDB`, `XenoInfLinear` |
+| **`xenocodec` & `xeno_py`** | [`xeno_py/`](xeno_py/README.md) | PyPI `xenocodec` distribution + Python/PyTorch bindings: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `XPv4PrivateIndex`, `XenoExactKVHead`, `VocabHorizon`, `VectorDB`, `XenoInfLinear` |
 | **CLI & Model Tools** | `cli/`, `qwen4_xnt.py`, `scripts/` | `.xnt` packer/unpacker, multi-shard `attach_xnt_model` (cold compressed + hot MoE experts), and `SHA-256` shard verification |
 | **`llama.cpp` Hook** | [`integrations/llama.cpp/`](integrations/llama.cpp/README.md) | `ggml_compute_forward_mul_mat` hook packing 2D `BF16` matrices lossless (`75.75%` weight RAM, `96.86 tok/s` `pp512`) |
 | **Docs & Roadmap** | [`docs/`](docs/README.md), [`ROADMAP.md`](ROADMAP.md) | Research audits, acceptance gates, prioritized roadmap, and interactive hub ([`bahira.github.io/xeno`](https://bahira.github.io/xeno/)) |

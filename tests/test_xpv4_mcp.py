@@ -200,6 +200,9 @@ def test_mcp_initialize_and_tools_list(mcp_bin):
         for t in tools:
             assert "description" in t and t["description"]
             assert t["inputSchema"]["type"] == "object"
+        tools_by_name = {t["name"]: t for t in tools}
+        assert "ortho_seed" in tools_by_name["xpv4_build_mmap"]["inputSchema"]["properties"]
+        assert "ortho_seed" in tools_by_name["xpv4_search_mmap"]["inputSchema"]["properties"]
 
 
 def test_mcp_xpv4_build_and_search_mmap_exact(mcp_bin, tmp_path):
@@ -378,3 +381,135 @@ def test_scalar_fallback_build(tmp_path):
         res = sess.call_tool("xeno_compress_check", {"input_path": str(bf16_path), "mode": "auto"})
         assert res["bit_exact"] is True
         assert res["compressed_bytes"] < res["raw_bytes"]
+
+
+@pytest.mark.parametrize("dim,expected_ortho_dim", [(48, 64), (64, 64)])
+def test_mcp_xpv4_ortho_wh_private_exact_search(mcp_bin, tmp_path, dim, expected_ortho_dim):
+    rows = 1025
+    keys, centers = _make_clustered_vectors(rows, dim, n_clusters=16, seed=70 + dim)
+    vec_path = tmp_path / f"vectors_d{dim}.f32"
+    idx_path = tmp_path / f"vectors_d{dim}_ortho.xpv4"
+    keys.tofile(vec_path)
+
+    ortho_seed = 1337
+    wrong_seed = 9999
+    k = 10
+
+    with _McpSession(mcp_bin) as sess:
+        sess.request("initialize")
+        sess.notify("notifications/initialized")
+
+        build_res = sess.call_tool(
+            "xpv4_build_mmap",
+            {
+                "input_path": str(vec_path),
+                "output_path": str(idx_path),
+                "rows": rows,
+                "dim": dim,
+                "ortho_seed": ortho_seed,
+            },
+        )
+        assert build_res["status"] == "ok"
+        assert build_res["rows"] == rows
+        assert build_res["dim"] == expected_ortho_dim
+        assert build_res["ortho_seed"] == ortho_seed
+        assert build_res["ortho_dim"] == expected_ortho_dim
+        assert build_res["has_i8"] is True
+
+        rng = np.random.default_rng(2025 + dim)
+        for gamma in (0, 1):
+            q = (centers[gamma * 5 + 1] + 0.02 * rng.standard_normal(dim)).astype(np.float32)
+            ref_ids, ref_scores = _numpy_topk_bruteforce(keys, q, k, gamma=gamma, score_scale=1.0)
+            ref_set = set(ref_ids.tolist())
+
+            for prefilter in ("i8", "off"):
+                search_res = sess.call_tool(
+                    "xpv4_search_mmap",
+                    {
+                        "index_path": str(idx_path),
+                        "query": q.tolist(),
+                        "k": k,
+                        "prefilter": prefilter,
+                        "gamma": gamma,
+                        "ortho_seed": ortho_seed,
+                    },
+                )
+                assert search_res["ortho_seed"] == ortho_seed
+                assert search_res["d"] == expected_ortho_dim
+                got_ids = np.array(search_res["ids"], dtype=np.uint32)
+                got_scores = np.array(search_res["scores"], dtype=np.float32)
+
+                assert len(got_ids) == k
+                misses = len(ref_set - set(got_ids.tolist()))
+                assert misses == 0, f"dim={dim} gamma={gamma} prefilter={prefilter}: {misses} misses"
+                max_diff = float(np.max(np.abs(got_scores.astype(np.float64) - ref_scores.astype(np.float64))))
+                assert max_diff < 1e-3, f"dim={dim} gamma={gamma} prefilter={prefilter}: max_diff={max_diff}"
+
+            # Privacy decorrelation check: wrong seed (9999) must not match true top-K
+            wrong_seed_res = sess.call_tool(
+                "xpv4_search_mmap",
+                {
+                    "index_path": str(idx_path),
+                    "query": q.tolist(),
+                    "k": k,
+                    "prefilter": "off",
+                    "gamma": gamma,
+                    "ortho_seed": wrong_seed,
+                },
+            )
+            wrong_seed_set = set(wrong_seed_res["ids"])
+            assert wrong_seed_set != ref_set
+            assert len(wrong_seed_set & ref_set) < k // 2
+
+            # Privacy decorrelation check: unrotated query (ortho_seed=0)
+            if dim != expected_ortho_dim:
+                # Raw dim query with ortho_seed=0 fails dimension check (-32602)
+                err_resp = sess.request(
+                    "tools/call",
+                    {
+                        "name": "xpv4_search_mmap",
+                        "arguments": {
+                            "index_path": str(idx_path),
+                            "query": q.tolist(),
+                            "k": k,
+                            "gamma": gamma,
+                            "ortho_seed": 0,
+                        },
+                    },
+                )
+                assert err_resp["error"]["code"] == -32602
+                q_unrotated = np.pad(q, (0, expected_ortho_dim - dim)).tolist()
+            else:
+                q_unrotated = q.tolist()
+
+            zero_seed_res = sess.call_tool(
+                "xpv4_search_mmap",
+                {
+                    "index_path": str(idx_path),
+                    "query": q_unrotated,
+                    "k": k,
+                    "prefilter": "off",
+                    "gamma": gamma,
+                    "ortho_seed": 0,
+                },
+            )
+            assert "ortho_seed" not in zero_seed_res
+            zero_seed_set = set(zero_seed_res["ids"])
+            assert zero_seed_set != ref_set
+            assert len(zero_seed_set & ref_set) < k // 2
+
+        # Negative ortho_seed rejected cleanly (-32602)
+        bad_seed_resp = sess.request(
+            "tools/call",
+            {
+                "name": "xpv4_build_mmap",
+                "arguments": {
+                    "input_path": str(vec_path),
+                    "output_path": str(idx_path),
+                    "rows": rows,
+                    "dim": dim,
+                    "ortho_seed": -1,
+                },
+            },
+        )
+        assert bad_seed_resp["error"]["code"] == -32602

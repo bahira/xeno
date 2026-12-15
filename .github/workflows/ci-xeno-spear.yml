@@ -109,11 +109,12 @@ jobs:
           # 28 python tests, and the runner image does not ship pytest.
           pip install numpy pytest
 
-      - name: Build shared library (libxeno_spear_v3.so) & xeno_py XPv4 (libxeno_xpv4.so)
+      - name: Build shared libraries (libxeno_spear_v3.so, libxeno_xpv4.so, libxeno_vocab_horizon.so)
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DXENO_WARNINGS_AS_ERRORS=ON
           cmake --build build --target xeno_spear_v3 xeno_xpv4_codex --parallel
           gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -Werror -std=c99 -shared -fPIC -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
+          gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -Werror -std=c99 -shared -fPIC -Icore core/xeno_vocab_horizon_dll.c -o core/libxeno_vocab_horizon.so -lm
 
       - name: Pytest full suite (includes .xnt stream + XenoInfLinear tests)
         env:
