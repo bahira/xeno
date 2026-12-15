@@ -20,11 +20,19 @@
 #include <math.h>
 #if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
   #define XENO_HAVE_AVX2 1
+  #define XENO_HAVE_NEON 0
   #include <immintrin.h>
   typedef __m256i xeno_vl_t;
   #define XENO_VL(v, b) _mm256_set1_epi8((char)(b))
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+  #define XENO_HAVE_AVX2 0
+  #define XENO_HAVE_NEON 1
+  #include <arm_neon.h>
+  typedef uint8x16_t xeno_vl_t;
+  #define XENO_VL(v, b) vdupq_n_u8((uint8_t)(b))
 #else
-  #define XENO_HAVE_AVX2 0   /* portable scalar path: Arm64, or XENO_FORCE_SCALAR */
+  #define XENO_HAVE_AVX2 0   /* portable scalar path: 32-bit targets, or XENO_FORCE_SCALAR */
+  #define XENO_HAVE_NEON 0
   typedef uint8_t xeno_vl_t;
   #define XENO_VL(v, b) ((xeno_vl_t)(b))
 #endif
@@ -80,6 +88,45 @@ static inline size_t xeno_v7_enc_blk(const uint16_t *restrict w, uint8_t *restri
         if(__builtin_expect(em!=0,0)){ uint8_t te[32]; _mm256_storeu_si256((__m256i*)te,e32); while(em){ int b=__builtin_ctz(em); ex[ne].idx=(uint16_t)(i+b); ex[ne].exp_val=te[b]; ne++; em&=em-1; } }
         _mm_storeu_si128((__m128i*)(nib+(i>>1)), _mm_or_si128(_mm256_castsi256_si128(cd), _mm_slli_epi16(_mm256_extracti128_si256(cd,1),4)));
     }
+#elif XENO_HAVE_NEON
+    const uint16x8_t m80 = vdupq_n_u16(0x0080), m7f = vdupq_n_u16(0x007F);
+    const uint8x16_t v15 = vdupq_n_u8(15);
+    for (uint32_t i = 0; i < XENO_V7_BLK; i += 32) {
+        uint16x8_t w0 = vld1q_u16(w + i),      w1 = vld1q_u16(w + i + 8);
+        uint16x8_t w2 = vld1q_u16(w + i + 16), w3 = vld1q_u16(w + i + 24);
+        uint8x16_t e_lo = vcombine_u8(vmovn_u16(vshrq_n_u16(w0, 7)), vmovn_u16(vshrq_n_u16(w1, 7)));
+        uint8x16_t e_hi = vcombine_u8(vmovn_u16(vshrq_n_u16(w2, 7)), vmovn_u16(vshrq_n_u16(w3, 7)));
+        uint8x16_t s_lo = vcombine_u8(
+            vmovn_u16(vorrq_u16(vandq_u16(vshrq_n_u16(w0, 8), m80), vandq_u16(w0, m7f))),
+            vmovn_u16(vorrq_u16(vandq_u16(vshrq_n_u16(w1, 8), m80), vandq_u16(w1, m7f))));
+        uint8x16_t s_hi = vcombine_u8(
+            vmovn_u16(vorrq_u16(vandq_u16(vshrq_n_u16(w2, 8), m80), vandq_u16(w2, m7f))),
+            vmovn_u16(vorrq_u16(vandq_u16(vshrq_n_u16(w3, 8), m80), vandq_u16(w3, m7f))));
+        vst1q_u8(sm + i, s_lo);
+        vst1q_u8(sm + i + 16, s_hi);
+
+        uint8x16_t mt_lo = vdupq_n_u8(0), ac_lo = vdupq_n_u8(0);
+        uint8x16_t mt_hi = vdupq_n_u8(0), ac_hi = vdupq_n_u8(0);
+        for (int k = 0; k < 15; k++) {
+            uint8x16_t vk = vdupq_n_u8((uint8_t)k);
+            uint8x16_t eq0 = vceqq_u8(e_lo, vl[k]);
+            uint8x16_t eq1 = vceqq_u8(e_hi, vl[k]);
+            mt_lo = vorrq_u8(mt_lo, eq0); ac_lo = vorrq_u8(ac_lo, vandq_u8(eq0, vk));
+            mt_hi = vorrq_u8(mt_hi, eq1); ac_hi = vorrq_u8(ac_hi, vandq_u8(eq1, vk));
+        }
+        uint8x16_t cd_lo = vorrq_u8(ac_lo, vandq_u8(vmvnq_u8(mt_lo), v15));
+        uint8x16_t cd_hi = vorrq_u8(ac_hi, vandq_u8(vmvnq_u8(mt_hi), v15));
+        vst1q_u8(nib + (i >> 1), vorrq_u8(cd_lo, vshlq_n_u8(cd_hi, 4)));
+
+        if (__builtin_expect(vminvq_u8(vandq_u8(mt_lo, mt_hi)) == 0, 0)) {
+            uint8_t tm[32], te[32];
+            vst1q_u8(tm, mt_lo); vst1q_u8(tm + 16, mt_hi);
+            vst1q_u8(te, e_lo);  vst1q_u8(te + 16, e_hi);
+            for (int b = 0; b < 32; b++) {
+                if (!tm[b]) { ex[ne].idx = (uint16_t)(i + b); ex[ne].exp_val = te[b]; ne++; }
+            }
+        }
+    }
 #else
     (void)vl;
     for(uint32_t i=0;i<XENO_V7_BLK;i+=32){
@@ -104,7 +151,29 @@ static inline size_t xeno_v7_enc_blk(const uint16_t *restrict w, uint8_t *restri
 // non_temporal : >16 MiB (DRAM) -> vmovntdq + prefetcht0 (0 RFO) ; sinon vmovdqu (cache L3).
 static inline void xeno_v7_dec_blk_fast(const uint8_t *restrict in, uint16_t *restrict wo, int non_temporal) {
     const XenoV7Hdr *h=(const XenoV7Hdr*)in; const uint8_t *nib=in+sizeof(XenoV7Hdr), *sm=nib+(XENO_V7_BLK/2);
-#if !XENO_HAVE_AVX2
+#if XENO_HAVE_NEON
+    (void)non_temporal;
+    const uint8x16_t lut = vld1q_u8(h->lut16);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint16x8_t m80 = vdupq_n_u16(0x0080), m7f = vdupq_n_u16(0x007F);
+    for (uint32_t i = 0; i < XENO_V7_BLK; i += 32) {
+        uint8x16_t nb = vld1q_u8(nib + (i >> 1));
+        uint8x16_t e_lo = vqtbl1q_u8(lut, vandq_u8(nb, m0f));
+        uint8x16_t e_hi = vqtbl1q_u8(lut, vshrq_n_u8(nb, 4));
+        uint8x16_t s_lo = vld1q_u8(sm + i);
+        uint8x16_t s_hi = vld1q_u8(sm + i + 16);
+
+        uint16x8_t e0 = vmovl_u8(vget_low_u8(e_lo)),  e1 = vmovl_u8(vget_high_u8(e_lo));
+        uint16x8_t e2 = vmovl_u8(vget_low_u8(e_hi)),  e3 = vmovl_u8(vget_high_u8(e_hi));
+        uint16x8_t s0 = vmovl_u8(vget_low_u8(s_lo)),  s1 = vmovl_u8(vget_high_u8(s_lo));
+        uint16x8_t s2 = vmovl_u8(vget_low_u8(s_hi)),  s3 = vmovl_u8(vget_high_u8(s_hi));
+
+        vst1q_u16(wo + i,      vorrq_u16(vshlq_n_u16(vandq_u16(s0, m80), 8), vorrq_u16(vshlq_n_u16(e0, 7), vandq_u16(s0, m7f))));
+        vst1q_u16(wo + i + 8,  vorrq_u16(vshlq_n_u16(vandq_u16(s1, m80), 8), vorrq_u16(vshlq_n_u16(e1, 7), vandq_u16(s1, m7f))));
+        vst1q_u16(wo + i + 16, vorrq_u16(vshlq_n_u16(vandq_u16(s2, m80), 8), vorrq_u16(vshlq_n_u16(e2, 7), vandq_u16(s2, m7f))));
+        vst1q_u16(wo + i + 24, vorrq_u16(vshlq_n_u16(vandq_u16(s3, m80), 8), vorrq_u16(vshlq_n_u16(e3, 7), vandq_u16(s3, m7f))));
+    }
+#elif !XENO_HAVE_AVX2
     (void)non_temporal;
     for(uint32_t i=0;i<XENO_V7_BLK;i+=32){
         for(int p=0;p<16;p++){

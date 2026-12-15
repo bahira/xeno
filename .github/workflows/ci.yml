@@ -119,22 +119,58 @@ jobs:
           ctest --test-dir build-asan --output-on-failure \
             -R 'xpv4_codex_v8_verification|xpv4_unprecedented_engines|xpv4_topk_i8_exactness|xpv4_mmap_parity|xeno_fuzz_standalone'
 
-  macos-scalar:
+  arm64-neon:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build CMake + ARM64 NEON CTest suite
+        run: |
+          cmake -S . -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DXENO_WARNINGS_AS_ERRORS=ON
+          cmake --build build-arm64 --parallel
+          ctest --test-dir build-arm64 --output-on-failure
+      - name: Build & verify test_neon_parity (-O3 -Werror) + scalar cross-check
+        run: |
+          gcc -O3 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -Icore tests/test_neon_parity.c -o /tmp/test_neon_parity_arm64 -lm
+          /tmp/test_neon_parity_arm64
+          gcc -O3 -ffp-contract=off -DXENO_FORCE_SCALAR=1 -Wall -Wextra -Werror -std=c99 -Icore tests/test_neon_parity.c -o /tmp/test_scalar_parity_arm64 -lm
+          /tmp/test_scalar_parity_arm64
+      - name: Python NEON codec + VocabHorizon tests + xeno_py wheel
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest wheel setuptools build
+          python -m pytest tests/test_vocab_horizon.py xeno_py/tests -v
+          python -m pip wheel --no-deps --no-build-isolation ./xeno_py -w /tmp/wh
+          ls -lh /tmp/wh
+
+  macos-arm64:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Configure (portable scalar path)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build CMake + macOS ARM64 NEON CTest suite (OpenMP off)
         run: |
-          # On arm64 CMakeLists.txt returns early ("Portable mode: skipping the
-          # AVX2-only CMake/CTest suite"), so this step only proves configure
-          # succeeds without -mavx2. XENO_FORCE_SCALAR makes that intent explicit.
-          cmake -S . -B build -DXENO_FORCE_SCALAR=ON
-      - name: Header-only scalar test (test_topk_i8)
+          cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release -DXENO_ENABLE_OPENMP=OFF -DXENO_WARNINGS_AS_ERRORS=ON
+          cmake --build build-macos --parallel
+          ctest --test-dir build-macos --output-on-failure
+      - name: Build & verify test_neon_parity (-O3 -Werror) + scalar fallback
         run: |
-          # The only test that needs no library: it compiles with just -Icore
-          # and exercises the scalar fallback in xeno_xpv4.c (no -mavx2).
-          clang -O2 -std=c99 -Icore tests/test_topk_i8.c -o test_topk_i8 -lm
-          ./test_topk_i8
+          clang -O3 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -Icore tests/test_neon_parity.c -o /tmp/test_neon_parity_macos -lm
+          /tmp/test_neon_parity_macos
+          clang -O3 -ffp-contract=off -DXENO_FORCE_SCALAR=1 -Wall -Wextra -Werror -std=c99 -Icore tests/test_neon_parity.c -o /tmp/test_scalar_parity_macos -lm
+          /tmp/test_scalar_parity_macos
+      - name: Python VocabHorizon + xeno_py + xenocodec macOS arm64 wheel smoke
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest wheel setuptools scikit-build-core build
+          python -m pytest tests/test_vocab_horizon.py -v
+          python -m pip wheel --no-deps --no-build-isolation ./xeno_py -w /tmp/wh_py
+          python -m pip wheel --no-deps --no-build-isolation . -w /tmp/wh_core
+          ls -lh /tmp/wh_py /tmp/wh_core
 
   python:
     runs-on: ubuntu-latest

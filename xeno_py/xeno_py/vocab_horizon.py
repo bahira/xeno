@@ -22,7 +22,14 @@ __all__ = ["VocabHorizon", "XenoVHStats", "load_vocab_horizon_lib"]
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PKG_ROOT = os.path.dirname(_HERE)
 _REPO = os.path.dirname(_PKG_ROOT)
-_LIBNAME = "xeno_vocab_horizon.dll" if sys.platform == "win32" else "libxeno_vocab_horizon.so"
+_LIBNAME = (
+    "xeno_vocab_horizon.dll"
+    if sys.platform == "win32"
+    else ("libxeno_vocab_horizon.dylib" if sys.platform == "darwin" else "libxeno_vocab_horizon.so")
+)
+_ALT_LIBNAMES = (
+    (_LIBNAME, "libxeno_vocab_horizon.so") if sys.platform == "darwin" else (_LIBNAME,)
+)
 _WIN_MINGW_GCC = r"C:\ProgramData\mingw64\mingw64\bin\gcc.exe"
 _LIB_CACHE = None
 
@@ -60,9 +67,10 @@ def _candidates():
         _HERE,
         os.path.join(_REPO, "core"),
     ):
-        p = os.path.join(d, _LIBNAME)
-        if os.path.exists(p):
-            yield p
+        for name in _ALT_LIBNAMES:
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                yield p
 
 
 def _find_compiler():
@@ -90,14 +98,21 @@ def _build():
     cc = _find_compiler()
     arch = platform.machine().lower()
     use_avx2 = arch in ("x86_64", "amd64") and not os.environ.get("XENO_FORCE_SCALAR")
+    use_neon = arch in ("aarch64", "arm64") and not os.environ.get("XENO_FORCE_SCALAR")
 
     flag_sets = []
     if use_avx2:
         flag_sets.append(["-O3", "-mavx2", "-mfma", "-ffp-contract=off"])
+    elif use_neon:
+        flag_sets.append(["-O3", "-ffp-contract=off"])
     flag_sets.append(["-O2", "-ffp-contract=off"])
 
     common_flags = ["-Wall", "-Wextra", "-Werror", "-std=c99", "-shared"]
-    if sys.platform != "win32":
+    if sys.platform == "darwin":
+        common_flags.append("-fPIC")
+        if os.environ.get("XENO_VH_OPENMP", "0") == "1":
+            common_flags.append("-fopenmp")
+    elif sys.platform != "win32":
         common_flags.append("-fPIC")
         if os.environ.get("XENO_VH_OPENMP", "1") == "1":
             common_flags.append("-fopenmp")

@@ -11,20 +11,20 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 option(XENO_BUILD_BENCHMARKS   "Build v3–v6 combos and benchmarks" ON)
-option(XENO_ENABLE_OPENMP      "Enable OpenMP parallel kernels"    ON)
+if(APPLE)
+    option(XENO_ENABLE_OPENMP  "Enable OpenMP parallel kernels"    OFF)
+else()
+    option(XENO_ENABLE_OPENMP  "Enable OpenMP parallel kernels"    ON)
+endif()
 option(XENO_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
-option(XENO_FORCE_SCALAR      "Disable AVX2 and build the portable scalar path" OFF)
+option(XENO_FORCE_SCALAR       "Disable SIMD and build the portable scalar path" OFF)
 set(XENO_ARM64 OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
     set(XENO_ARM64 ON)
 endif()
-if(XENO_ARM64 OR XENO_FORCE_SCALAR)
-    # The CMake/CTest suite is x86-only: its sources use AVX2 intrinsics without
-    # a scalar fallback. The Arm64 path today is the xeno_py codec + .xnt loader,
-    # built by xeno_py's own setup.py.
-    message(STATUS "[XENO] Portable mode: skipping the AVX2-only CMake/CTest suite.")
-    message(STATUS "[XENO] Use the xeno_py codec / .xnt loader; see recipes/dgx-spark/README.md")
-    return()
+set(XENO_X86_SIMD OFF)
+if(NOT XENO_ARM64 AND NOT XENO_FORCE_SCALAR)
+    set(XENO_X86_SIMD ON)
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -40,12 +40,20 @@ endif()
 
 add_library(xeno_compile_opts INTERFACE)
 if(MSVC)
-    target_compile_options(xeno_compile_opts INTERFACE /O2 /arch:AVX2 /W4)
+    if(XENO_X86_SIMD)
+        target_compile_options(xeno_compile_opts INTERFACE /O2 /arch:AVX2 /W4)
+    else()
+        target_compile_options(xeno_compile_opts INTERFACE /O2 /W4)
+    endif()
     if(XENO_WARNINGS_AS_ERRORS)
         target_compile_options(xeno_compile_opts INTERFACE /WX)
     endif()
 else()
-    target_compile_options(xeno_compile_opts INTERFACE -O3 -mavx2 -mfma -Wall -Wextra)
+    if(XENO_X86_SIMD)
+        target_compile_options(xeno_compile_opts INTERFACE -O3 -mavx2 -mfma -Wall -Wextra)
+    else()
+        target_compile_options(xeno_compile_opts INTERFACE -O3 -ffp-contract=off -Wall -Wextra)
+    endif()
     if(NOT XENO_HAS_OPENMP)
         target_compile_options(xeno_compile_opts INTERFACE -Wno-unknown-pragmas)
     endif()
@@ -57,49 +65,53 @@ else()
     endif()
     target_link_libraries(xeno_compile_opts INTERFACE m)
 endif()
+if(XENO_FORCE_SCALAR)
+    target_compile_definitions(xeno_compile_opts INTERFACE XENO_FORCE_SCALAR=1)
+endif()
 
 # =============================================================================
-# 1. XENO-CC <-> SuperSpear Codegen (deterministic AVX2 epilogue emission)
+# 1 & 2. XENO-CC Codegen + xeno_spear_v3 (x86_64 AVX2 path)
 # =============================================================================
+set(XENO_INSTALL_TARGETS xeno_exact xeno_xpv4_codex xeno_vocab_horizon)
 set(SPEAR_LEDGER_JSON    "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/ledger/spear_ledger.json")
 set(SPEAR_CODEGEN_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/codegen/xenocc_spear_codegen.py")
 set(SPEAR_GEN_DIR        "${CMAKE_CURRENT_BINARY_DIR}/generated/include")
 set(SPEAR_GEN_HEADER     "${SPEAR_GEN_DIR}/generated_spear_epilogues.h")
 
-file(MAKE_DIRECTORY "${SPEAR_GEN_DIR}")
+if(XENO_X86_SIMD)
+    file(MAKE_DIRECTORY "${SPEAR_GEN_DIR}")
 
-add_custom_command(
-    OUTPUT "${SPEAR_GEN_HEADER}"
-    COMMAND "${Python3_EXECUTABLE}" "${SPEAR_CODEGEN_SCRIPT}"
-            --ledger "${SPEAR_LEDGER_JSON}"
-            --out    "${SPEAR_GEN_HEADER}"
-    DEPENDS "${SPEAR_LEDGER_JSON}" "${SPEAR_CODEGEN_SCRIPT}"
-    COMMENT "[XENO-CC] Emitting AVX2 SPEAR epilogues from spear_ledger.json"
-    VERBATIM
-)
-add_custom_target(spear_codegen ALL DEPENDS "${SPEAR_GEN_HEADER}")
+    add_custom_command(
+        OUTPUT "${SPEAR_GEN_HEADER}"
+        COMMAND "${Python3_EXECUTABLE}" "${SPEAR_CODEGEN_SCRIPT}"
+                --ledger "${SPEAR_LEDGER_JSON}"
+                --out    "${SPEAR_GEN_HEADER}"
+        DEPENDS "${SPEAR_LEDGER_JSON}" "${SPEAR_CODEGEN_SCRIPT}"
+        COMMENT "[XENO-CC] Emitting AVX2 SPEAR epilogues from spear_ledger.json"
+        VERBATIM
+    )
+    add_custom_target(spear_codegen ALL DEPENDS "${SPEAR_GEN_HEADER}")
 
-# =============================================================================
-# 2. Core Unified Shared Library: xeno_spear_v3 (v3-v0.9 codec + frontier APIs)
-# =============================================================================
-add_library(xeno_spear_v3 SHARED
-    core/bf16/xeno_bf16_v3.c
-    core/bf16/xeno_tans11_storage.c
-    core/bf16/xeno_loopkv_v2.c
-)
-add_dependencies(xeno_spear_v3 spear_codegen)
-target_include_directories(xeno_spear_v3 PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/bf16"
-    "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/include"
-    "${SPEAR_GEN_DIR}"
-)
-target_link_libraries(xeno_spear_v3 PRIVATE xeno_compile_opts)
-if(XENO_HAS_OPENMP)
-    target_link_libraries(xeno_spear_v3 PRIVATE OpenMP::OpenMP_C)
+    add_library(xeno_spear_v3 SHARED
+        core/bf16/xeno_bf16_v3.c
+        core/bf16/xeno_tans11_storage.c
+        core/bf16/xeno_loopkv_v2.c
+    )
+    add_dependencies(xeno_spear_v3 spear_codegen)
+    target_include_directories(xeno_spear_v3 PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/bf16"
+        "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/include"
+        "${SPEAR_GEN_DIR}"
+    )
+    target_link_libraries(xeno_spear_v3 PRIVATE xeno_compile_opts)
+    if(XENO_HAS_OPENMP)
+        target_link_libraries(xeno_spear_v3 PRIVATE OpenMP::OpenMP_C)
+    endif()
+    list(APPEND XENO_INSTALL_TARGETS xeno_spear_v3)
 endif()
 
 # =============================================================================
-# 2B. Wave 3A Verifiable Deterministic Numerics Library: xeno_exact
+# 2B. Wave 3A Verifiable Deterministic Numerics Library: xeno_exact (Portable/NEON/AVX2)
 # =============================================================================
 add_library(xeno_exact SHARED
     core/exact/xeno_exact.c
@@ -113,7 +125,7 @@ if(XENO_HAS_OPENMP)
 endif()
 
 # =============================================================================
-# 2C. XPv4 Exact 1M-Token Retrieval & Codex v8.0 + Unprecedented Scale Engines
+# 2C. XPv4 Exact Retrieval & Codex v8.0 (Portable/NEON/AVX2)
 # =============================================================================
 add_library(xeno_xpv4_codex SHARED
     core/xpv4/xeno_xpv4.c
@@ -124,19 +136,55 @@ target_include_directories(xeno_xpv4_codex PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/bf16"
 )
 target_link_libraries(xeno_xpv4_codex PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(xeno_xpv4_codex PRIVATE -ffp-contract=off)
+endif()
 if(XENO_HAS_OPENMP)
     target_link_libraries(xeno_xpv4_codex PRIVATE OpenMP::OpenMP_C)
 endif()
 
-set(XENO_PY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/xenocodec")
-add_custom_command(TARGET xeno_spear_v3 POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${XENO_PY_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:xeno_spear_v3>"
-            "${XENO_PY_DIR}/$<TARGET_FILE_NAME:xeno_spear_v3>"
+# =============================================================================
+# 2D. VocabHorizon Certified LM-Head Engine & xeno_core BF16 Codec (NEON/AVX2/Scalar)
+# =============================================================================
+add_library(xeno_vocab_horizon SHARED
+    core/xeno_vocab_horizon_dll.c
 )
+target_include_directories(xeno_vocab_horizon PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core"
+)
+target_link_libraries(xeno_vocab_horizon PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(xeno_vocab_horizon PRIVATE -ffp-contract=off)
+endif()
+if(XENO_HAS_OPENMP)
+    target_link_libraries(xeno_vocab_horizon PRIVATE OpenMP::OpenMP_C)
+endif()
 
-install(TARGETS xeno_spear_v3 xeno_exact xeno_xpv4_codex
+if(NOT MSVC)
+    add_library(xeno_core SHARED
+        core/xeno_core_dll.c
+    )
+    target_include_directories(xeno_core PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    )
+    target_link_libraries(xeno_core PRIVATE xeno_compile_opts)
+    if(XENO_HAS_OPENMP)
+        target_link_libraries(xeno_core PRIVATE OpenMP::OpenMP_C)
+    endif()
+    list(APPEND XENO_INSTALL_TARGETS xeno_core)
+endif()
+
+set(XENO_PY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/xenocodec")
+if(TARGET xeno_spear_v3)
+    add_custom_command(TARGET xeno_spear_v3 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${XENO_PY_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:xeno_spear_v3>"
+                "${XENO_PY_DIR}/$<TARGET_FILE_NAME:xeno_spear_v3>"
+    )
+endif()
+
+install(TARGETS ${XENO_INSTALL_TARGETS}
     LIBRARY DESTINATION xenocodec
     RUNTIME DESTINATION xenocodec
 )
@@ -146,37 +194,39 @@ install(TARGETS xeno_spear_v3 xeno_exact xeno_xpv4_codex
 # =============================================================================
 include(CTest)
 
-add_executable(test_codegen_parity
-    xenocc/tests/test_codegen_parity.c
-)
-add_dependencies(test_codegen_parity spear_codegen)
-target_include_directories(test_codegen_parity PRIVATE "${SPEAR_GEN_DIR}")
-target_link_libraries(test_codegen_parity PRIVATE xeno_compile_opts)
-add_test(NAME spear_codegen_parity COMMAND test_codegen_parity)
+if(XENO_X86_SIMD)
+    add_executable(test_codegen_parity
+        xenocc/tests/test_codegen_parity.c
+    )
+    add_dependencies(test_codegen_parity spear_codegen)
+    target_include_directories(test_codegen_parity PRIVATE "${SPEAR_GEN_DIR}")
+    target_link_libraries(test_codegen_parity PRIVATE xeno_compile_opts)
+    add_test(NAME spear_codegen_parity COMMAND test_codegen_parity)
 
-add_executable(test_xeno_mmap_fuzz
-    tests/test_xeno_mmap_fuzz.c
-)
-target_link_libraries(test_xeno_mmap_fuzz PRIVATE xeno_spear_v3 xeno_compile_opts)
-add_test(NAME xeno_mmap_fuzz_5054 COMMAND test_xeno_mmap_fuzz)
+    add_executable(test_xeno_mmap_fuzz
+        tests/test_xeno_mmap_fuzz.c
+    )
+    target_link_libraries(test_xeno_mmap_fuzz PRIVATE xeno_spear_v3 xeno_compile_opts)
+    add_test(NAME xeno_mmap_fuzz_5054 COMMAND test_xeno_mmap_fuzz)
 
-add_executable(test_isa_dispatch
-    tests/test_isa_dispatch.c
-)
-target_link_libraries(test_isa_dispatch PRIVATE xeno_spear_v3 xeno_compile_opts)
-add_test(NAME xeno_isa_dispatch_parity COMMAND test_isa_dispatch --ci)
+    add_executable(test_isa_dispatch
+        tests/test_isa_dispatch.c
+    )
+    target_link_libraries(test_isa_dispatch PRIVATE xeno_spear_v3 xeno_compile_opts)
+    add_test(NAME xeno_isa_dispatch_parity COMMAND test_isa_dispatch --ci)
 
-add_executable(test_v4_frontier_api
-    tests/test_v4_frontier_api.c
-)
-target_link_libraries(test_v4_frontier_api PRIVATE xeno_spear_v3 xeno_compile_opts)
-add_test(NAME v4_frontier_api_tests COMMAND test_v4_frontier_api)
+    add_executable(test_v4_frontier_api
+        tests/test_v4_frontier_api.c
+    )
+    target_link_libraries(test_v4_frontier_api PRIVATE xeno_spear_v3 xeno_compile_opts)
+    add_test(NAME v4_frontier_api_tests COMMAND test_v4_frontier_api)
 
-add_executable(test_v9_jewels
-    tests/test_v9_jewels.c
-)
-target_link_libraries(test_v9_jewels PRIVATE xeno_spear_v3 xeno_compile_opts)
-add_test(NAME v9_math_jewels_wave1_wave2 COMMAND test_v9_jewels)
+    add_executable(test_v9_jewels
+        tests/test_v9_jewels.c
+    )
+    target_link_libraries(test_v9_jewels PRIVATE xeno_spear_v3 xeno_compile_opts)
+    add_test(NAME v9_math_jewels_wave1_wave2 COMMAND test_v9_jewels)
+endif()
 
 add_executable(test_xeno_exact
     tests/test_xeno_exact.c
@@ -230,18 +280,33 @@ if(XENO_HAS_OPENMP)
 endif()
 add_test(NAME xeno_fuzz_standalone COMMAND fuzz_xeno)
 
-add_test(
-    NAME v6_mcp_xenocc_bridge
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/codegen/mcp_xenocc_bridge.py"
-)
-set_tests_properties(v6_mcp_xenocc_bridge PROPERTIES
-    ENVIRONMENT "CC=${CMAKE_C_COMPILER}"
-)
+if(NOT MSVC)
+    add_executable(test_neon_parity
+        tests/test_neon_parity.c
+    )
+    target_include_directories(test_neon_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+    target_link_libraries(test_neon_parity PRIVATE xeno_compile_opts)
+    target_compile_options(test_neon_parity PRIVATE -ffp-contract=off)
+    if(XENO_HAS_OPENMP)
+        target_link_libraries(test_neon_parity PRIVATE OpenMP::OpenMP_C)
+    endif()
+    add_test(NAME xeno_neon_simd_parity COMMAND test_neon_parity)
+endif()
+
+if(XENO_X86_SIMD)
+    add_test(
+        NAME v6_mcp_xenocc_bridge
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/xenocc/codegen/mcp_xenocc_bridge.py"
+    )
+    set_tests_properties(v6_mcp_xenocc_bridge PROPERTIES
+        ENVIRONMENT "CC=${CMAKE_C_COMPILER}"
+    )
+endif()
 
 # =============================================================================
 # 4. v3 Combos & v4–v6 Breakthrough Benchmarks
 # =============================================================================
-if(XENO_BUILD_BENCHMARKS)
+if(XENO_BUILD_BENCHMARKS AND XENO_X86_SIMD)
     # --- v3 Combos ---
     add_executable(combo1_ffn_full
         usecases/part3/llm_edge/combo1_ffn_full.c

@@ -26,8 +26,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__AVX2__) || defined(__BMI__) || defined(__BMI2__)
+#if (defined(__AVX2__) || defined(__BMI__) || defined(__BMI2__)) && !defined(XENO_FORCE_SCALAR)
 #include <immintrin.h>
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+#include <arm_neon.h>
 #endif
 
 #if defined(_OPENMP)
@@ -255,7 +257,7 @@ static inline void xeno_xpv4_prepare_query(
     pq->q_norm = sqrt(q_norm2);
 }
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
 static inline int32_t xeno_xpv4_hsum_epi32(__m256i v) {
     __m128i lo = _mm256_castsi256_si128(v);
     __m128i hi = _mm256_extracti128_si256(v, 1);
@@ -294,7 +296,7 @@ static inline float xeno_xpv4_block_ub(
     int32_t dot_box = 0;
     int32_t dot_mu  = 0;
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     uint32_t d_pad = pq->d_pad;
     __m256i acc_box = _mm256_setzero_si256();
     __m256i acc_mu  = _mm256_setzero_si256();
@@ -322,6 +324,35 @@ static inline float xeno_xpv4_block_ub(
     }
     dot_box = xeno_xpv4_hsum_epi32(acc_box);
     dot_mu  = xeno_xpv4_hsum_epi32(acc_mu);
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+    uint32_t d_pad = pq->d_pad;
+    int32x4_t acc_box0 = vdupq_n_s32(0), acc_box1 = vdupq_n_s32(0);
+    int32x4_t acc_mu0  = vdupq_n_s32(0), acc_mu1  = vdupq_n_s32(0);
+    for (uint32_t d = 0; d < d_pad; d += 16u) {
+        int8x16_t vlq   = vld1q_s8(lq + d);
+        int8x16_t vuq   = vld1q_s8(uq + d);
+        int8x16_t vmuq  = vld1q_s8(muq + d);
+        uint8x16_t vsgn = vreinterpretq_u8_s8(vld1q_s8(pq->q_sign + d));
+        int8x16_t vbstar = vbslq_s8(vsgn, vlq, vuq);
+
+        int16x8_t vq0 = vld1q_s16(pq->q_q + d);
+        int16x8_t vq1 = vld1q_s16(pq->q_q + d + 8u);
+        int16x8_t vb0 = vmovl_s8(vget_low_s8(vbstar));
+        int16x8_t vb1 = vmovl_s8(vget_high_s8(vbstar));
+        acc_box0 = vmlal_s16(acc_box0, vget_low_s16(vq0), vget_low_s16(vb0));
+        acc_box1 = vmlal_s16(acc_box1, vget_high_s16(vq0), vget_high_s16(vb0));
+        acc_box0 = vmlal_s16(acc_box0, vget_low_s16(vq1), vget_low_s16(vb1));
+        acc_box1 = vmlal_s16(acc_box1, vget_high_s16(vq1), vget_high_s16(vb1));
+
+        int16x8_t vm0 = vmovl_s8(vget_low_s8(vmuq));
+        int16x8_t vm1 = vmovl_s8(vget_high_s8(vmuq));
+        acc_mu0 = vmlal_s16(acc_mu0, vget_low_s16(vq0), vget_low_s16(vm0));
+        acc_mu1 = vmlal_s16(acc_mu1, vget_high_s16(vq0), vget_high_s16(vm0));
+        acc_mu0 = vmlal_s16(acc_mu0, vget_low_s16(vq1), vget_low_s16(vm1));
+        acc_mu1 = vmlal_s16(acc_mu1, vget_high_s16(vq1), vget_high_s16(vm1));
+    }
+    dot_box = vaddvq_s32(vaddq_s32(acc_box0, acc_box1));
+    dot_mu  = vaddvq_s32(vaddq_s32(acc_mu0, acc_mu1));
 #else
     for (uint32_t d = 0; d < pq->d; d++) {
         int32_t qv = (int32_t)pq->q_q[d];
@@ -363,7 +394,7 @@ static inline float xeno_xpv4_block_ub(
 
 /* Exact FP32 dot product of one vector (AVX2, no FMA contraction) */
 static inline float xeno_xpv4_dot_f32(const float *a, const float *b, uint32_t d_pad) {
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     __m256 s0 = _mm256_setzero_ps();
     __m256 s1 = _mm256_setzero_ps();
     uint32_t d = 0;
@@ -381,6 +412,20 @@ static inline float xeno_xpv4_dot_f32(const float *a, const float *b, uint32_t d
         s0 = _mm256_add_ps(s0, _mm256_mul_ps(a0, b0));
     }
     float sum = xeno_xpv4_hsum_ps(_mm256_add_ps(s0, s1));
+    for (; d < d_pad; d++) sum += a[d] * b[d];
+    return sum;
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    uint32_t d = 0;
+    for (; d + 8u <= d_pad; d += 8u) {
+        s0 = vaddq_f32(s0, vmulq_f32(vld1q_f32(a + d),      vld1q_f32(b + d)));
+        s1 = vaddq_f32(s1, vmulq_f32(vld1q_f32(a + d + 4u), vld1q_f32(b + d + 4u)));
+    }
+    for (; d + 4u <= d_pad; d += 4u) {
+        s0 = vaddq_f32(s0, vmulq_f32(vld1q_f32(a + d), vld1q_f32(b + d)));
+    }
+    float sum = vaddvq_f32(vaddq_f32(s0, s1));
     for (; d < d_pad; d++) sum += a[d] * b[d];
     return sum;
 #else

@@ -1,7 +1,11 @@
 #define XENO_EXACT_BUILDING_DLL 1
 #include "xeno_exact.h"
 
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
 #include <immintrin.h>
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -235,6 +239,7 @@ static inline int64_t avx2_vpmaddwd_pair_mask(
     const uint8_t *cw, const uint8_t *cx,
     size_t cols, uint8_t ta, uint8_t tb
 ) {
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     const __m256i v_ta = _mm256_set1_epi16((short)ta);
     const __m256i v_tb = _mm256_set1_epi16((short)tb);
     __m256i acc_lo = _mm256_setzero_si256();
@@ -261,11 +266,39 @@ static inline int64_t avx2_vpmaddwd_pair_mask(
         if (cw[c] == ta && cx[c] == tb) total += (int64_t)mw[c] * (int64_t)mx[c];
     }
     return total;
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+    const uint8x8_t v_ta = vdup_n_u8(ta);
+    const uint8x8_t v_tb = vdup_n_u8(tb);
+    int64x2_t acc = vdupq_n_s64(0);
+    size_t c = 0;
+    for (; c + 8u <= cols; c += 8u) {
+        uint8x8_t eq = vand_u8(vceq_u8(vld1_u8(cw + c), v_ta), vceq_u8(vld1_u8(cx + c), v_tb));
+        uint16x8_t m16 = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(eq)));
+        int16x8_t vw = vreinterpretq_s16_u16(vandq_u16(vreinterpretq_u16_s16(vld1q_s16(mw + c)), m16));
+        int16x8_t vx = vld1q_s16(mx + c);
+        int32x4_t p0 = vmull_s16(vget_low_s16(vw), vget_low_s16(vx));
+        int32x4_t p1 = vmull_s16(vget_high_s16(vw), vget_high_s16(vx));
+        acc = vpadalq_s32(acc, p0);
+        acc = vpadalq_s32(acc, p1);
+    }
+    int64_t total = vaddvq_s64(acc);
+    for (; c < cols; c++) {
+        if (cw[c] == ta && cx[c] == tb) total += (int64_t)mw[c] * (int64_t)mx[c];
+    }
+    return total;
+#else
+    int64_t total = 0;
+    for (size_t c = 0; c < cols; c++) {
+        if (cw[c] == ta && cx[c] == tb) total += (int64_t)mw[c] * (int64_t)mx[c];
+    }
+    return total;
+#endif
 }
 
 static inline int64_t avx2_vpmaddwd_full_dot(
     const int16_t *mw, const int16_t *mx, size_t cols
 ) {
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     __m256i acc_lo = _mm256_setzero_si256();
     __m256i acc_hi = _mm256_setzero_si256();
     size_t c = 0;
@@ -282,6 +315,25 @@ static inline int64_t avx2_vpmaddwd_full_dot(
     int64_t total = tmp[0] + tmp[1] + tmp[2] + tmp[3];
     for (; c < cols; c++) total += (int64_t)mw[c] * (int64_t)mx[c];
     return total;
+#elif defined(__aarch64__) && !defined(XENO_FORCE_SCALAR)
+    int64x2_t acc = vdupq_n_s64(0);
+    size_t c = 0;
+    for (; c + 8u <= cols; c += 8u) {
+        int16x8_t vw = vld1q_s16(mw + c);
+        int16x8_t vx = vld1q_s16(mx + c);
+        int32x4_t p0 = vmull_s16(vget_low_s16(vw), vget_low_s16(vx));
+        int32x4_t p1 = vmull_s16(vget_high_s16(vw), vget_high_s16(vx));
+        acc = vpadalq_s32(acc, p0);
+        acc = vpadalq_s32(acc, p1);
+    }
+    int64_t total = vaddvq_s64(acc);
+    for (; c < cols; c++) total += (int64_t)mw[c] * (int64_t)mx[c];
+    return total;
+#else
+    int64_t total = 0;
+    for (size_t c = 0; c < cols; c++) total += (int64_t)mw[c] * (int64_t)mx[c];
+    return total;
+#endif
 }
 
 XENO_EXACT_EXPORT void xeno_exact_bf16_gemv(

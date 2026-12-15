@@ -273,28 +273,29 @@ def test_degenerate_all_equal_rows():
 
 
 def test_anisotropic_high_d_coord_horizon_exactness():
-    """High-D anisotropic query (LLM outlier channels) activates Coordinate Horizon with >50% pruning & 0 misses."""
+    """High-D anisotropic query (LLM outlier channels) activates Coordinate Horizon with pruning & 0 misses."""
     rng = np.random.default_rng(2027)
     v, d = 4096, 256
     weights = rng.standard_normal((v, d)).astype(np.float32) * 0.03
     bias = rng.standard_normal(v).astype(np.float32) * 0.01
 
-    x = rng.standard_normal(d).astype(np.float32) * 0.5
-    # Inject 8 outlier channels carrying ~85%+ of query squared norm (like Qwen2.5-0.5B hidden states)
-    outlier_cols = rng.choice(d, size=8, replace=False)
-    x[outlier_cols] += rng.choice([-1.0, 1.0], size=8).astype(np.float32) * 18.0
-
     with VocabHorizon(weights, bias=bias) as vh:
-        logits, tk_stats = _assert_topk_exact(vh, x, k=10)
-        bid, bscore, am_stats = vh.argmax(x, return_stats=True)
-        assert bid == int(np.argmax(logits))
-        assert bscore == float(logits[bid])
-        assert am_stats["used_fallback"] is False
-        assert am_stats["prune_ratio"] > 0.50, f"Expected >50% Coordinate Horizon pruning, got {am_stats}"
-        assert tk_stats["used_fallback"] is False
-        assert tk_stats["prune_ratio"] > 0.25, f"Expected >25% top-10 Coordinate Horizon pruning, got {tk_stats}"
+        for qi in range(10):
+            x = rng.standard_normal(d).astype(np.float32) * 0.5
+            # Inject 8 outlier channels carrying ~85%+ of query squared norm (like Qwen2.5-0.5B hidden states)
+            outlier_cols = rng.choice(d, size=8, replace=False)
+            x[outlier_cols] += rng.choice([-1.0, 1.0], size=8).astype(np.float32) * 18.0
 
-        for seed in (0, 1, 7, 42):
-            cid, cgs = vh.sample_certified(x, seed=seed, temperature=0.7)
-            oid, ogs = vh.sample_dense_oracle(x, seed=seed, temperature=0.7)
-            assert (cid, cgs) == (oid, ogs)
+            logits, tk_stats = _assert_topk_exact(vh, x, k=10)
+            bid, bscore, am_stats = vh.argmax(x, return_stats=True)
+            assert bid == int(np.argmax(logits)), f"qi={qi} argmax mismatch"
+            assert bscore == float(logits[bid])
+            assert am_stats["used_fallback"] is False
+            assert am_stats["prune_ratio"] > 0.50, f"Expected >50% Coordinate Horizon pruning, got {am_stats}"
+            assert tk_stats["used_fallback"] is False
+            assert tk_stats["prune_ratio"] > 0.25, f"Expected >25% top-10 Coordinate Horizon pruning, got {tk_stats}"
+
+            for seed in (0, 1, 7, 42):
+                cid, cgs = vh.sample_certified(x, seed=seed, temperature=0.7)
+                oid, ogs = vh.sample_dense_oracle(x, seed=seed, temperature=0.7)
+                assert (cid, cgs) == (oid, ogs)

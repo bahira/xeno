@@ -7,23 +7,27 @@ import ctypes, os, platform, subprocess, sys, tempfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(os.path.dirname(_HERE))  # package source inside the xeno repo
-_LIBNAME = "xeno_core.dll" if sys.platform == "win32" else "libxeno_core.so"
+_LIBNAME = "xeno_core.dll" if sys.platform == "win32" else ("libxeno_core.dylib" if sys.platform == "darwin" else "libxeno_core.so")
+_ALT_LIBNAMES = (_LIBNAME, "libxeno_core.so") if sys.platform == "darwin" else (_LIBNAME,)
 CORE_HDR = os.path.join(_HERE, "xeno_cross.h")
 
 def _candidates():
     for d in (os.path.join(_HERE, "_build"), _HERE, os.path.join(_REPO, "core")):
-        p = os.path.join(d, _LIBNAME)
-        if os.path.exists(p):
-            yield p
+        for name in _ALT_LIBNAMES:
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                yield p
 
 def _build():
-    """Linux fallback: compile the bundled header-only codec on first import."""
+    """POSIX fallback: compile the bundled header-only codec on first import."""
     if not os.path.exists(CORE_HDR):
         raise FileNotFoundError("xeno_core binary not found and xeno_cross.h is not bundled")
-    cc = os.environ.get("CC", "gcc")
-    flags = ["-O3", "-fopenmp"]
+    cc = os.environ.get("CC", "clang" if sys.platform == "darwin" else "gcc")
+    flags = ["-O3"]
+    if sys.platform != "darwin":
+        flags.append("-fopenmp")
     if platform.machine().lower() in ("x86_64", "amd64") and not os.environ.get("XENO_FORCE_SCALAR"):
-        flags += ["-mavx2", "-mbmi2", "-mfma"]  # portable scalar path elsewhere (Arm64)
+        flags += ["-mavx2", "-mbmi2", "-mfma"]  # ARM64 NEON uses <arm_neon.h> automatically without x86 flags
     for d in (os.path.join(_HERE, "_build"), os.path.join(tempfile.gettempdir(), "xeno_py_build")):
         try:
             os.makedirs(d, exist_ok=True)

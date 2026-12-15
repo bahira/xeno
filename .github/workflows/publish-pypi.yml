@@ -34,19 +34,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # arm64/macOS are out: CMakeLists.txt returns early on ARM64 (the core
-        # is x86-only, -mavx2 intrinsics), so the wheel is pure Python and
-        # auditwheel/delocate reject it. Tracked in issue #49.
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest]
     steps:
       - uses: actions/checkout@v5
       - uses: pypa/cibuildwheel@v2.22.0
         env:
           CIBW_BUILD: "cp310-* cp311-* cp312-*"
           CIBW_SKIP: "*-win32 *-manylinux_i686 *-musllinux*"
+          CIBW_ARCHS_MACOS: "arm64"
+          # Apple Clang lacks libomp by default, so build macOS wheels single-threaded.
+          CIBW_ENVIRONMENT_MACOS: "CMAKE_ARGS=-DXENO_ENABLE_OPENMP=OFF"
           # manylinux images are yum-based; the old `|| apt-get` fallback died
           # under `set -e` on images without apt-get.
-          CIBW_BEFORE_BUILD_LINUX: "if command -v yum; then yum install -y libgomp; fi"
+          CIBW_BEFORE_BUILD_LINUX: "if command -v yum; then yum install -y libgomp; elif command -v dnf; then dnf install -y libgomp; elif command -v apt-get; then apt-get update && apt-get install -y libgomp1; fi"
           # shortcut: MSVC's OpenMP (vcomp) rejects the C99 for-init and the
           # atomic read/write pragmas in core/xeno_xpv4.h (C3015/C7660), so the
           # Windows wheel builds single-threaded for now; upgrade to
