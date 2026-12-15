@@ -93,3 +93,21 @@ jobs:
           name: bench-results-${{ github.run_id }}
           path: /tmp/bench-results
           retention-days: 90
+
+      # Runs after the publish step so the current run is archived even when it
+      # regresses: a failed budget check must never lose the baseline.
+      - name: Regression budget vs the previous archived run
+        run: |
+          set -e
+          git fetch origin bench-data
+          prev=$(git ls-tree --name-only origin/bench-data:runs | grep -v "^${{ github.run_id }}$" | sort -n | tail -n 1)
+          if [ -z "$prev" ]; then
+            echo "no previous run to compare against; skipping"
+            exit 0
+          fi
+          mkdir -p /tmp/prev-run
+          git archive origin/bench-data "runs/$prev" --format=tar | tar -x -C /tmp/prev-run
+          python scripts/bench_regression.py \
+            --current /tmp/bench-results \
+            --previous "/tmp/prev-run/runs/$prev" \
+            --budget 0.25 | tee -a "$GITHUB_STEP_SUMMARY"
