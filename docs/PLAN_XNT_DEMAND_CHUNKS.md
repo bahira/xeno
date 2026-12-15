@@ -22,6 +22,24 @@ tensor) and a **cache/prefetch layer** with a policy.
 
 ## Format: XNT2, additive only
 
+**2026-12-15 update - measured, no format change needed for reading.** The
+codec stores one 64-bit offset per block right after the payload
+(`offsets` = `ceil(n/BLK)` entries, no sentinel; the last block ends at
+`payload_len`), and every entry already carries `offset`, `payload_len` and
+`stored_len`. So rows `[a:b)` map to blocks by arithmetic
+(`b0 = a*cols // BLK`, `b1 = ceil(b*cols / BLK)`) and can be decoded today:
+`qwen4_xnt.iter_xnt_rows` does exactly that, verified bit-exact against the
+full decode (`tests/test_xnt_rows.py`, ranges aligned and unaligned).
+
+One hard requirement found by experiment: the offset slice must be **copied,
+rebased to 0 and aligned** before the call - passing `mmap[b0*8:]` straight to
+the codec faults with an access violation (aligned 64-bit loads). The helper
+does this.
+
+A header `chunk_dir` (below) would only buy a precomputed row->block map; keep
+it for a future XNT2 if per-chunk hashes or sparse layouts are ever wanted.
+
+
 `docs/XNT_FORMAT.md` already allows additive header fields without a magic bump,
 but a per-entry chunk table changes what a reader must understand, so bump to
 `XNT2` and keep the reader accepting `XNT1` (whole-tensor entries).

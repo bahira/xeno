@@ -189,6 +189,58 @@ def _close_mmap(mv, mm, fp) -> None:
         fp.close()
 
 
+def iter_xnt_rows(
+    path: Union[str, Path],
+    name: str,
+    row_start: int = 0,
+    row_end: int | None = None,
+):
+    """Decode rows ``[row_start, row_end)`` of one BF16 tensor from the shard mmap.
+
+    No header change is needed: the codec stores one 64-bit offset per 16 384-element
+    block right after the payload, so a row range maps to a block range by arithmetic
+    alone. The requested rows are widened to the blocks that cover them, those blocks
+    are decoded, and the exact rows are sliced out and returned as a BF16 tensor.
+
+    Limits: ``sha256`` verification is per whole tensor, not per chunk, so a chunk is
+    checked by the caller (e.g. against a full decode). Rows are addressed in the
+    tensor's own 2D shape; other dtypes fall back to a full decode.
+    """
+    fp, mm, mv, entries, body_off = _open_shard(path)
+    try:
+        entry = next((e for e in entries if e["name"] == name), None)
+        if entry is None:
+            raise KeyError(f"{name!r} not in {path}")
+        shape = tuple(int(d) for d in entry["shape"])
+        if entry["method"] != "bf16" or len(shape) != 2:
+            t = next(t for n, t in iter_xnt_tensors(path) if n == name)
+            rows = t[row_start:row_end]
+            return rows
+        rows, cols = shape
+        row_end = rows if row_end is None else min(int(row_end), rows)
+        row_start = max(0, int(row_start))
+        if not row_start < row_end:
+            raise ValueError(f"empty row range [{row_start}, {row_end}) for shape {shape}")
+
+        blk = _native().BLK
+        lo = body_off + entry["offset"]
+        payload = memoryview(mv)[lo:lo + entry["payload_len"]]
+        offsets = np.frombuffer(mv[lo + entry["payload_len"]:lo + entry["stored_len"]], dtype=np.uint64)
+        first, last = row_start * cols, row_end * cols
+        b0, b1 = first // blk, min((last + blk - 1) // blk, len(offsets))
+        po = int(offsets[b0])
+        pend = int(offsets[b1]) if b1 < len(offsets) else entry["payload_len"]
+        # Rebased and owned: the codec reads the offset table with aligned loads.
+        sub = np.array([int(o) - po for o in offsets[b0:b1]] + [pend - po], dtype=np.uint64)
+
+        flat = _native().decompress_to_uint16(payload[po:pend], sub.tobytes(), (b1 - b0) * blk)
+        a, b = first - b0 * blk, last - b0 * blk
+        out = torch.from_numpy(flat[a:b].copy().view(np.uint16)).view(torch.bfloat16)
+        return out.view(row_end - row_start, cols)
+    finally:
+        _close_mmap(mv, mm, fp)
+
+
 def iter_xnt_tensors(
     path: Union[str, Path],
     *,
