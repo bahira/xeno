@@ -70,6 +70,10 @@ bash bench_repro.sh
 - **Audit CLI:** [`bahira/xeno-audit-cli`](https://github.com/bahira/xeno-audit-cli)
 - **Sponsorship & Engineering Audits:** [Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira)
 
+## Ecosystem roadmap
+
+See [ROADMAP.md](ROADMAP.md) for the prioritized top-10 plan, verified implementation status, blockers, and release acceptance gates.
+
 ## License & Citation
 
 Released under the [MIT License](LICENSE). If you use XENO in research, cite DOI [`10.5281/zenodo.25120889`](https://doi.org/10.5281/zenodo.25120889).
