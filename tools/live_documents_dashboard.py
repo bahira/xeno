@@ -3108,6 +3108,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .portal-grid { grid-template-columns: 1fr; }
   }
   /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c89848 #07090e;
+  }
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07090e;
+    border-left: 1px solid rgba(224, 176, 92, 0.12);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #9c722c, #e0b05c);
+    border-radius: 999px;
+    border: 1px solid rgba(6, 7, 10, 0.7);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(180deg, #38bdf8, #e0b05c);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+  }
+  ::-webkit-scrollbar-corner {
+    background: #07090e;
+  }
   :root {
     --bg: #06070a;
     --panel: #0c0e13;
@@ -4811,6 +4835,30 @@ PORTAL_XVM_HTML = r"""<!DOCTYPE html>
     max-height: 98px; overflow: auto; white-space: pre-wrap; word-break: break-word;
   }
   /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c89848 #07090e;
+  }
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07090e;
+    border-left: 1px solid rgba(224, 176, 92, 0.12);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #9c722c, #e0b05c);
+    border-radius: 999px;
+    border: 1px solid rgba(6, 7, 10, 0.7);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(180deg, #38bdf8, #e0b05c);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+  }
+  ::-webkit-scrollbar-corner {
+    background: #07090e;
+  }
   :root {
     --bg: #06070a;
     --panel: #0c0e13;
@@ -5259,6 +5307,30 @@ PORTAL_SHOWCASES_HTML = r"""<!DOCTYPE html>
   }
   @media (max-width: 520px) { .btn-grid { grid-template-columns: 1fr; } }
   /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c89848 #07090e;
+  }
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07090e;
+    border-left: 1px solid rgba(224, 176, 92, 0.12);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #9c722c, #e0b05c);
+    border-radius: 999px;
+    border: 1px solid rgba(6, 7, 10, 0.7);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(180deg, #38bdf8, #e0b05c);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+  }
+  ::-webkit-scrollbar-corner {
+    background: #07090e;
+  }
   :root {
     --bg: #06070a;
     --panel: #0c0e13;
@@ -5636,6 +5708,30 @@ PORTAL_ECOSYSTEM_HTML = r"""<!DOCTYPE html>
   .foot { font-family: var(--mono); font-size: 10px; color: #64748b; display: flex; justify-content: space-between; }
   @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
   /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c89848 #07090e;
+  }
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07090e;
+    border-left: 1px solid rgba(224, 176, 92, 0.12);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #9c722c, #e0b05c);
+    border-radius: 999px;
+    border: 1px solid rgba(6, 7, 10, 0.7);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(180deg, #38bdf8, #e0b05c);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+  }
+  ::-webkit-scrollbar-corner {
+    background: #07090e;
+  }
   :root {
     --bg: #06070a;
     --panel: #0c0e13;
@@ -5966,6 +6062,30 @@ PORTAL_CI_HTML = r"""<!DOCTYPE html>
     color: var(--dim); font-family: var(--mono); font-size: 11px;
   }
   /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c89848 #07090e;
+  }
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07090e;
+    border-left: 1px solid rgba(224, 176, 92, 0.12);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #9c722c, #e0b05c);
+    border-radius: 999px;
+    border: 1px solid rgba(6, 7, 10, 0.7);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(180deg, #38bdf8, #e0b05c);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+  }
+  ::-webkit-scrollbar-corner {
+    background: #07090e;
+  }
   :root {
     --bg: #06070a;
     --panel: #0c0e13;
