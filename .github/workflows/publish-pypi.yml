@@ -60,7 +60,7 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: [build-sdist, build-wheels]
-    if: github.event.inputs.publish_pypi == 'true'
+    if: always() && needs.build-sdist.result == 'success' && github.event.inputs.publish_pypi == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -74,3 +74,4 @@ jobs:
         with:
           packages-dir: dist
           password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
