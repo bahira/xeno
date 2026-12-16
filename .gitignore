@@ -85,3 +85,9 @@ build-mingw/
 
 # benchmark run logs (noisy, regenerated)
 *_run.log
+
+# compiled XL dashboard native kernels (rebuilt locally / in CI)
+tools/kernels/*.dll
+tools/kernels/*.so
+tools/kernels/*.dylib
+
