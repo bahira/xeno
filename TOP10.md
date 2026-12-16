@@ -1,10 +1,12 @@
 # TOP 10 must-have, by aspect (Socratic compilation)
 
-> **Status note (2026-12-16):** some answers below predate shipped work. Known-stale
-> entries: 8M-key mmap ("untested" - `XPv4Mmap` is shipped), Dinkelbach exact softmax
-> ("prototype to build" - implemented and parity-measured), the lossless dense ceiling
-> (ternary Mode 0x08 now beats dense at batch 1), and HF shard upload state (33/33
-> verified). Treat the rest as the dated snapshot it is.
+> **Status note (2026-12-16):** some answers below predate shipped work. Shipped & verified
+> updates: `XPv4Mmap` 1M/2M (`314×` RAM cut, `0` recall misses), Dinkelbach exact softmax
+> parity, `Qwen4-35B-A3B` `33/33` BF16 shards (`66.32%`), and the **2026-12-16 Colab T4
+> Master Suite** (`docs/data/t4_master_2026-12-16.json`: `0.5B` compile `1.26×` / batch-8
+> `259.75 tok/s` (`7.96×`), `3B` NF4 `−55%` VRAM, XPv4 sorted-cluster LM-head `1.21×`
+> (`89.22%` pruned, exact) vs `0%` unsorted, `Qwen4 UD-IQ2_XXS` shard-1 audit `0.10%` BF16).
+> Open `v1.0` tracking lives in GitHub Milestones `v1.0-M1..M3` (issues `#58–#67`).
 
 Each line is a question and the measured answer that closes it. Nothing here is a
 hope: every answer is backed by a run recorded in `real-kv-validation/RESULTS.md`,
