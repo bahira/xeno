@@ -1,0 +1,49 @@
+name: Frontier 8 - LFM3 Hybrid State
+
+# Manual only. Downloads LFM3-1.7B (~3.5 GB) and runs the exact-pruning drift
+# measurement on CPU; free on a public repo. Uses the HF_TOKEN secret when set.
+on:
+  workflow_dispatch:
+    inputs:
+      tokens:
+        description: "Context length"
+        default: "64"
+        required: false
+      delta_cut:
+        description: "Thermal cutoff in nats"
+        default: "28.0"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  frontier8:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU torch + deps
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install transformers datasets pyarrow numpy
+
+      - name: Run frontier 8 measurement
+        run: |
+          python experiments/hybrid_state_lfm3/run_frontier8_lfm3.py \
+            --tokens ${{ inputs.tokens }} \
+            --delta-cut ${{ inputs.delta_cut }} \
+            --threads "$(nproc)" \
+            --out experiments/hybrid_state_lfm3/results_frontier8_lfm3.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontier8-lfm3
+          path: experiments/hybrid_state_lfm3/results_frontier8_lfm3.json
