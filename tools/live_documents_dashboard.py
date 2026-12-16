@@ -19,6 +19,7 @@ import argparse
 import collections
 import ctypes
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -30,9 +31,176 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# Graceful XL + XVM Core Import (native xl-c99 or pure-Python parity fallback)
+# ---------------------------------------------------------------------------
+
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+try:
+    from xvm_dashboard_core import (  # type: ignore[import-not-found]
+        XVMEventArena,
+        xl_backend_name,
+        xl_heatmap_rank,
+        xl_scope_dsp,
+    )
+except ImportError:
+    try:
+        from tools.xvm_dashboard_core import (  # type: ignore[import-not-found]
+            XVMEventArena,
+            xl_backend_name,
+            xl_heatmap_rank,
+            xl_scope_dsp,
+        )
+    except ImportError:
+        def xl_backend_name() -> str:
+            return "xl-py-parity"
+
+        def xl_scope_dsp(samples: Sequence[float], alpha: float = 0.25) -> Tuple[List[float], float]:
+            if not samples:
+                return [], 0.0
+            ema: List[float] = []
+            prev = float(samples[0])
+            peak_vel = 0.0
+            for idx, val in enumerate(samples):
+                v = float(val)
+                if idx == 0:
+                    cur = v
+                else:
+                    cur = alpha * v + (1.0 - alpha) * prev
+                    vel = abs(v - float(samples[idx - 1]))
+                    if vel > peak_vel:
+                        peak_vel = vel
+                ema.append(cur)
+                prev = cur
+            return ema, peak_vel
+
+        def xl_heatmap_rank(
+            counts: Sequence[float], bytes_kb: Optional[Sequence[float]] = None
+        ) -> Tuple[List[float], List[bool]]:
+            n = len(counts)
+            if n == 0:
+                return [], []
+            kb = list(bytes_kb) if bytes_kb is not None and len(bytes_kb) == n else [0.0] * n
+            raw_scores = [float(counts[i]) + 0.05 * float(kb[i]) for i in range(n)]
+            max_s = max(raw_scores) if raw_scores else 0.0
+            if max_s <= 0.0:
+                return [0.0] * n, [False] * n
+            weights = [round(s / max_s, 4) for s in raw_scores]
+            mean_s = sum(raw_scores) / float(n)
+            anomalies = [s > (mean_s * 1.85 + 1.0) for s in raw_scores]
+            return weights, anomalies
+
+        class XVMEventArena:  # type: ignore[no-redef]
+            """Pure-stdlib parity fallback for strict 2 MiB XVM compressed event slab arena."""
+
+            def __init__(self, budget_bytes: int = 2 * 1024 * 1024) -> None:
+                self.budget_bytes = max(4096, int(budget_bytes))
+                self._lock = threading.Lock()
+                self._slabs: Dict[str, Dict[str, Any]] = {}
+                self._order: Deque[str] = collections.deque()
+                self._resident_bytes = 0
+                self._raw_bytes = 0
+                self._total_slabs_archived = 0
+                self._evictions = 0
+                self._sha256_verifications = 0
+                self._tick = 0
+
+            def _pick_victim(self) -> Optional[str]:
+                if not self._slabs:
+                    return None
+                best_key: Optional[str] = None
+                best_score = -1.0
+                for key, rec in self._slabs.items():
+                    age = max(1, self._tick - int(rec["born_tick"]))
+                    raw_kb = max(0.001, float(rec["raw_len"]) / 1024.0)
+                    hits = int(rec["hits"])
+                    score = (age * raw_kb) / float(hits + 1)
+                    if score > best_score:
+                        best_score = score
+                        best_key = key
+                return best_key
+
+            def put_slab(self, key: str, raw_payload: bytes) -> Dict[str, Any]:
+                if not isinstance(raw_payload, (bytes, bytearray)):
+                    raw_payload = bytes(raw_payload)
+                digest = hashlib.sha256(raw_payload).hexdigest()
+                comp = zlib.compress(raw_payload, level=6)
+                with self._lock:
+                    self._tick += 1
+                    if key in self._slabs:
+                        old = self._slabs.pop(key)
+                        self._resident_bytes -= len(old["compressed"])
+                        self._raw_bytes -= int(old["raw_len"])
+
+                    while self._resident_bytes + len(comp) > self.budget_bytes and self._slabs:
+                        victim = self._pick_victim()
+                        if victim is None:
+                            break
+                        ev = self._slabs.pop(victim)
+                        self._resident_bytes -= len(ev["compressed"])
+                        self._raw_bytes -= int(ev["raw_len"])
+                        self._evictions += 1
+
+                    self._slabs[key] = {
+                        "compressed": comp,
+                        "raw_len": len(raw_payload),
+                        "sha256": digest,
+                        "born_tick": self._tick,
+                        "hits": 0,
+                    }
+                    self._order.append(key)
+                    self._resident_bytes += len(comp)
+                    self._raw_bytes += len(raw_payload)
+                    self._total_slabs_archived += 1
+                    return {
+                        "key": key,
+                        "raw_bytes": len(raw_payload),
+                        "compressed_bytes": len(comp),
+                        "sha256": digest,
+                    }
+
+            def get_slab(self, key: str) -> Optional[bytes]:
+                with self._lock:
+                    rec = self._slabs.get(key)
+                    if rec is None:
+                        return None
+                    comp = rec["compressed"]
+                    expected_sha = rec["sha256"]
+                    rec["hits"] = int(rec["hits"]) + 1
+                raw = zlib.decompress(comp)
+                actual_sha = hashlib.sha256(raw).hexdigest()
+                if actual_sha != expected_sha:
+                    raise ValueError(f"XVM SHA-256 verification failed for slab {key}")
+                with self._lock:
+                    self._sha256_verifications += 1
+                return raw
+
+            def stats(self) -> Dict[str, Any]:
+                with self._lock:
+                    ratio = (
+                        round(self._raw_bytes / float(self._resident_bytes), 2)
+                        if self._resident_bytes > 0
+                        else 1.0
+                    )
+                    return {
+                        "budget_bytes": self.budget_bytes,
+                        "resident_bytes": self._resident_bytes,
+                        "compressed_bytes": self._resident_bytes,
+                        "raw_bytes": self._raw_bytes,
+                        "slabs": len(self._slabs),
+                        "total_slabs_archived": self._total_slabs_archived,
+                        "evictions": self._evictions,
+                        "sha256_verifications": self._sha256_verifications,
+                        "compression_ratio": ratio,
+                    }
 
 DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), "Documents")
 DEFAULT_GIT_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -575,6 +743,16 @@ class DashboardState:
         self._ecosystem_cache: Optional[Dict[str, Any]] = None
         self._ecosystem_cached_at: float = 0.0
 
+        # Live XL + XVM Runtime Arena (strict 2 MiB sliding window over 25-event slabs)
+        self._xvm_arena = XVMEventArena(budget_bytes=2 * 1024 * 1024)
+        self._xvm_pending_events: List[Dict[str, Any]] = []
+        self._xvm_slab_seq = 0
+        self._last_xl_us = 0.0
+
+        # Lazy-initialized corpus cache for /api/lab/plato-rag
+        self._plato_lock = threading.Lock()
+        self._plato_cache: Optional[Dict[str, Any]] = None
+
     def start(self) -> None:
         self._watcher_thread = threading.Thread(
             target=self._watcher_loop, name="documents-watcher", daemon=True
@@ -743,6 +921,17 @@ class DashboardState:
                     self._project_changes[proj] = self._project_changes.get(proj, 0) + 1
                     self._project_last_event[proj] = ev["timestamp"]
                     published_events.append(ev)
+                    self._xvm_pending_events.append(ev)
+
+                batches_to_archive: List[Tuple[str, List[Dict[str, Any]]]] = []
+                while len(self._xvm_pending_events) >= 25:
+                    batch = self._xvm_pending_events[:25]
+                    del self._xvm_pending_events[:25]
+                    self._xvm_slab_seq += 1
+                    batches_to_archive.append((f"fs-slab-{self._xvm_slab_seq:05d}", batch))
+
+            for slab_key, batch in batches_to_archive:
+                self._archive_xvm_slab(slab_key, batch)
 
             for ev in published_events:
                 self.broker.publish("fs", ev)
@@ -914,6 +1103,87 @@ class DashboardState:
                 "error": str(exc)[:180],
             }
 
+    def _archive_xvm_slab(self, slab_key: str, events_batch: List[Dict[str, Any]]) -> None:
+        """Archive a batch of 25 live filesystem events into the 2 MiB XVM slab arena."""
+        try:
+            raw = json.dumps(events_batch, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            arena = self._xvm_arena
+            if hasattr(arena, "put_slab"):
+                arena.put_slab(slab_key, raw)
+            elif hasattr(arena, "archive_slab"):
+                arena.archive_slab(slab_key, raw)
+            elif hasattr(arena, "put"):
+                arena.put(slab_key, raw)
+            elif hasattr(arena, "append"):
+                arena.append(raw)
+            # Verify round-trip SHA-256 bit-exact restore on archive
+            if hasattr(arena, "get_slab"):
+                arena.get_slab(slab_key)
+            elif hasattr(arena, "restore_slab"):
+                arena.restore_slab(slab_key)
+            elif hasattr(arena, "get"):
+                arena.get(slab_key)
+        except Exception:
+            pass
+
+    def _build_xl_xvm_telemetry(self) -> Dict[str, Any]:
+        """Collect normalized live XL backend + XVM arena stats."""
+        try:
+            backend = str(xl_backend_name())
+        except Exception:
+            backend = "xl-py-parity"
+
+        raw_stats: Dict[str, Any] = {}
+        try:
+            st = self._xvm_arena.stats()
+            if isinstance(st, dict):
+                raw_stats = st
+        except Exception:
+            raw_stats = {}
+
+        budget = int(raw_stats.get("budget_bytes", 2 * 1024 * 1024))
+        resident = int(
+            raw_stats.get("resident_bytes", raw_stats.get("compressed_bytes", 0))
+        )
+        slabs = int(
+            raw_stats.get(
+                "slabs",
+                raw_stats.get("slab_count", raw_stats.get("resident_slabs", 0)),
+            )
+        )
+        evictions = int(raw_stats.get("evictions", raw_stats.get("eviction_count", 0)))
+        sha_checks = int(
+            raw_stats.get(
+                "sha256_verifications",
+                raw_stats.get("verifications", raw_stats.get("sha256_checks", 0)),
+            )
+        )
+        raw_bytes = int(raw_stats.get("raw_bytes", 0))
+        ratio = float(
+            raw_stats.get(
+                "compression_ratio",
+                round(raw_bytes / float(resident), 2) if resident > 0 else 1.0,
+            )
+        )
+
+        normalized_arena = {
+            "budget_bytes": budget,
+            "resident_bytes": resident,
+            "compressed_bytes": int(raw_stats.get("compressed_bytes", resident)),
+            "raw_bytes": raw_bytes,
+            "slabs": slabs,
+            "total_slabs_archived": int(raw_stats.get("total_slabs_archived", self._xvm_slab_seq)),
+            "pending_events": len(self._xvm_pending_events),
+            "evictions": evictions,
+            "sha256_verifications": sha_checks,
+            "compression_ratio": ratio,
+        }
+        return {
+            "backend": backend,
+            "arena": normalized_arena,
+            "xl_us": round(self._last_xl_us, 2),
+        }
+
     def _build_projects_summary(self) -> List[Dict[str, Any]]:
         with self._lock:
             all_names = set(self._project_file_counts.keys()) | set(
@@ -930,6 +1200,28 @@ class DashboardState:
                     }
                 )
         items.sort(key=lambda x: (-x["changes"], -x["files"], x["name"].lower()))
+
+        if items:
+            counts_vec = [float(it["changes"] if it["changes"] > 0 else it["files"]) for it in items]
+            kb_vec = [float(it["files"]) * 4.0 for it in items]
+            t0 = time.perf_counter()
+            try:
+                res = xl_heatmap_rank(counts_vec, kb_vec)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    weights, anomalies = res[0], res[1]
+                elif isinstance(res, dict):
+                    weights = res.get("weights", [])
+                    anomalies = res.get("anomalies", [])
+                else:
+                    weights = list(res) if res is not None else []
+                    anomalies = [False] * len(items)
+            except Exception:
+                weights = [0.0] * len(items)
+                anomalies = [False] * len(items)
+            self._last_xl_us = (time.perf_counter() - t0) * 1e6
+            for i, it in enumerate(items):
+                it["xl_weight"] = float(weights[i]) if i < len(weights) else 0.0
+                it["xl_anomaly"] = bool(anomalies[i]) if i < len(anomalies) else False
         return items
 
     def _telemetry_loop(self) -> None:
@@ -939,6 +1231,7 @@ class DashboardState:
             git_info = self._collect_git_telemetry()
             ci_info = self._collect_ci_telemetry()
             projects = self._build_projects_summary()
+            xl_xvm = self._build_xl_xvm_telemetry()
 
             payload = {
                 "refreshed_at": utc_now_iso(),
@@ -947,6 +1240,7 @@ class DashboardState:
                 "projects": projects,
                 "git": git_info,
                 "ci": ci_info,
+                "xl_xvm": xl_xvm,
             }
             with self._lock:
                 self._telemetry = payload
@@ -976,8 +1270,9 @@ class DashboardState:
     def get_telemetry(self) -> Dict[str, Any]:
         with self._lock:
             snap = dict(self._telemetry)
-        # Always include up-to-the-second project counters.
+        # Always include up-to-the-second project counters and XL+XVM runtime stats.
         snap["projects"] = self._build_projects_summary()
+        snap["xl_xvm"] = self._build_xl_xvm_telemetry()
         return snap
 
     def _enrich_ecosystem_repos(
@@ -1194,6 +1489,288 @@ class DashboardState:
                 },
             )
 
+    def _ensure_xeno_py_path(self) -> None:
+        xeno_py_dir = os.path.join(self.git_repo, "xeno_py")
+        if os.path.isdir(xeno_py_dir) and xeno_py_dir not in sys.path:
+            sys.path.insert(0, xeno_py_dir)
+
+    def run_lab_tfq_freivalds(self, size: int = 128) -> Tuple[int, Dict[str, Any]]:
+        """Run live BF16 XENO-TFQ + Freivalds F_{2^61-1} Vault & 1-Bit Tamper Test."""
+        if size not in (64, 128, 256):
+            return (
+                int(HTTPStatus.BAD_REQUEST),
+                {"status": "ERROR", "error": "size must be one of 64, 128, 256"},
+            )
+
+        t0 = time.perf_counter()
+        try:
+            self._ensure_xeno_py_path()
+            import numpy as np
+            from xeno_py.tfq import encode_tfq, decode_tfq_tier1, decode_tfq_exact
+            from xeno_py.proof_ledger import freivalds_certify_matmul, merkle_root_sha256
+
+            # 1) BF16 XENO-TFQ dual-tier lossless pack & exact restore
+            rng = np.random.default_rng(2765 + size)
+            w_f32 = (rng.standard_normal((size, size)) * 0.025).astype(np.float32)
+            w_u16 = (w_f32.view(np.uint32) >> 16).astype(np.uint16)
+
+            t_tfq0 = time.perf_counter()
+            blob = encode_tfq(w_u16, seed=2765)
+            w_t1 = decode_tfq_tier1(blob).reshape((size, size))
+            w_exact = decode_tfq_exact(blob)
+            tfq_ms = round((time.perf_counter() - t_tfq0) * 1e3, 2)
+
+            memcmp_zero = bool(np.array_equal(w_u16, w_exact))
+            w_bf16_as_f32 = (w_u16.astype(np.uint32) << 16).view(np.float32)
+            tier1_rmse = float(np.sqrt(np.mean((w_bf16_as_f32 - w_t1) ** 2)))
+            raw_bytes = int(w_u16.nbytes)
+            tfq_bytes = int(len(blob))
+            ratio_pct = round(100.0 * tfq_bytes / float(raw_bytes), 2) if raw_bytes else 100.0
+
+            # 2) Merkle SHA-256 root + 1-bit blob tamper detection
+            root_clean = merkle_root_sha256([blob])
+            tampered_blob = bytearray(blob)
+            tampered_blob[len(tampered_blob) // 2] ^= 0x01
+            root_tampered = merkle_root_sha256([bytes(tampered_blob)])
+            merkle_tamper_rejected = bool(root_tampered != root_clean)
+
+            # 3) Freivalds F_{2^61-1} matmul certificate (clean PASS + 1-bit flip REJECTED)
+            t_fr0 = time.perf_counter()
+            A = rng.integers(-64, 64, size=(size, size), dtype=np.int64)
+            B = rng.integers(-64, 64, size=(size, size), dtype=np.int64)
+            C_clean = A @ B
+            res_clean = freivalds_certify_matmul(A, B, C_clean, rounds=4, seed=2765)
+
+            C_tampered = C_clean.copy()
+            mid = size // 2
+            C_tampered[mid, mid] ^= 1
+            res_tampered = freivalds_certify_matmul(A, B, C_tampered, rounds=4, seed=2765)
+            freivalds_ms = round((time.perf_counter() - t_fr0) * 1e3, 2)
+
+            clean_pass = bool(res_clean.get("verified") is True)
+            tamper_rejected = bool(res_tampered.get("verified") is False)
+            all_ok = memcmp_zero and clean_pass and tamper_rejected and merkle_tamper_rejected
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1e3, 2)
+            return (
+                int(HTTPStatus.OK),
+                {
+                    "status": "PASS" if all_ok else "FAIL",
+                    "size": size,
+                    "shape": [size, size],
+                    "tfq": {
+                        "raw_bytes": raw_bytes,
+                        "tfq_bytes": tfq_bytes,
+                        "ratio_pct": ratio_pct,
+                        "savings_pct": round(100.0 - ratio_pct, 2),
+                        "tier1_rmse": round(tier1_rmse, 6),
+                        "memcmp_zero": memcmp_zero,
+                        "elapsed_ms": tfq_ms,
+                    },
+                    "freivalds": {
+                        "field": "F_{2^61-1}",
+                        "rounds": 4,
+                        "false_accept_bound": str(res_clean.get("false_accept_bound", "2^-244")),
+                        "clean_verified": clean_pass,
+                        "tamper_bit_pos": [mid, mid],
+                        "tamper_verified": bool(res_tampered.get("verified")),
+                        "tamper_rejected": tamper_rejected,
+                        "elapsed_ms": freivalds_ms,
+                    },
+                    "merkle": {
+                        "root_clean": root_clean,
+                        "root_tampered": root_tampered,
+                        "tamper_rejected": merkle_tamper_rejected,
+                    },
+                    "elapsed_ms": elapsed_ms,
+                    "timestamp": utc_now_iso(),
+                },
+            )
+        except Exception as exc:
+            return (
+                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                {
+                    "status": "ERROR",
+                    "error": f"TFQ+Freivalds lab error: {str(exc)[:300]}",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 2),
+                    "timestamp": utc_now_iso(),
+                },
+            )
+
+    def _get_plato_lab_corpus(self) -> Dict[str, Any]:
+        with self._plato_lock:
+            if self._plato_cache is not None:
+                return self._plato_cache
+
+        self._ensure_xeno_py_path()
+        import numpy as np
+        from xeno_py.plato_private import fwht_rotate
+        from xeno_py.kv_bridge import fit_kv_bridge
+
+        docs_meta = [
+            ("RUNBOOK-01", "Database failover procedure: promote replica us-east-2b and drain PgBouncer."),
+            ("SEC-POL-04", "Cryptographic key rotation: rotate tenant FWHT seeds every 30 days with 0 downtime."),
+            ("API-SPEC-9", "Rate-limiting middleware: 1,200 req/min sliding window per API key with 429 Retry-After."),
+            ("INC-2026-7", "Postmortem: T4 PCIe contention resolved via pinned double-buffered H2D streaming."),
+            ("ARCH-LLM-2", "Lossless BF16 model vault: XENO-TFQ packs 4-bit preview + exact v7 XOR residual."),
+            ("BILLING-12", "Invoice reconciliation: verify Stripe webhook HMAC-SHA256 signatures before ledger commit."),
+            ("K8S-OPS-03", "Pod eviction guard: set PriorityClass system-cluster-critical on ingress controllers."),
+            ("ML-EVAL-08", "Exact pruning gate: assert 0 false negatives and 0 argmax drift against dense oracle."),
+        ]
+
+        rng = np.random.default_rng(2765)
+        n_docs, d_a, d_b = 2048, 64, 128
+        seed_base = 1001
+        docs_a = rng.standard_normal((n_docs, d_a)).astype(np.float32)
+        docs_a /= np.linalg.norm(docs_a, axis=1, keepdims=True)
+
+        server_index_enc = fwht_rotate(docs_a, seed=seed_base)
+        server_sha256 = hashlib.sha256(server_index_enc.tobytes()).hexdigest()
+
+        Q_true, _ = np.linalg.qr(rng.standard_normal((d_b, d_a)))
+        docs_b_anchors = (docs_a[:256] @ Q_true.T).astype(np.float32)
+        bridge = fit_kv_bridge(docs_a[:256], docs_b_anchors)
+
+        cache = {
+            "docs_meta": docs_meta,
+            "docs_a": docs_a,
+            "d_a": d_a,
+            "d_b": d_b,
+            "n_docs": n_docs,
+            "seed_base": seed_base,
+            "server_index_enc": server_index_enc,
+            "server_sha256": server_sha256,
+            "Q_true": Q_true.astype(np.float32),
+            "bridge": bridge,
+        }
+        with self._plato_lock:
+            self._plato_cache = cache
+        return cache
+
+    def run_lab_plato_rag(
+        self,
+        query: str = "",
+        doc_idx: Optional[int] = None,
+        ortho_seed: int = 2026,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Run live Private RAG + Adjoint Plato's Key Rotation + 64D->128D KV Bridge search."""
+        t0 = time.perf_counter()
+        try:
+            self._ensure_xeno_py_path()
+            import numpy as np
+            from xeno_py.plato_private import fwht_rotate, rotate_query
+
+            cache = self._get_plato_lab_corpus()
+            docs_meta = cache["docs_meta"]
+            docs_a = cache["docs_a"]
+            d_a = cache["d_a"]
+            d_b = cache["d_b"]
+            seed_base = cache["seed_base"]
+            server_index_enc = cache["server_index_enc"]
+            Q_true = cache["Q_true"]
+            bridge = cache["bridge"]
+
+            seed_val = int(ortho_seed) if int(ortho_seed) > 0 else 2026
+            query_clean = str(query or "").strip()
+
+            # Match query text against the 8 enterprise docs if provided; otherwise use doc_idx
+            target_idx = 1 if doc_idx is None else max(0, min(len(docs_meta) - 1, int(doc_idx)))
+            matched_by = "doc_selector"
+            if query_clean:
+                q_tokens = [tok for tok in query_clean.lower().replace("-", " ").split() if len(tok) >= 2]
+                best_score = 0
+                best_i = target_idx
+                for i, (did, dtext) in enumerate(docs_meta):
+                    hay = f"{did} {dtext}".lower().replace("-", " ")
+                    sc = sum(1 for tok in q_tokens if tok in hay)
+                    if sc > best_score:
+                        best_score = sc
+                        best_i = i
+                if best_score > 0:
+                    target_idx = best_i
+                    matched_by = "query_keywords"
+
+            # Deterministic noisy query vector around target doc
+            q_rng = np.random.default_rng(2765 + target_idx * 31 + seed_val)
+            q_raw = (docs_a[target_idx] + 0.06 * q_rng.standard_normal(d_a)).astype(np.float32)
+            q_raw /= np.linalg.norm(q_raw)
+
+            # Plaintext reference scores
+            plain_scores = docs_a @ q_raw
+            plain_top1 = int(np.argmax(plain_scores))
+
+            # Private rotated query (0 server index rewrites!)
+            q_enc = fwht_rotate(q_raw, seed=seed_val)
+            q_for_server = rotate_query(q_enc, seed_old=seed_base, seed_new=seed_val, orig_dim=d_a)
+            rot_scores = server_index_enc @ q_for_server
+            rot_top1 = int(np.argmax(rot_scores))
+            rot_cosine = float(rot_scores[rot_top1])
+            max_isometry_err = float(np.max(np.abs(plain_scores - rot_scores)))
+            server_intact = hashlib.sha256(server_index_enc.tobytes()).hexdigest() == cache["server_sha256"]
+
+            # Cross-model 64D -> 128D Adjoint Plato KV Bridge (0 vectors re-embedded)
+            q_b = (docs_a[target_idx] @ Q_true.T + 0.05 * q_rng.standard_normal(d_b)).astype(np.float32)
+            q_a_adj = bridge.adjoint_query(q_b)
+            q_a_adj_norm = q_a_adj / (np.linalg.norm(q_a_adj) + 1e-12)
+            q_b_priv = fwht_rotate(q_a_adj_norm, seed=seed_base)
+            cross_scores = server_index_enc @ q_b_priv
+            cross_top1 = int(np.argmax(cross_scores))
+            cross_cosine = float(cross_scores[cross_top1])
+
+            hit_private = (rot_top1 == plain_top1 == target_idx) and server_intact
+            hit_cross = cross_top1 == target_idx
+            all_ok = hit_private and hit_cross
+
+            doc_id, doc_text = docs_meta[rot_top1] if rot_top1 < len(docs_meta) else (f"DOC-{rot_top1}", "")
+            cross_id, cross_text = docs_meta[cross_top1] if cross_top1 < len(docs_meta) else (f"DOC-{cross_top1}", "")
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1e3, 2)
+            return (
+                int(HTTPStatus.OK),
+                {
+                    "status": "PASS" if all_ok else "FAIL",
+                    "query": query_clean or doc_id,
+                    "matched_by": matched_by,
+                    "corpus_docs": cache["n_docs"],
+                    "seed_server": seed_base,
+                    "ortho_seed": seed_val,
+                    "server_rewrites": 0,
+                    "server_index_intact": server_intact,
+                    "retrieved": {
+                        "index": rot_top1,
+                        "id": doc_id,
+                        "text": doc_text,
+                        "cosine": round(rot_cosine, 6),
+                        "plaintext_top1": plain_top1,
+                        "exact_hit": hit_private,
+                    },
+                    "isometry_error": float(f"{max_isometry_err:.3e}"),
+                    "isometry_error_str": f"{max_isometry_err:.2e}",
+                    "cross_model": {
+                        "from_dim": d_a,
+                        "to_dim": d_b,
+                        "zero_rebuild": True,
+                        "retrieved_index": cross_top1,
+                        "id": cross_id,
+                        "text": cross_text,
+                        "cosine": round(cross_cosine, 6),
+                        "exact_hit": hit_cross,
+                    },
+                    "elapsed_ms": elapsed_ms,
+                    "timestamp": utc_now_iso(),
+                },
+            )
+        except Exception as exc:
+            return (
+                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                {
+                    "status": "ERROR",
+                    "error": f"Plato Private RAG lab error: {str(exc)[:300]}",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 2),
+                    "timestamp": utc_now_iso(),
+                },
+            )
+
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             events_list = list(self._events)
@@ -1210,7 +1787,9 @@ class DashboardState:
             )
 
         projects = self._build_projects_summary()
+        xl_xvm = self._build_xl_xvm_telemetry()
         telemetry_snap["projects"] = projects
+        telemetry_snap["xl_xvm"] = xl_xvm
 
         return {
             "status": "ok",
@@ -1234,6 +1813,7 @@ class DashboardState:
             "projects": projects,
             "events": events_list,
             "telemetry": telemetry_snap,
+            "xl_xvm": xl_xvm,
         }
 
 
@@ -1345,6 +1925,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_html(PORTAL_ECOSYSTEM_HTML)
         elif path == "/portal/ci":
             self._send_html(PORTAL_CI_HTML)
+        elif path == "/portal/lab":
+            self._send_html(PORTAL_LAB_HTML)
+        elif path == "/portal/plato":
+            self._send_html(PORTAL_PLATO_HTML)
         elif path == "/assets/xeno_icons_sheet.png":
             asset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "xeno_icons_sheet.png")
             if os.path.isfile(asset_path):
@@ -1412,6 +1996,45 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed.query)
                 name = qs.get("name", [""])[0]
             status, payload = state.run_showcase(name)
+            self._send_json(payload, status=status)
+        elif path == "/api/lab/tfq-freivalds":
+            size = 128
+            if raw_body:
+                text_body = raw_body.decode("utf-8", errors="replace").strip()
+                try:
+                    data = json.loads(text_body)
+                    if isinstance(data, dict) and data.get("size") is not None:
+                        size = int(data["size"])
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
+            elif parsed.query:
+                qs = urllib.parse.parse_qs(parsed.query)
+                if "size" in qs:
+                    try:
+                        size = int(qs["size"][0])
+                    except ValueError:
+                        pass
+            status, payload = state.run_lab_tfq_freivalds(size=size)
+            self._send_json(payload, status=status)
+        elif path == "/api/lab/plato-rag":
+            query_txt = ""
+            doc_idx: Optional[int] = None
+            ortho_seed = 2026
+            if raw_body:
+                text_body = raw_body.decode("utf-8", errors="replace").strip()
+                try:
+                    data = json.loads(text_body)
+                    if isinstance(data, dict):
+                        query_txt = str(data.get("query") or "")
+                        if data.get("doc_idx") is not None:
+                            doc_idx = int(data["doc_idx"])
+                        if data.get("ortho_seed") is not None:
+                            ortho_seed = int(data["ortho_seed"])
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
+            status, payload = state.run_lab_plato_rag(
+                query=query_txt, doc_idx=doc_idx, ortho_seed=ortho_seed
+            )
             self._send_json(payload, status=status)
         else:
             self._send_json({"error": "Not found", "path": path}, status=HTTPStatus.NOT_FOUND)
@@ -3022,9 +3645,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="portal-section-title" style="display:flex;align-items:center;gap:10px;">
         <span class="x-sprite i-xvm" style="--sz:28px;"></span>
         <span>Dimension Access Portal</span>
-        <span class="portal-badge">4 LIVE MINI-PORTALS</span>
+        <span class="portal-badge">6 LIVE MINI-PORTALS</span>
       </div>
-      <div class="portal-section-sub">Embedded XENO dimensions · postMessage fanfare bridge active</div>
+      <div class="portal-section-sub" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span>Embedded XENO dimensions · postMessage fanfare bridge active</span>
+        <a class="portal-btn" href="http://127.0.0.1:8780" target="_blank" rel="noopener" style="border-color:rgba(224,176,92,0.58);color:#f5d38e;" title="Open live XENO-Browser on port 8780">
+          <span class="x-sprite i-reactor" style="--sz:15px;"></span> XENO-Browser :8780 ↗
+        </a>
+      </div>
     </div>
 
     <div class="portal-grid">
@@ -3032,7 +3660,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="portal-card-head">
           <div class="portal-card-meta">
             <div class="portal-card-title"><span class="x-sprite i-xvm" style="--sz:26px;"></span> XVM Arena &amp; Compressed Pager</div>
-            <div class="portal-card-route">/portal/xvm · 2 MiB window ⇄ 36 MiB .xnt arena</div>
+            <div class="portal-card-route">/portal/xvm · live XL+XVM 2 MiB window ⇄ compressed slabs</div>
           </div>
           <div class="portal-controls">
             <button class="portal-btn" data-portal-refresh="portalXvm" title="Refresh XVM Portal">↻ Refresh</button>
@@ -3047,7 +3675,39 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <article class="portal-card" style="--portal-accent: var(--cyan);">
         <div class="portal-card-head">
           <div class="portal-card-meta">
-            <div class="portal-card-title"><span class="x-sprite i-prism" style="--sz:26px;"></span> Live Showcase Sandbox</div>
+            <div class="portal-card-title"><span class="x-sprite i-vault" style="--sz:26px;"></span> BF16 XENO-TFQ + Freivalds Vault Lab</div>
+            <div class="portal-card-route">/portal/lab · live BF16 lossless pack + F_{2^61-1} 1-bit tamper</div>
+          </div>
+          <div class="portal-controls">
+            <button class="portal-btn" data-portal-refresh="portalLab" title="Refresh TFQ+Freivalds Lab">↻ Refresh</button>
+            <a class="portal-btn" href="/portal/lab" target="_blank" rel="noopener" title="Open TFQ+Freivalds Lab in new tab">↗ Pop-out</a>
+          </div>
+        </div>
+        <div class="portal-frame-wrap">
+          <iframe id="portalLab" class="portal-iframe" src="/portal/lab" data-src="/portal/lab" title="BF16 XENO-TFQ and Freivalds Vault Lab" loading="lazy"></iframe>
+        </div>
+      </article>
+
+      <article class="portal-card" style="--portal-accent: var(--brass);">
+        <div class="portal-card-head">
+          <div class="portal-card-meta">
+            <div class="portal-card-title"><span class="x-sprite i-prism" style="--sz:26px;"></span> Private RAG + Adjoint Plato's Key</div>
+            <div class="portal-card-route">/portal/plato · live FWHT key rotation + 64D→128D KV bridge</div>
+          </div>
+          <div class="portal-controls">
+            <button class="portal-btn" data-portal-refresh="portalPlato" title="Refresh Plato Private RAG Lab">↻ Refresh</button>
+            <a class="portal-btn" href="/portal/plato" target="_blank" rel="noopener" title="Open Plato Private RAG Lab in new tab">↗ Pop-out</a>
+          </div>
+        </div>
+        <div class="portal-frame-wrap">
+          <iframe id="portalPlato" class="portal-iframe" src="/portal/plato" data-src="/portal/plato" title="Private RAG and Adjoint Plato's Key Live Search" loading="lazy"></iframe>
+        </div>
+      </article>
+
+      <article class="portal-card" style="--portal-accent: var(--cyan);">
+        <div class="portal-card-head">
+          <div class="portal-card-meta">
+            <div class="portal-card-title"><span class="x-sprite i-pulse" style="--sz:26px;"></span> Live Showcase Sandbox</div>
             <div class="portal-card-route">/portal/showcases · Whitelisted 01 / 02 / 03 runner</div>
           </div>
           <div class="portal-controls">
@@ -4370,13 +5030,32 @@ PORTAL_XVM_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="top-row">
-    <span class="pill">XVM WINDOW: 2 MiB ACTIVE ⇄ 36 MiB .xnt</span>
-    <span class="pill em" id="pageStat">PAGE 00–01 RESIDENT · 18x RATIO</span>
+    <span class="pill" id="xlBackendPill">XL BACKEND: SYNCING...</span>
+    <span class="pill em" id="pageStat">RESIDENT: 0.0 / 2048 KB</span>
+  </div>
+
+  <div class="gauges" style="grid-template-columns: repeat(4, minmax(0, 1fr));">
+    <div class="gcard">
+      <div class="ghead"><span>Resident / Budget</span></div>
+      <strong id="xvmResKb" style="font-family:var(--mono);font-size:12px;color:#f2c97d;">0.0 / 2048 KB</strong>
+    </div>
+    <div class="gcard">
+      <div class="ghead"><span>Compressed Slabs</span></div>
+      <strong id="xvmSlabs" style="font-family:var(--mono);font-size:12px;color:#38bdf8;">0 slabs</strong>
+    </div>
+    <div class="gcard">
+      <div class="ghead"><span>Evictions</span></div>
+      <strong id="xvmEvictions" style="font-family:var(--mono);font-size:12px;color:#e0b05c;">0</strong>
+    </div>
+    <div class="gcard">
+      <div class="ghead"><span>SHA-256 Verified</span></div>
+      <strong id="xvmSha" style="font-family:var(--mono);font-size:12px;color:#34d399;">0 checks</strong>
+    </div>
   </div>
 
   <div class="arena-box">
     <div class="arena-head">
-      <span>Compressed Arena (36 × 1 MiB pages)</span>
+      <span>Compressed Arena (36 × 1 MiB pages · <span id="xlUsTxt">xl_us: —</span>)</span>
       <strong id="xvmOps">faults: 0 · hits: 0</strong>
     </div>
     <div id="pagesGrid" class="pages-grid"></div>
@@ -4429,9 +5108,7 @@ PORTAL_XVM_HTML = r"""<!DOCTYPE html>
     });
     faults += 1;
     hits += 7;
-    document.getElementById("pageStat").textContent =
-      `PAGE ${String(p1).padStart(2,"0")}–${String(p2).padStart(2,"0")} RESIDENT · 18x RATIO`;
-    document.getElementById("xvmOps").textContent = `faults: ${faults} · hits: ${hits}`;
+    document.getElementById("xvmOps").textContent = `PAGE ${String(p1).padStart(2,"0")}–${String(p2).padStart(2,"0")} · faults: ${faults} · hits: ${hits}`;
     winStart = (winStart + 1) % TOTAL_PAGES;
   }
   stepWindow();
@@ -4450,10 +5127,33 @@ PORTAL_XVM_HTML = r"""<!DOCTYPE html>
       document.getElementById("cpuFill").style.width = `${Math.min(100, Math.max(0, cpu))}%`;
       document.getElementById("ramTxt").textContent = `${mem.used_gb || 0}/${mem.total_gb || 0} GB (${ramPct.toFixed(0)}%)`;
       document.getElementById("ramFill").style.width = `${Math.min(100, Math.max(0, ramPct))}%`;
+
+      const xl = tel.xl_xvm || {};
+      const arena = xl.arena || {};
+      const backend = xl.backend || "xl-py-parity";
+      const resKb = (Number(arena.resident_bytes || 0) / 1024.0).toFixed(1);
+      const budKb = Math.round(Number(arena.budget_bytes || 2097152) / 1024.0);
+      const slabs = Number(arena.slabs || 0);
+      const evictions = Number(arena.evictions || 0);
+      const sha = Number(arena.sha256_verifications || 0);
+      const xlUs = Number(xl.xl_us || 0).toFixed(1);
+
+      const bp = document.getElementById("xlBackendPill");
+      bp.textContent = `XL BACKEND: ${backend}`;
+      const isNative = String(backend).includes("c99");
+      bp.style.borderColor = isNative ? "rgba(16,185,129,0.55)" : "rgba(224,176,92,0.55)";
+      bp.style.color = isNative ? "#6ee7b7" : "#f2c97d";
+
+      document.getElementById("pageStat").textContent = `RESIDENT: ${resKb} / ${budKb} KB`;
+      document.getElementById("xvmResKb").textContent = `${resKb} / ${budKb} KB`;
+      document.getElementById("xvmSlabs").textContent = `${slabs} slabs`;
+      document.getElementById("xvmEvictions").textContent = `${evictions}`;
+      document.getElementById("xvmSha").textContent = `${sha} verified`;
+      document.getElementById("xlUsTxt").textContent = `xl_rank: ${xlUs} µs`;
     } catch {}
   }
   pollTelemetry();
-  setInterval(pollTelemetry, 4500);
+  setInterval(pollTelemetry, 3500);
 
   const btn = document.getElementById("runMoeBtn");
   const out = document.getElementById("runOut");
@@ -5564,6 +6264,425 @@ PORTAL_CI_HTML = r"""<!DOCTYPE html>
   }
   poll();
   setInterval(poll, 10000);
+})();
+</script>
+</body>
+</html>
+"""
+
+PORTAL_LAB_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BF16 XENO-TFQ + Freivalds Vault Lab — XENO Dimension Portal</title>
+<style>
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --panel-2: #12151d;
+    --text: #f3efe6;
+    --dim: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.22);
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px);
+    background-size: 36px 36px;
+    color: var(--text); font-family: var(--mono); font-size: 12px;
+  }
+  .x-sprite {
+    display: inline-block; width: var(--sz, 22px); height: var(--sz, 22px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%; background-repeat: no-repeat; vertical-align: middle;
+  }
+  .x-sprite.i-vault { background-position: 66.666% 0%; }
+  .wrap { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ctrl-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 9px 11px; border-radius: 10px;
+    background: linear-gradient(180deg, #10131a, #0a0c10);
+    border: 1px solid var(--border);
+  }
+  .size-group { display: inline-flex; align-items: center; gap: 6px; }
+  .sz-btn {
+    border: 1px solid rgba(255,255,255,0.14); background: #141822; color: #cbd5e1;
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    padding: 5px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .sz-btn.active {
+    border-color: var(--brass); background: rgba(224,176,92,0.18); color: var(--brass-hi);
+  }
+  .run-btn {
+    display: inline-flex; align-items: center; gap: 7px;
+    border: 1px solid rgba(224,176,92,0.7);
+    background: linear-gradient(180deg, #271f13, #17120b);
+    color: #f5d38e; font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+    padding: 7px 12px; border-radius: 7px; cursor: pointer;
+    transition: transform 0.12s ease, box-shadow 0.15s ease;
+  }
+  .run-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 0 16px rgba(224,176,92,0.28); }
+  .run-btn:disabled { opacity: 0.6; cursor: wait; }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .tile {
+    background: linear-gradient(180deg, #0f1219, #090b10);
+    border: 1px solid rgba(224,176,92,0.18); border-radius: 9px; padding: 8px 10px;
+  }
+  .tile .lbl { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  .tile .val { font-size: 14px; font-weight: 700; margin-top: 3px; color: var(--brass-hi); }
+  .tile .val.ok { color: #34d399; }
+  .tile .val.cyan { color: var(--cyan); }
+  .tile .val.err { color: var(--rose); }
+  .tile .sub { font-size: 10px; color: #94a3b8; margin-top: 2px; }
+  pre.log {
+    margin: 0; padding: 9px 11px; border-radius: 9px;
+    background: #04060a; border: 1px solid rgba(56,189,248,0.2);
+    color: #cbd5e1; font-size: 10.5px; line-height: 1.45;
+    max-height: 112px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  @media (max-width: 520px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="ctrl-row">
+    <div class="size-group">
+      <span style="color:var(--dim);font-size:10.5px;">MATRIX:</span>
+      <button class="sz-btn" data-size="64">64×64</button>
+      <button class="sz-btn active" data-size="128">128×128</button>
+      <button class="sz-btn" data-size="256">256×256</button>
+    </div>
+    <button id="runVaultBtn" class="run-btn">
+      <span class="x-sprite i-vault" style="--sz:18px;"></span>
+      Run Real Vault + 1-Bit Tamper Test
+    </button>
+  </div>
+
+  <div class="grid">
+    <div class="tile">
+      <div class="lbl">XENO-TFQ Size</div>
+      <div id="mRatio" class="val cyan">—</div>
+      <div id="mBytes" class="sub">raw → compressed</div>
+    </div>
+    <div class="tile">
+      <div class="lbl">Tier-2 Exact</div>
+      <div id="mMemcmp" class="val ok">—</div>
+      <div id="mRmse" class="sub">Tier-1 4-bit RMSE</div>
+    </div>
+    <div class="tile">
+      <div class="lbl">Freivalds Clean</div>
+      <div id="mClean" class="val ok">—</div>
+      <div id="mBound" class="sub">F_{2^61-1} · 4 rounds</div>
+    </div>
+    <div class="tile">
+      <div class="lbl">1-Bit Matmul Flip</div>
+      <div id="mTamper" class="val">—</div>
+      <div id="mPos" class="sub">adversarial LSB xor</div>
+    </div>
+    <div class="tile">
+      <div class="lbl">Merkle 1-Bit Flip</div>
+      <div id="mMerkle" class="val">—</div>
+      <div id="mRoot" class="sub">SHA-256 vault root</div>
+    </div>
+    <div class="tile">
+      <div class="lbl">Total Latency</div>
+      <div id="mTime" class="val">—</div>
+      <div id="mStatus" class="sub">IDLE</div>
+    </div>
+  </div>
+
+  <pre id="labLog" class="log">Select matrix size (64 / 128 / 256) and click "Run Real Vault + 1-Bit Tamper Test" to execute live xeno_py.tfq + xeno_py.proof_ledger.freivalds_certify_matmul.</pre>
+</div>
+<script>
+(() => {
+  let selectedSize = 128;
+  const szBtns = Array.from(document.querySelectorAll(".sz-btn"));
+  szBtns.forEach((b) => {
+    b.addEventListener("click", () => {
+      selectedSize = Number(b.getAttribute("data-size") || 128);
+      szBtns.forEach((x) => x.classList.toggle("active", x === b));
+    });
+  });
+
+  const runBtn = document.getElementById("runVaultBtn");
+  const logEl = document.getElementById("labLog");
+
+  async function runLab() {
+    runBtn.disabled = true;
+    document.getElementById("mStatus").textContent = "RUNNING...";
+    logEl.textContent = `Running live BF16 XENO-TFQ (${selectedSize}x${selectedSize}) + Freivalds F_{2^61-1} 1-bit tamper test...`;
+    try {
+      const res = await fetch("/api/lab/tfq-freivalds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ size: selectedSize }),
+      });
+      const d = await res.json();
+      if (!res.ok || d.status !== "PASS") {
+        document.getElementById("mStatus").textContent = d.status || "ERROR";
+        logEl.textContent = JSON.stringify(d, null, 2);
+        return;
+      }
+      const tfq = d.tfq || {};
+      const fr = d.freivalds || {};
+      const mk = d.merkle || {};
+
+      document.getElementById("mRatio").textContent = `${tfq.ratio_pct}%`;
+      document.getElementById("mBytes").textContent = `${(tfq.raw_bytes/1024).toFixed(1)} → ${(tfq.tfq_bytes/1024).toFixed(1)} KiB`;
+      document.getElementById("mMemcmp").textContent = tfq.memcmp_zero ? "memcmp == 0" : "MISMATCH";
+      document.getElementById("mRmse").textContent = `T1 RMSE ${tfq.tier1_rmse}`;
+      document.getElementById("mClean").textContent = fr.clean_verified ? "PASS" : "FAIL";
+      document.getElementById("mBound").textContent = `bound <= ${fr.false_accept_bound}`;
+      document.getElementById("mTamper").textContent = fr.tamper_rejected ? "REJECTED" : "MISSED";
+      document.getElementById("mTamper").className = `val ${fr.tamper_rejected ? "ok" : "err"}`;
+      document.getElementById("mPos").textContent = `C[${(fr.tamper_bit_pos||[]).join(",")}] ^= 1`;
+      document.getElementById("mMerkle").textContent = mk.tamper_rejected ? "REJECTED" : "MISSED";
+      document.getElementById("mMerkle").className = `val ${mk.tamper_rejected ? "ok" : "err"}`;
+      document.getElementById("mRoot").textContent = `${String(mk.root_clean || "").slice(0, 14)}…`;
+      document.getElementById("mTime").textContent = `${d.elapsed_ms} ms`;
+      document.getElementById("mStatus").textContent = `PASS (${d.size}×${d.size})`;
+
+      logEl.textContent = [
+        `[PASS] BF16 XENO-TFQ (${d.size}x${d.size}): ${tfq.ratio_pct}% of raw (${tfq.savings_pct}% saved) | Tier-1 RMSE=${tfq.tier1_rmse} | Tier-2 memcmp==0 (${tfq.elapsed_ms} ms)`,
+        `[PASS] Freivalds ${fr.field} (4 rounds): clean=PASS | 1-bit flip at C[${(fr.tamper_bit_pos||[]).join(",")}] -> REJECTED (false_accept <= ${fr.false_accept_bound}, ${fr.elapsed_ms} ms)`,
+        `[PASS] Merkle SHA-256: clean=${String(mk.root_clean||"").slice(0,24)}... != tampered=${String(mk.root_tampered||"").slice(0,24)}...`,
+      ].join("\n");
+
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "xeno-fanfare", style: "oriental", label: `TFQ + Freivalds ${d.size}x${d.size} PASS` },
+          "*"
+        );
+      }
+    } catch (err) {
+      logEl.textContent = `Request failed: ${err}`;
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  runBtn.addEventListener("click", runLab);
+})();
+</script>
+</body>
+</html>
+"""
+
+PORTAL_PLATO_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Private RAG + Adjoint Plato's Key — XENO Dimension Portal</title>
+<style>
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --text: #f3efe6;
+    --dim: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.22);
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px);
+    background-size: 36px 36px;
+    color: var(--text); font-family: var(--mono); font-size: 12px;
+  }
+  .x-sprite {
+    display: inline-block; width: var(--sz, 20px); height: var(--sz, 20px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%; background-repeat: no-repeat; vertical-align: middle;
+  }
+  .x-sprite.i-prism { background-position: 100% 100%; }
+  .wrap { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 9px; }
+  .row {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 9px;
+    background: linear-gradient(180deg, #10131a, #0a0c10);
+    border: 1px solid var(--border);
+  }
+  .qinput {
+    flex: 1 1 160px; background: #05070b; color: var(--text);
+    border: 1px solid rgba(56,189,248,0.3); border-radius: 6px;
+    padding: 6px 9px; font-family: var(--mono); font-size: 11.5px;
+  }
+  .qinput:focus { outline: none; border-color: var(--brass); }
+  .sel {
+    background: #141822; color: var(--text);
+    border: 1px solid rgba(224,176,92,0.35); border-radius: 6px;
+    padding: 5px 8px; font-family: var(--mono); font-size: 11px;
+  }
+  .seed-btn {
+    border: 1px solid rgba(255,255,255,0.14); background: #141822; color: #cbd5e1;
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    padding: 5px 9px; border-radius: 6px; cursor: pointer;
+  }
+  .seed-btn.active { border-color: var(--cyan); background: rgba(56,189,248,0.16); color: #bae6fd; }
+  .run-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid rgba(224,176,92,0.7);
+    background: linear-gradient(180deg, #271f13, #17120b);
+    color: #f5d38e; font-family: var(--mono); font-size: 11px; font-weight: 700;
+    padding: 6px 11px; border-radius: 7px; cursor: pointer;
+  }
+  .run-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 0 14px rgba(224,176,92,0.26); }
+  .run-btn:disabled { opacity: 0.6; cursor: wait; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+  .card {
+    background: linear-gradient(180deg, #0f1219, #090b10);
+    border: 1px solid rgba(224,176,92,0.18); border-radius: 8px; padding: 7px 9px;
+  }
+  .card .lbl { font-size: 9.5px; color: var(--dim); text-transform: uppercase; }
+  .card .val { font-size: 13px; font-weight: 700; margin-top: 2px; color: var(--brass-hi); }
+  .card .val.ok { color: #34d399; }
+  .card .val.cyan { color: var(--cyan); }
+  .doc-box {
+    background: #04060a; border: 1px solid rgba(56,189,248,0.22); border-radius: 9px;
+    padding: 9px 11px; font-size: 11px; line-height: 1.45; color: #e2e8f0;
+  }
+  .doc-id { color: var(--brass-hi); font-weight: 700; }
+  @media (max-width: 540px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="row">
+    <input id="qInput" class="qinput" type="text" placeholder="Query (e.g. key rotation, BF16 vault, failover)..." value="key rotation FWHT" />
+    <select id="docSelect" class="sel" title="Target enterprise document">
+      <option value="0">RUNBOOK-01 (Failover)</option>
+      <option value="1" selected>SEC-POL-04 (Key Rotation)</option>
+      <option value="2">API-SPEC-9 (Rate Limit)</option>
+      <option value="3">INC-2026-7 (T4 PCIe)</option>
+      <option value="4">ARCH-LLM-2 (BF16 Vault)</option>
+      <option value="5">BILLING-12 (HMAC-SHA256)</option>
+      <option value="6">K8S-OPS-03 (Pod Guard)</option>
+      <option value="7">ML-EVAL-08 (Pruning Gate)</option>
+    </select>
+  </div>
+
+  <div class="row" style="justify-content:space-between;">
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      <span style="color:var(--dim);font-size:10.5px;">ORTHO_SEED:</span>
+      <button class="seed-btn" data-seed="1001">1001</button>
+      <button class="seed-btn active" data-seed="2026">2026</button>
+      <button class="seed-btn" data-seed="9999">9999</button>
+    </div>
+    <button id="runPlatoBtn" class="run-btn">
+      <span class="x-sprite i-prism" style="--sz:16px;"></span>
+      Search + Rotate Key
+    </button>
+  </div>
+
+  <div class="metrics">
+    <div class="card">
+      <div class="lbl">Private Cosine</div>
+      <div id="pCos" class="val ok">—</div>
+    </div>
+    <div class="card">
+      <div class="lbl">Isometry Err</div>
+      <div id="pErr" class="val cyan">—</div>
+    </div>
+    <div class="card">
+      <div class="lbl">Server Rewrites</div>
+      <div id="pRewrites" class="val ok">0 B</div>
+    </div>
+    <div class="card">
+      <div class="lbl">64D→128D Bridge</div>
+      <div id="pBridge" class="val">—</div>
+    </div>
+  </div>
+
+  <div id="pResult" class="doc-box">
+    Pick a doc or enter a query, rotate <code>ortho_seed</code> (1001 → 2026 → 9999), and run live FWHT private search + 64D→128D Adjoint Plato KV Bridge with 0 server rewrites.
+  </div>
+</div>
+<script>
+(() => {
+  let seed = 2026;
+  const seedBtns = Array.from(document.querySelectorAll(".seed-btn"));
+  seedBtns.forEach((b) => {
+    b.addEventListener("click", () => {
+      seed = Number(b.getAttribute("data-seed") || 2026);
+      seedBtns.forEach((x) => x.classList.toggle("active", x === b));
+    });
+  });
+
+  const qInput = document.getElementById("qInput");
+  const docSel = document.getElementById("docSelect");
+  const runBtn = document.getElementById("runPlatoBtn");
+  const resBox = document.getElementById("pResult");
+
+  docSel.addEventListener("change", () => {
+    qInput.value = "";
+  });
+
+  async function runSearch() {
+    runBtn.disabled = true;
+    resBox.textContent = `Running live FWHT rotation (server=1001 → client=${seed}) + 64D→128D KV Bridge...`;
+    try {
+      const res = await fetch("/api/lab/plato-rag", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: qInput.value.trim(),
+          doc_idx: Number(docSel.value),
+          ortho_seed: seed,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok || d.status !== "PASS") {
+        resBox.textContent = JSON.stringify(d, null, 2);
+        return;
+      }
+      const r = d.retrieved || {};
+      const cm = d.cross_model || {};
+      document.getElementById("pCos").textContent = Number(r.cosine || 0).toFixed(4);
+      document.getElementById("pErr").textContent = d.isometry_error_str || String(d.isometry_error);
+      document.getElementById("pRewrites").textContent = `${d.server_rewrites} B`;
+      document.getElementById("pBridge").textContent = cm.exact_hit ? `HIT (${Number(cm.cosine||0).toFixed(3)})` : "MISS";
+      document.getElementById("pBridge").className = `val ${cm.exact_hit ? "ok" : ""}`;
+
+      resBox.innerHTML =
+        `<div><span class="doc-id">[${r.id}]</span> ${r.text}</div>` +
+        `<div style="margin-top:6px;color:#8b93a7;font-size:10.5px;">` +
+        `seed 1001 → ${d.ortho_seed} · corpus=${d.corpus_docs} docs · 0 server rewrites · ` +
+        `64D→128D Adjoint Bridge: [${cm.id}] (${d.elapsed_ms} ms)` +
+        `</div>`;
+
+      if (r.exact_hit && window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "xeno-fanfare", style: "oriental", label: `Plato RAG [${r.id}] seed=${d.ortho_seed}` },
+          "*"
+        );
+      }
+    } catch (err) {
+      resBox.textContent = `Request failed: ${err}`;
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  runBtn.addEventListener("click", runSearch);
 })();
 </script>
 </body>
