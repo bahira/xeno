@@ -94,7 +94,7 @@ def main():
         if isinstance(mod, m.Lfm3ShortConv):
             def hook(mod_, args_, kwargs_, out_, L=mod.conv_kernel_size, layer=mod.layer_idx):
                 hs = args_[0] if args_ else kwargs_["hidden_states"]
-                conv_states[layer] = hs[0].detach()[:, -L:].contiguous()
+                conv_states[layer] = hs[0][-L:, :].contiguous()  # last L tokens, full hidden
             handles.append(mod.register_forward_hook(hook, with_kwargs=True))
     with torch.no_grad():
         full_logits = model(ids).logits[0].float()
