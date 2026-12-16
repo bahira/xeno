@@ -1,0 +1,146 @@
+{
+  "model": "LiquidAI/LFM3-1.7B",
+  "tokens": 64,
+  "delta_cut": 28.0,
+  "full_ce": 2.456751206091986,
+  "full_ppl": 11.666846722880713,
+  "pruned_ce": 2.4567513780166683,
+  "pruned_ppl": 11.666848728699804,
+  "lm_argmax_match": "64/64",
+  "attention_layers_measured": [
+    2,
+    6,
+    10,
+    14,
+    18,
+    22
+  ],
+  "attention_prune": {
+    "2": {
+      "heads": 1024,
+      "top1_match": "1024/1024",
+      "mean_cos": 1.0,
+      "surviving_vecs": 33280,
+      "dense_evals": 66473
+    },
+    "6": {
+      "heads": 1024,
+      "top1_match": "1024/1024",
+      "mean_cos": 1.0,
+      "surviving_vecs": 33280,
+      "dense_evals": 66515
+    },
+    "10": {
+      "heads": 1024,
+      "top1_match": "1024/1024",
+      "mean_cos": 1.0,
+      "surviving_vecs": 33280,
+      "dense_evals": 66517
+    },
+    "14": {
+      "heads": 1024,
+      "top1_match": "1024/1024",
+      "mean_cos": 1.0,
+      "surviving_vecs": 33280,
+      "dense_evals": 66495
+    },
+    "18": {
+      "heads": 1024,
+      "top1_match": "1024/1024",
+      "mean_cos": 1.0,
+      "surviving_vecs": 33280,
+      "dense_evals": 47744
+    },
+    "22": {
+      "heads": 1024,
+      "top1_match": "1024/1024",
+      "mean_cos": 1.0,
+      "surviving_vecs": 33280,
+      "dense_evals": 66471
+    }
+  },
+  "conv_state_v7": {
+    "layer0": {
+      "orig_bytes": 896,
+      "v7_bytes": 16987,
+      "ratio_pct": 1895.87,
+      "lossless": true
+    },
+    "layer1": {
+      "orig_bytes": 896,
+      "v7_bytes": 16991,
+      "ratio_pct": 1896.32,
+      "lossless": true
+    },
+    "layer3": {
+      "orig_bytes": 896,
+      "v7_bytes": 16992,
+      "ratio_pct": 1896.43,
+      "lossless": true
+    },
+    "layer5": {
+      "orig_bytes": 896,
+      "v7_bytes": 16987,
+      "ratio_pct": 1895.87,
+      "lossless": true
+    },
+    "layer7": {
+      "orig_bytes": 896,
+      "v7_bytes": 16990,
+      "ratio_pct": 1896.21,
+      "lossless": true
+    },
+    "layer9": {
+      "orig_bytes": 896,
+      "v7_bytes": 16989,
+      "ratio_pct": 1896.09,
+      "lossless": true
+    },
+    "layer11": {
+      "orig_bytes": 896,
+      "v7_bytes": 16989,
+      "ratio_pct": 1896.09,
+      "lossless": true
+    },
+    "layer13": {
+      "orig_bytes": 896,
+      "v7_bytes": 16996,
+      "ratio_pct": 1896.88,
+      "lossless": true
+    },
+    "layer15": {
+      "orig_bytes": 896,
+      "v7_bytes": 16996,
+      "ratio_pct": 1896.88,
+      "lossless": true
+    },
+    "layer17": {
+      "orig_bytes": 896,
+      "v7_bytes": 16990,
+      "ratio_pct": 1896.21,
+      "lossless": true
+    },
+    "layer19": {
+      "orig_bytes": 896,
+      "v7_bytes": 16995,
+      "ratio_pct": 1896.76,
+      "lossless": true
+    },
+    "layer21": {
+      "orig_bytes": 896,
+      "v7_bytes": 16994,
+      "ratio_pct": 1896.65,
+      "lossless": true
+    },
+    "layer23": {
+      "orig_bytes": 896,
+      "v7_bytes": 16994,
+      "ratio_pct": 1896.65,
+      "lossless": true
+    }
+  },
+  "not_measured": [
+    "perplexity over a long context: 64 tokens only, one text slice",
+    "sliding-window layers were left untouched (their window mask is not reproduced by the pruning engine), so only full-attention layers are pruned"
+  ]
+}
