@@ -1,0 +1,31 @@
+{
+  "repository_commit": "375c5536d7cd475a27b485db2c8fd8b1e1489f72",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "python": "3.13.18",
+  "nvidia_smi": "Wed Dec 16 12:46:26 2026       \n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI 580.82.07              Driver Version: 580.82.07      CUDA Version: 13.0     |\n+-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|                                         |                        |               MIG M. |\n|=========================================+========================+======================|\n|   0  Tesla T4                       Off |   00000000:00:04.0 Off |                    0 |\n| N/A   47C    P0             38W /   70W |       0MiB /  15360MiB |    100%      Default |\n|                                         |                        |                  N/A |\n+-----------------------------------------+------------------------+----------------------+\n\n+-----------------------------------------------------------------------------------------+\n| Processes:                                                                              |\n|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n|        ID   ID                                                               Usage      |\n|=========================================================================================|\n|  No running processes found                                                             |\n+-----------------------------------------------------------------------------------------+\n",
+  "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Aug_20_01:58:59_PM_PDT_2025\nCuda compilation tools, release 13.0, V13.0.88\nBuild cuda_13.0.r13.0/compiler.36424714_0\n",
+  "arch": "sm_75",
+  "created_unix": 1797425186.2001185,
+  "results": {
+    "top7": {
+      "returncode": 0,
+      "stdout": "🚀 GPU CUDA Lossless Top7-3Bit (4096x8192 BF16, 0.20% CSR outliers):\n   Raw BF16 (uint4)       : 0.654 ms | VRAM = 102.68 GB/s\n   Top7-3Bit (Coalesced)  : 0.209 ms | VRAM = 222.58 GB/s | Eff. BF16 BW = 320.97 GB/s\n   Speedup vs Raw uint4   : ×3.13 | max|dy| vs FP64 = 2.615e-05\n",
+      "stderr": ""
+    },
+    "holder_kv": {
+      "returncode": 0,
+      "stdout": "🌌 CUDA Hölder Fused (524,288 tokens = 256 MiB hors-L2):\n   Élagués = 97.50% | Hits BF=2136 vs Hölder=2136 (Recall 100% = TRUE)\n   Bruteforce = 1.573 ms (170.6 GB/s) | Hölder Fused = 0.080 ms (3345.0 GB/s equiv.) -> Speedup ×19.60\n",
+      "stderr": ""
+    },
+    "wave3d": {
+      "returncode": 0,
+      "stdout": "🌊 XENO-WAVE 3D (512x512x512 = 134.2M voxels, 12 steps):\n   Tuiles actives : 3640 / 262144 (98.61% élaguées) | VRAM : 1536.0 -> 24.3 MiB (×63.1)\n   Temps          : Raw = 91.60 ms | XENO = 1.48 ms (Speedup ×61.86) | Diffs = 0 (memcmp == 0 : PASS)\n",
+      "stderr": ""
+    },
+    "vocab_horizon": {
+      "returncode": 0,
+      "stdout": "CUDA VocabHorizon Fused LM-Head (V=151936, D=896, NP=2374):\n  Exact argmax: BF=12605 (2638.1223) vs VH=12605 | Match=TRUE | Pruned=99.79% (5/2374 pages opened)\n  Dense=6.339 ms (85.9 GB/s) | VocabHorizon=0.126 ms -> Speedup x50.17\n",
+      "stderr": ""
+    }
+  }
+}
