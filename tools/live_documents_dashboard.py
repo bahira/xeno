@@ -1,0 +1,2466 @@
+#!/usr/bin/env python3
+"""
+Live Documents Observatory — Real-Time Filesystem & Telemetry Dashboard.
+
+Pure Python 3 standard library web server (zero third-party dependencies) that
+monitors a root directory (default: C:\\Users\\Yuri\\Documents) and streams live
+CREATED / MODIFIED / DELETED filesystem events plus machine, Git, and GitHub
+Actions CI telemetry to a modern dark-mode web UI via SSE (/events) and REST
+(/api/snapshot, /api/telemetry).
+
+Usage:
+    python tools/live_documents_dashboard.py --port 8765 --root "C:\\Users\\Yuri\\Documents" --open
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import ctypes
+import datetime
+import json
+import os
+import platform
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+
+DEFAULT_ROOT = r"C:\Users\Yuri\Documents"
+DEFAULT_GIT_REPO = r"C:\Users\Yuri\Documents\XENO-2765"
+DEFAULT_GH_REPO = "bahira/xeno"
+DEFAULT_PORT = 8765
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_POLL_INTERVAL = 1.0
+DEFAULT_TELEMETRY_INTERVAL = 12.0
+MAX_EVENTS = 1000
+MAX_CLIENT_QUEUE = 256
+
+IGNORED_DIR_NAMES: Set[str] = {
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+}
+
+# Subpaths inside .git to skip so git metadata stays fast while still ignoring
+# heavy object packs and loose objects.
+IGNORED_GIT_SUBDIRS: Set[str] = {
+    "objects",
+    "logs",
+    "refs",
+    "hooks",
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def local_now_str() -> str:
+    return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def format_bytes(num_bytes: int) -> str:
+    if num_bytes < 0:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(num_bytes)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+# ---------------------------------------------------------------------------
+# System CPU / RAM Telemetry (Pure Stdlib: Win32 ctypes -> PowerShell -> POSIX)
+# ---------------------------------------------------------------------------
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+class SystemMetricsCollector:
+    """Collects CPU %, RAM usage, host info, and uptime using Python stdlib."""
+
+    def __init__(self) -> None:
+        self._prev_cpu: Optional[Tuple[int, int, int]] = None
+        self._lock = threading.Lock()
+        self._is_windows = os.name == "nt"
+        if self._is_windows:
+            # Prime baseline CPU counters for accurate delta calculation.
+            self._prev_cpu = self._win32_cpu_times()
+
+    @staticmethod
+    def _ft_to_int(ft: _FILETIME) -> int:
+        return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+    def _win32_cpu_times(self) -> Optional[Tuple[int, int, int]]:
+        try:
+            idle = _FILETIME()
+            kernel = _FILETIME()
+            user = _FILETIME()
+            ok = ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+            )
+            if not ok:
+                return None
+            return (self._ft_to_int(idle), self._ft_to_int(kernel), self._ft_to_int(user))
+        except Exception:
+            return None
+
+    def _win32_cpu_percent(self) -> Optional[float]:
+        with self._lock:
+            now = self._win32_cpu_times()
+            if now is None:
+                return None
+            prev = self._prev_cpu
+            self._prev_cpu = now
+            if prev is None:
+                time.sleep(0.08)
+                now2 = self._win32_cpu_times()
+                if now2 is None:
+                    return None
+                prev = now
+                self._prev_cpu = now2
+                now = now2
+            d_idle = now[0] - prev[0]
+            d_kernel = now[1] - prev[1]
+            d_user = now[2] - prev[2]
+            total = d_kernel + d_user
+            if total <= 0:
+                return 0.0
+            busy = max(0, total - d_idle)
+            return round(min(100.0, max(0.0, (busy / total) * 100.0)), 1)
+
+    @staticmethod
+    def _win32_memory() -> Optional[Dict[str, Any]]:
+        try:
+            mem = _MEMORYSTATUSEX()
+            mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            ok = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+            if not ok:
+                return None
+            total = int(mem.ullTotalPhys)
+            avail = int(mem.ullAvailPhys)
+            used = max(0, total - avail)
+            pct = round((used / total) * 100.0, 1) if total > 0 else float(mem.dwMemoryLoad)
+            return {
+                "total_bytes": total,
+                "used_bytes": used,
+                "available_bytes": avail,
+                "percent": pct,
+                "total_gb": round(total / (1024**3), 2),
+                "used_gb": round(used / (1024**3), 2),
+                "available_gb": round(avail / (1024**3), 2),
+            }
+        except Exception:
+            return None
+
+    @staticmethod
+    def _win32_uptime_seconds() -> Optional[int]:
+        try:
+            ms = ctypes.windll.kernel32.GetTickCount64()
+            return int(ms // 1000)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _powershell_fallback() -> Dict[str, Any]:
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            (
+                "$os = Get-CimInstance Win32_OperatingSystem; "
+                "$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "
+                "@{cpu=$cpu; total_kb=$os.TotalVisibleMemorySize; free_kb=$os.FreePhysicalMemory} | ConvertTo-Json -Compress"
+            ),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=6, check=False
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                total = int(data.get("total_kb", 0)) * 1024
+                free = int(data.get("free_kb", 0)) * 1024
+                used = max(0, total - free)
+                pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+                return {
+                    "cpu_percent": round(float(data.get("cpu") or 0.0), 1),
+                    "memory": {
+                        "total_bytes": total,
+                        "used_bytes": used,
+                        "available_bytes": free,
+                        "percent": pct,
+                        "total_gb": round(total / (1024**3), 2),
+                        "used_gb": round(used / (1024**3), 2),
+                        "available_gb": round(free / (1024**3), 2),
+                    },
+                    "source": "powershell-cim",
+                }
+        except Exception:
+            pass
+        return {}
+
+    @staticmethod
+    def _posix_memory() -> Optional[Dict[str, Any]]:
+        meminfo = "/proc/meminfo"
+        if not os.path.exists(meminfo):
+            return None
+        try:
+            vals: Dict[str, int] = {}
+            with open(meminfo, "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        vals[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            total = vals.get("MemTotal", 0)
+            avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+            used = max(0, total - avail)
+            pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+            return {
+                "total_bytes": total,
+                "used_bytes": used,
+                "available_bytes": avail,
+                "percent": pct,
+                "total_gb": round(total / (1024**3), 2),
+                "used_gb": round(used / (1024**3), 2),
+                "available_gb": round(avail / (1024**3), 2),
+            }
+        except Exception:
+            return None
+
+    def collect(self) -> Dict[str, Any]:
+        cpu_pct: Optional[float] = None
+        mem: Optional[Dict[str, Any]] = None
+        uptime_sec: Optional[int] = None
+        source = "stdlib"
+
+        if self._is_windows:
+            cpu_pct = self._win32_cpu_percent()
+            mem = self._win32_memory()
+            uptime_sec = self._win32_uptime_seconds()
+            source = "win32-ctypes"
+            if cpu_pct is None or mem is None:
+                fb = self._powershell_fallback()
+                if fb:
+                    cpu_pct = fb.get("cpu_percent", cpu_pct)
+                    mem = fb.get("memory", mem)
+                    source = fb.get("source", source)
+        else:
+            mem = self._posix_memory()
+            try:
+                load1, _, _ = os.getloadavg()
+                cores = os.cpu_count() or 1
+                cpu_pct = round(min(100.0, (load1 / cores) * 100.0), 1)
+                source = "posix-proc"
+            except Exception:
+                cpu_pct = 0.0
+
+        return {
+            "hostname": platform.node() or "localhost",
+            "os": f"{platform.system()} {platform.release()}",
+            "python": platform.python_version(),
+            "cpu_cores": os.cpu_count() or 1,
+            "cpu_percent": cpu_pct if cpu_pct is not None else 0.0,
+            "memory": mem
+            or {
+                "total_bytes": 0,
+                "used_bytes": 0,
+                "available_bytes": 0,
+                "percent": 0.0,
+                "total_gb": 0.0,
+                "used_gb": 0.0,
+                "available_gb": 0.0,
+            },
+            "uptime_seconds": uptime_sec,
+            "source": source,
+        }
+
+
+# ---------------------------------------------------------------------------
+# SSE Fan-Out Broker
+# ---------------------------------------------------------------------------
+
+
+class EventBroker:
+    """Thread-safe pub/sub fan-out for Server-Sent Events clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: Set[queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]] = set()
+
+    def subscribe(self) -> queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]:
+        q: queue.Queue[Optional[Tuple[str, Dict[str, Any]]]] = queue.Queue(
+            maxsize=MAX_CLIENT_QUEUE
+        )
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_name: str, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait((event_name, payload))
+            except queue.Full:
+                # Drop oldest message so slow browsers never stall the watcher.
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait((event_name, payload))
+                except queue.Full:
+                    pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def client_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+
+# ---------------------------------------------------------------------------
+# Live Documents Watcher & Telemetry State
+# ---------------------------------------------------------------------------
+
+
+class DashboardState:
+    """Owns the live filesystem watcher, telemetry collector, and shared state."""
+
+    def __init__(
+        self,
+        root_dir: str,
+        git_repo: str = DEFAULT_GIT_REPO,
+        gh_repo: str = DEFAULT_GH_REPO,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        telemetry_interval: float = DEFAULT_TELEMETRY_INTERVAL,
+    ) -> None:
+        self.root_dir = os.path.abspath(root_dir)
+        self.git_repo = os.path.abspath(git_repo)
+        self.gh_repo = gh_repo
+        self.poll_interval = max(0.25, poll_interval)
+        self.telemetry_interval = max(3.0, telemetry_interval)
+
+        self.started_at = time.time()
+        self.broker = EventBroker()
+        self._sys_metrics = SystemMetricsCollector()
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._telemetry_wake = threading.Event()
+
+        # Filesystem state
+        self._events: Deque[Dict[str, Any]] = collections.deque(maxlen=MAX_EVENTS)
+        self._event_seq = 0
+        self._counts_by_type: Dict[str, int] = {"CREATED": 0, "MODIFIED": 0, "DELETED": 0}
+        self._project_changes: Dict[str, int] = {}
+        self._project_last_event: Dict[str, str] = {}
+        self._project_file_counts: Dict[str, int] = {}
+        self._watched_files = 0
+        self._scan_count = 0
+        self._last_scan_ms = 0.0
+        self._scan_ready = False
+        self._root_exists = os.path.isdir(self.root_dir)
+
+        # Telemetry state
+        self._telemetry: Dict[str, Any] = {
+            "refreshed_at": None,
+            "system": self._sys_metrics.collect(),
+            "projects": [],
+            "git": {
+                "repo": self.git_repo,
+                "branch": None,
+                "dirty_count": 0,
+                "commits": [],
+                "available": False,
+                "error": "Loading...",
+            },
+            "ci": {
+                "repo": self.gh_repo,
+                "runs": [],
+                "available": False,
+                "error": "Loading...",
+            },
+        }
+
+        self._watcher_thread: Optional[threading.Thread] = None
+        self._telemetry_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._watcher_thread = threading.Thread(
+            target=self._watcher_loop, name="documents-watcher", daemon=True
+        )
+        self._telemetry_thread = threading.Thread(
+            target=self._telemetry_loop, name="telemetry-poller", daemon=True
+        )
+        self._watcher_thread.start()
+        self._telemetry_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._telemetry_wake.set()
+        self.broker.close_all()
+        if self._watcher_thread and self._watcher_thread.is_alive():
+            self._watcher_thread.join(timeout=2.5)
+        if self._telemetry_thread and self._telemetry_thread.is_alive():
+            self._telemetry_thread.join(timeout=2.5)
+
+    def trigger_telemetry_refresh(self) -> None:
+        self._telemetry_wake.set()
+
+    def clear_events(self) -> None:
+        with self._lock:
+            self._events.clear()
+            self._counts_by_type = {"CREATED": 0, "MODIFIED": 0, "DELETED": 0}
+            self._project_changes.clear()
+            self._project_last_event.clear()
+
+    # -- Fast os.scandir Recursive Scanner --
+
+    def _scan_tree(self) -> Tuple[Dict[str, Tuple[int, int]], Dict[str, int]]:
+        """
+        Scan self.root_dir using os.scandir (fast on Windows because DirEntry.stat
+        reads cached Win32 FindData without extra syscalls).
+
+        Returns:
+            files_map: {rel_path_posix: (mtime_ns, size_bytes)}
+            project_file_counts: {top_level_folder: file_count}
+        """
+        files_map: Dict[str, Tuple[int, int]] = {}
+        project_file_counts: Dict[str, int] = {}
+
+        if not os.path.isdir(self.root_dir):
+            return files_map, project_file_counts
+
+        root_dir = self.root_dir
+        stack: List[Tuple[str, str, str, bool]] = [(root_dir, "", "", False)]
+        # Tuple: (abs_dir, rel_prefix, top_project, inside_dot_git)
+
+        while stack and not self._stop_event.is_set():
+            curr_dir, rel_prefix, top_proj, in_git = stack.pop()
+            try:
+                with os.scandir(curr_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            continue
+
+                        if is_dir:
+                            if name in IGNORED_DIR_NAMES:
+                                continue
+                            if in_git and name in IGNORED_GIT_SUBDIRS:
+                                continue
+                            next_in_git = in_git or (name == ".git")
+                            next_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                            next_proj = top_proj if top_proj else name
+                            if not top_proj and name not in project_file_counts:
+                                project_file_counts[name] = 0
+                            stack.append((entry.path, next_rel, next_proj, next_in_git))
+                        else:
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                            proj = top_proj if top_proj else "(root)"
+                            files_map[rel_path] = (st.st_mtime_ns, st.st_size)
+                            project_file_counts[proj] = project_file_counts.get(proj, 0) + 1
+            except OSError:
+                continue
+
+        return files_map, project_file_counts
+
+    def _watcher_loop(self) -> None:
+        prev_files: Dict[str, Tuple[int, int]] = {}
+        initialized = False
+
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+            self._root_exists = os.path.isdir(self.root_dir)
+            curr_files, proj_counts = self._scan_tree()
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            if self._stop_event.is_set():
+                break
+
+            new_events: List[Dict[str, Any]] = []
+            now_iso = utc_now_iso()
+            now_local = local_now_str()
+            now_ts = time.time()
+
+            if initialized:
+                # Detect CREATED & MODIFIED
+                for rel_path, (mtime_ns, size) in curr_files.items():
+                    old = prev_files.get(rel_path)
+                    if old is None:
+                        ev_type = "CREATED"
+                    elif old[0] != mtime_ns or old[1] != size:
+                        ev_type = "MODIFIED"
+                    else:
+                        continue
+                    proj = rel_path.split("/", 1)[0] if "/" in rel_path else "(root)"
+                    new_events.append(
+                        {
+                            "type": ev_type,
+                            "path": rel_path,
+                            "project": proj,
+                            "size": size,
+                            "size_human": format_bytes(size),
+                            "timestamp": now_iso,
+                            "time_local": now_local,
+                            "ts": now_ts,
+                        }
+                    )
+
+                # Detect DELETED
+                for rel_path, (_, old_size) in prev_files.items():
+                    if rel_path not in curr_files:
+                        proj = rel_path.split("/", 1)[0] if "/" in rel_path else "(root)"
+                        new_events.append(
+                            {
+                                "type": "DELETED",
+                                "path": rel_path,
+                                "project": proj,
+                                "size": old_size,
+                                "size_human": format_bytes(old_size),
+                                "timestamp": now_iso,
+                                "time_local": now_local,
+                                "ts": now_ts,
+                            }
+                        )
+            else:
+                initialized = True
+
+            prev_files = curr_files
+
+            published_events: List[Dict[str, Any]] = []
+            with self._lock:
+                self._watched_files = len(curr_files)
+                self._project_file_counts = proj_counts
+                self._last_scan_ms = elapsed_ms
+                self._scan_count += 1
+                self._scan_ready = True
+
+                for ev in new_events:
+                    self._event_seq += 1
+                    ev["id"] = self._event_seq
+                    self._events.append(ev)
+                    self._counts_by_type[ev["type"]] = (
+                        self._counts_by_type.get(ev["type"], 0) + 1
+                    )
+                    proj = ev["project"]
+                    self._project_changes[proj] = self._project_changes.get(proj, 0) + 1
+                    self._project_last_event[proj] = ev["timestamp"]
+                    published_events.append(ev)
+
+            for ev in published_events:
+                self.broker.publish("fs", ev)
+
+            if published_events or self._scan_count == 1:
+                self.broker.publish("stats", self._build_stats_summary())
+
+            self._stop_event.wait(self.poll_interval)
+
+    # -- Telemetry Collectors (Git, GitHub Actions, Active Projects, System) --
+
+    def _collect_git_telemetry(self) -> Dict[str, Any]:
+        repo = self.git_repo
+        if not os.path.isdir(repo):
+            return {
+                "repo": repo,
+                "branch": None,
+                "dirty_count": 0,
+                "commits": [],
+                "available": False,
+                "error": f"Repository directory not found: {repo}",
+            }
+
+        try:
+            log_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    repo,
+                    "log",
+                    "-n",
+                    "5",
+                    "--pretty=format:%h%x1f%an%x1f%ar%x1f%s",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+            if log_proc.returncode != 0:
+                return {
+                    "repo": repo,
+                    "branch": None,
+                    "dirty_count": 0,
+                    "commits": [],
+                    "available": False,
+                    "error": (log_proc.stderr or "git log failed").strip()[:180],
+                }
+
+            commits: List[Dict[str, str]] = []
+            for line in log_proc.stdout.splitlines():
+                parts = line.split("\x1f")
+                if len(parts) == 4:
+                    commits.append(
+                        {
+                            "hash": parts[0],
+                            "author": parts[1],
+                            "relative_time": parts[2],
+                            "subject": parts[3],
+                        }
+                    )
+
+            branch_proc = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else "unknown"
+
+            status_proc = subprocess.run(
+                ["git", "-C", repo, "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            dirty_count = (
+                len([ln for ln in status_proc.stdout.splitlines() if ln.strip()])
+                if status_proc.returncode == 0
+                else 0
+            )
+
+            return {
+                "repo": repo,
+                "branch": branch,
+                "dirty_count": dirty_count,
+                "commits": commits,
+                "available": True,
+                "error": None,
+            }
+        except FileNotFoundError:
+            return {
+                "repo": repo,
+                "branch": None,
+                "dirty_count": 0,
+                "commits": [],
+                "available": False,
+                "error": "git CLI not found in PATH",
+            }
+        except Exception as exc:
+            return {
+                "repo": repo,
+                "branch": None,
+                "dirty_count": 0,
+                "commits": [],
+                "available": False,
+                "error": str(exc)[:180],
+            }
+
+    def _collect_ci_telemetry(self) -> Dict[str, Any]:
+        fields = (
+            "databaseId,name,displayTitle,status,conclusion,"
+            "headBranch,event,createdAt,updatedAt,url"
+        )
+        try:
+            proc = subprocess.run(
+                [
+                    "gh",
+                    "run",
+                    "list",
+                    "--repo",
+                    self.gh_repo,
+                    "--limit",
+                    "5",
+                    "--json",
+                    fields,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "gh run list failed").strip()
+                return {
+                    "repo": self.gh_repo,
+                    "runs": [],
+                    "available": False,
+                    "error": err[:180],
+                }
+            runs = json.loads(proc.stdout or "[]")
+            return {
+                "repo": self.gh_repo,
+                "runs": runs if isinstance(runs, list) else [],
+                "available": True,
+                "error": None,
+            }
+        except FileNotFoundError:
+            return {
+                "repo": self.gh_repo,
+                "runs": [],
+                "available": False,
+                "error": "GitHub CLI (gh) not installed",
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "repo": self.gh_repo,
+                "runs": [],
+                "available": False,
+                "error": "gh run list timed out",
+            }
+        except Exception as exc:
+            return {
+                "repo": self.gh_repo,
+                "runs": [],
+                "available": False,
+                "error": str(exc)[:180],
+            }
+
+    def _build_projects_summary(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            all_names = set(self._project_file_counts.keys()) | set(
+                self._project_changes.keys()
+            )
+            items = []
+            for name in all_names:
+                items.append(
+                    {
+                        "name": name,
+                        "changes": self._project_changes.get(name, 0),
+                        "files": self._project_file_counts.get(name, 0),
+                        "last_event": self._project_last_event.get(name),
+                    }
+                )
+        items.sort(key=lambda x: (-x["changes"], -x["files"], x["name"].lower()))
+        return items
+
+    def _telemetry_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._telemetry_wake.clear()
+            sys_info = self._sys_metrics.collect()
+            git_info = self._collect_git_telemetry()
+            ci_info = self._collect_ci_telemetry()
+            projects = self._build_projects_summary()
+
+            payload = {
+                "refreshed_at": utc_now_iso(),
+                "refreshed_local": local_now_str(),
+                "system": sys_info,
+                "projects": projects,
+                "git": git_info,
+                "ci": ci_info,
+            }
+            with self._lock:
+                self._telemetry = payload
+
+            self.broker.publish("telemetry", payload)
+            self._telemetry_wake.wait(self.telemetry_interval)
+
+    def _build_stats_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            total_events = sum(self._counts_by_type.values())
+            active_projects = sum(1 for v in self._project_changes.values() if v > 0)
+            total_projects = len(
+                set(self._project_file_counts.keys()) | set(self._project_changes.keys())
+            )
+            return {
+                "total_events": total_events,
+                "counts_by_type": dict(self._counts_by_type),
+                "active_projects": active_projects,
+                "total_projects": total_projects,
+                "watched_files": self._watched_files,
+                "scan_ready": self._scan_ready,
+                "last_scan_ms": self._last_scan_ms,
+                "scan_count": self._scan_count,
+                "sse_clients": self.broker.client_count(),
+            }
+
+    def get_telemetry(self) -> Dict[str, Any]:
+        with self._lock:
+            snap = dict(self._telemetry)
+        # Always include up-to-the-second project counters.
+        snap["projects"] = self._build_projects_summary()
+        return snap
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            events_list = list(self._events)
+            telemetry_snap = dict(self._telemetry)
+            counts_by_type = dict(self._counts_by_type)
+            watched_files = self._watched_files
+            scan_ready = self._scan_ready
+            last_scan_ms = self._last_scan_ms
+            scan_count = self._scan_count
+            root_exists = self._root_exists
+            active_projects = sum(1 for v in self._project_changes.values() if v > 0)
+            total_projects = len(
+                set(self._project_file_counts.keys()) | set(self._project_changes.keys())
+            )
+
+        projects = self._build_projects_summary()
+        telemetry_snap["projects"] = projects
+
+        return {
+            "status": "ok",
+            "server_time": utc_now_iso(),
+            "uptime_seconds": int(time.time() - self.started_at),
+            "root": self.root_dir,
+            "root_exists": root_exists,
+            "poll_interval": self.poll_interval,
+            "telemetry_interval": self.telemetry_interval,
+            "stats": {
+                "total_events": sum(counts_by_type.values()),
+                "counts_by_type": counts_by_type,
+                "active_projects": active_projects,
+                "total_projects": total_projects,
+                "watched_files": watched_files,
+                "scan_ready": scan_ready,
+                "last_scan_ms": last_scan_ms,
+                "scan_count": scan_count,
+                "sse_clients": self.broker.client_count(),
+            },
+            "projects": projects,
+            "events": events_list,
+            "telemetry": telemetry_snap,
+        }
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server & Request Handler
+# ---------------------------------------------------------------------------
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        state: DashboardState,
+    ) -> None:
+        self.state = state
+        super().__init__(server_address, DashboardRequestHandler)
+
+    def shutdown(self) -> None:
+        self.state.broker.close_all()
+        super().shutdown()
+
+
+class DashboardRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress noisy per-request stderr logs unless verbose debugging is enabled.
+        return
+
+    def _send_json(self, payload: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.close_connection = True
+
+    def _send_html(self, html: str, status: int = HTTPStatus.OK) -> None:
+        raw = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.close_connection = True
+
+    def _handle_sse(self) -> None:
+        state: DashboardState = self.server.state  # type: ignore[attr-defined]
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        q = state.broker.subscribe()
+        try:
+            # Send immediate initial snapshot over SSE.
+            init_payload = json.dumps(state.get_snapshot(), ensure_ascii=False)
+            self.wfile.write(f"event: snapshot\ndata: {init_payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+            last_keepalive = time.monotonic()
+            while not state._stop_event.is_set():
+                try:
+                    item = q.get(timeout=1.0)
+                except queue.Empty:
+                    if time.monotonic() - last_keepalive >= 15.0:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_keepalive = time.monotonic()
+                    continue
+
+                if item is None:
+                    break
+
+                ev_name, payload = item
+                data_str = json.dumps(payload, ensure_ascii=False)
+                msg = f"event: {ev_name}\ndata: {data_str}\n\n".encode("utf-8")
+                self.wfile.write(msg)
+                self.wfile.flush()
+                last_keepalive = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            state.broker.unsubscribe(q)
+            self.close_connection = True
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        state: DashboardState = self.server.state  # type: ignore[attr-defined]
+
+        if path == "/" or path == "/index.html":
+            self._send_html(DASHBOARD_HTML)
+        elif path == "/api/snapshot":
+            self._send_json(state.get_snapshot())
+        elif path == "/api/telemetry":
+            self._send_json(state.get_telemetry())
+        elif path == "/api/health":
+            self._send_json({"status": "ok", "time": utc_now_iso()})
+        elif path == "/events":
+            self._handle_sse()
+        else:
+            self._send_json({"error": "Not found", "path": path}, status=HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        state: DashboardState = self.server.state  # type: ignore[attr-defined]
+
+        # Drain any request body cleanly for HTTP/1.1 keep-alive compliance.
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            self.rfile.read(length)
+
+        if path == "/api/telemetry/refresh":
+            state.trigger_telemetry_refresh()
+            self._send_json({"status": "refresh_triggered"})
+        elif path == "/api/clear":
+            state.clear_events()
+            self._send_json({"status": "cleared"})
+        else:
+            self._send_json({"error": "Not found", "path": path}, status=HTTPStatus.NOT_FOUND)
+
+
+# ---------------------------------------------------------------------------
+# Inline Single-Page Dark-Mode Dashboard UI
+# ---------------------------------------------------------------------------
+
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Documents Live Observatory — Real-Time Telemetry</title>
+<style>
+  :root {
+    --bg: #060a13;
+    --bg-elev: rgba(15, 23, 42, 0.78);
+    --bg-card: rgba(15, 23, 42, 0.88);
+    --bg-soft: rgba(30, 41, 59, 0.55);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.26);
+    --text: #f1f5f9;
+    --text-dim: #94a3b8;
+    --text-muted: #64748b;
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.14);
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --rose: #fb7185;
+    --rose-soft: rgba(251, 113, 133, 0.14);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.14);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, Menlo, monospace;
+    --sans: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background:
+      radial-gradient(1200px 600px at 10% -10%, rgba(56, 189, 248, 0.11), transparent 60%),
+      radial-gradient(900px 500px at 92% 0%, rgba(167, 139, 250, 0.10), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app {
+    max-width: 1560px;
+    margin: 0 auto;
+    padding: 20px 22px 32px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 16px 20px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    backdrop-filter: blur(14px);
+    margin-bottom: 18px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .logo {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.25), rgba(167, 139, 250, 0.28));
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.15);
+  }
+
+  .logo svg { width: 22px; height: 22px; color: var(--cyan); }
+
+  .brand-text h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .root-pill {
+    margin-top: 3px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .root-pill code {
+    color: #cbd5e1;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid var(--border);
+    padding: 2px 8px;
+    border-radius: 6px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(52, 211, 153, 0.32);
+    background: var(--emerald-soft);
+    color: var(--emerald);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  .status-pill.paused {
+    border-color: rgba(251, 191, 36, 0.35);
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+
+  .status-pill.offline {
+    border-color: rgba(251, 113, 133, 0.35);
+    background: var(--rose-soft);
+    color: var(--rose);
+  }
+
+  .pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    position: relative;
+  }
+
+  .status-pill.live .pulse-dot::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    opacity: 0.6;
+    animation: pulse 1.8s ease-out infinite;
+  }
+
+  @keyframes pulse {
+    0% { transform: scale(0.7); opacity: 0.85; }
+    100% { transform: scale(1.9); opacity: 0; }
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: rgba(30, 41, 59, 0.72);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 9px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 0.16s ease;
+  }
+
+  .btn:hover {
+    background: rgba(51, 65, 85, 0.85);
+    border-color: rgba(148, 163, 184, 0.45);
+    transform: translateY(-1px);
+  }
+
+  .btn.primary {
+    border-color: rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+  }
+
+  .btn.primary:hover {
+    background: rgba(56, 189, 248, 0.25);
+  }
+
+  .btn.warn {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.16);
+    color: #fde68a;
+  }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+
+  .kpi-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .kpi-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--accent, var(--cyan)), transparent 80%);
+    opacity: 0.85;
+  }
+
+  .kpi-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .kpi-value {
+    margin-top: 8px;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kpi-sub {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mini-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-weight: 600;
+  }
+
+  .mini-pill.created { background: var(--emerald-soft); color: var(--emerald); }
+  .mini-pill.modified { background: var(--amber-soft); color: var(--amber); }
+  .mini-pill.deleted { background: var(--rose-soft); color: var(--rose); }
+  .mini-pill.info { background: var(--cyan-soft); color: var(--cyan); }
+
+  /* Main 2-column layout */
+  .main-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+  }
+
+  .panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+
+  .panel-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .panel-title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .panel-meta {
+    font-size: 12px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+  }
+
+  .panel-body {
+    padding: 16px 18px;
+  }
+
+  /* Heatmap Bars */
+  .heatmap-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .heatmap-row {
+    display: grid;
+    grid-template-columns: minmax(120px, 175px) 1fr auto;
+    align-items: center;
+    gap: 12px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .heatmap-row:hover {
+    background: rgba(30, 41, 59, 0.72);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+
+  .heatmap-row.selected {
+    background: rgba(56, 189, 248, 0.13);
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+
+  .hm-name {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #e2e8f0;
+  }
+
+  .hm-track {
+    height: 10px;
+    background: rgba(30, 41, 59, 0.9);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .hm-bar {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #0ea5e9, #38bdf8, #a78bfa);
+    transition: width 0.35s ease;
+    min-width: 3px;
+  }
+
+  .hm-bar.hot {
+    background: linear-gradient(90deg, #10b981, #38bdf8, #fbbf24);
+  }
+
+  .hm-stats {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    text-align: right;
+  }
+
+  .hm-stats strong {
+    color: var(--text);
+  }
+
+  /* Filter Toolbar */
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(9, 14, 26, 0.55);
+  }
+
+  .search-input {
+    flex: 1 1 220px;
+    background: rgba(15, 23, 42, 0.95);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    outline: none;
+  }
+
+  .search-input:focus {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14);
+  }
+
+  .filter-group {
+    display: inline-flex;
+    background: rgba(15, 23, 42, 0.95);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 3px;
+  }
+
+  .filter-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .filter-btn:hover { color: var(--text); }
+  .filter-btn.active { background: rgba(56, 189, 248, 0.18); color: var(--cyan); }
+  .filter-btn.active[data-type="CREATED"] { background: var(--emerald-soft); color: var(--emerald); }
+  .filter-btn.active[data-type="MODIFIED"] { background: var(--amber-soft); color: var(--amber); }
+  .filter-btn.active[data-type="DELETED"] { background: var(--rose-soft); color: var(--rose); }
+
+  .project-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--cyan-soft);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #bae6fd;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+
+  /* Event Stream */
+  .stream-wrap {
+    max-height: 540px;
+    overflow-y: auto;
+  }
+
+  .stream-wrap::-webkit-scrollbar { width: 8px; height: 8px; }
+  .stream-wrap::-webkit-scrollbar-track { background: transparent; }
+  .stream-wrap::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.22); border-radius: 999px; }
+
+  .event-row {
+    display: grid;
+    grid-template-columns: 88px 132px minmax(0, 1fr) 74px 74px;
+    gap: 10px;
+    align-items: center;
+    padding: 9px 18px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+    font-size: 12.5px;
+    transition: background 0.12s ease;
+    animation: fadeIn 0.22s ease;
+  }
+
+  .event-row:hover {
+    background: rgba(30, 41, 59, 0.42);
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 3px 8px;
+    border-radius: 6px;
+    text-transform: uppercase;
+  }
+
+  .badge.CREATED { background: var(--emerald-soft); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.28); }
+  .badge.MODIFIED { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.28); }
+  .badge.DELETED { background: var(--rose-soft); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.28); }
+
+  .ev-proj {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--cyan);
+    background: rgba(56, 189, 248, 0.09);
+    border: 1px solid rgba(56, 189, 248, 0.2);
+    padding: 2px 8px;
+    border-radius: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .ev-path {
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ev-path .dir { color: var(--text-muted); }
+  .ev-path .file { color: #f8fafc; font-weight: 600; }
+
+  .ev-size, .ev-time {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .empty-state {
+    padding: 40px 20px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+
+  /* Machine Telemetry Gauges */
+  .gauge-block {
+    margin-bottom: 14px;
+  }
+
+  .gauge-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+    font-size: 12.5px;
+  }
+
+  .gauge-head strong { font-family: var(--mono); font-size: 13px; }
+
+  .gauge-track {
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(30, 41, 59, 0.9);
+    overflow: hidden;
+  }
+
+  .gauge-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.4s ease;
+  }
+
+  .gauge-fill.cpu { background: linear-gradient(90deg, #0ea5e9, #38bdf8); }
+  .gauge-fill.ram { background: linear-gradient(90deg, #8b5cf6, #c084fc); }
+  .gauge-fill.high { background: linear-gradient(90deg, #f59e0b, #fb7185); }
+
+  .sys-meta-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .sys-chip {
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  .sys-chip span {
+    display: block;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  .sys-chip strong {
+    display: block;
+    margin-top: 2px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Git & CI Lists */
+  .feed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .feed-item {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.62);
+    border: 1px solid var(--border);
+  }
+
+  .feed-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+
+  .commit-hash {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--violet);
+    background: var(--violet-soft);
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+
+  .feed-subject {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #f1f5f9;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+
+  .feed-sub {
+    margin-top: 4px;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ci-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    text-transform: uppercase;
+  }
+
+  .ci-badge.success { background: var(--emerald-soft); color: var(--emerald); }
+  .ci-badge.failure, .ci-badge.cancelled, .ci-badge.timed_out { background: var(--rose-soft); color: var(--rose); }
+  .ci-badge.queued, .ci-badge.in_progress, .ci-badge.pending { background: var(--amber-soft); color: var(--amber); }
+  .ci-badge.other { background: var(--cyan-soft); color: var(--cyan); }
+
+  .ci-link {
+    color: #f1f5f9;
+    text-decoration: none;
+  }
+
+  .ci-link:hover { color: var(--cyan); text-decoration: underline; }
+
+  .fallback-note {
+    font-size: 12px;
+    color: var(--text-dim);
+    background: rgba(30, 41, 59, 0.45);
+    border: 1px dashed var(--border-strong);
+    border-radius: 9px;
+    padding: 12px;
+  }
+
+  @media (max-width: 1160px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .main-grid { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 680px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+    .event-row { grid-template-columns: 78px minmax(0, 1fr) 64px; }
+    .ev-proj, .ev-size { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12h4l3-9 4 18 3-9h4"></path>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>
+          Documents Live Observatory
+          <span id="connStatus" class="status-pill live"><span class="pulse-dot"></span><span id="connText">Connecting</span></span>
+        </h1>
+        <div class="root-pill">
+          <span>Watching</span>
+          <code id="rootPath">...</code>
+          <span id="scanMeta">initializing...</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="pauseBtn" class="btn" title="Pause or resume incoming live events">Pause</button>
+      <button id="clearBtn" class="btn" title="Clear visible event stream">Clear</button>
+      <button id="exportBtn" class="btn primary" title="Download visible events as JSON">Export JSON</button>
+      <button id="refreshTelBtn" class="btn" title="Refresh machine, git, and CI telemetry now">Refresh Telemetry</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi-card" style="--accent: var(--cyan);">
+      <div class="kpi-label"><span>Total Events</span><span id="queuedNote" style="color:var(--amber);"></span></div>
+      <div class="kpi-value" id="kpiTotalEvents">0</div>
+      <div class="kpi-sub">
+        <span class="mini-pill created" id="kpiCreated">+0</span>
+        <span class="mini-pill modified" id="kpiModified">~0</span>
+        <span class="mini-pill deleted" id="kpiDeleted">-0</span>
+      </div>
+    </div>
+
+    <div class="kpi-card" style="--accent: var(--emerald);">
+      <div class="kpi-label"><span>Active Projects</span><span>Folders</span></div>
+      <div class="kpi-value" id="kpiActiveProjects">0</div>
+      <div class="kpi-sub"><span id="kpiTotalProjects">0 top-level folders indexed</span></div>
+    </div>
+
+    <div class="kpi-card" style="--accent: var(--violet);">
+      <div class="kpi-label"><span>Watched Files</span><span>os.scandir</span></div>
+      <div class="kpi-value" id="kpiWatchedFiles">0</div>
+      <div class="kpi-sub"><span id="kpiScanSpeed">Waiting for first scan...</span></div>
+    </div>
+
+    <div class="kpi-card" style="--accent: var(--amber);">
+      <div class="kpi-label"><span>CI Status</span><span id="kpiCiRepo">bahira/xeno</span></div>
+      <div class="kpi-value" id="kpiCiHeadline" style="font-size:22px; margin-top:11px;">Loading...</div>
+      <div class="kpi-sub"><span id="kpiCiSub">Fetching latest GitHub Actions runs</span></div>
+    </div>
+  </section>
+
+  <main class="main-grid">
+    <div class="stack">
+      <!-- Interactive Folder Heatmap -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">Interactive Folder Heatmap</div>
+          <div class="panel-meta" id="heatmapMeta">Click any folder to filter stream</div>
+        </div>
+        <div class="panel-body">
+          <div id="heatmapList" class="heatmap-list">
+            <div class="empty-state">Indexing project folders...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live Event Stream -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">Live Filesystem Event Stream</div>
+          <div class="panel-meta" id="streamMeta">0 visible</div>
+        </div>
+        <div class="toolbar">
+          <input id="searchInput" class="search-input" type="search" placeholder="Search path, filename, or project..." autocomplete="off" />
+          <div class="filter-group" role="group" aria-label="Filter by event type">
+            <button class="filter-btn active" data-type="ALL">ALL</button>
+            <button class="filter-btn" data-type="CREATED">CREATED</button>
+            <button class="filter-btn" data-type="MODIFIED">MODIFIED</button>
+            <button class="filter-btn" data-type="DELETED">DELETED</button>
+          </div>
+          <span id="projectFilterChip" class="project-chip" style="display:none;" title="Click to clear project filter"></span>
+        </div>
+        <div id="streamWrap" class="stream-wrap">
+          <div class="empty-state">Listening for filesystem changes in real time...</div>
+        </div>
+      </section>
+    </div>
+
+    <div class="stack">
+      <!-- Machine Telemetry -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">Machine Telemetry</div>
+          <div class="panel-meta" id="telRefreshed">—</div>
+        </div>
+        <div class="panel-body">
+          <div class="gauge-block">
+            <div class="gauge-head">
+              <span>CPU Utilization</span>
+              <strong id="cpuVal">0.0%</strong>
+            </div>
+            <div class="gauge-track"><div id="cpuBar" class="gauge-fill cpu" style="width:0%"></div></div>
+          </div>
+
+          <div class="gauge-block" style="margin-bottom:0;">
+            <div class="gauge-head">
+              <span>Memory Usage</span>
+              <strong id="ramVal">0.0 / 0.0 GB (0%)</strong>
+            </div>
+            <div class="gauge-track"><div id="ramBar" class="gauge-fill ram" style="width:0%"></div></div>
+          </div>
+
+          <div class="sys-meta-grid">
+            <div class="sys-chip"><span>Host</span><strong id="sysHost">—</strong></div>
+            <div class="sys-chip"><span>Cores / Python</span><strong id="sysCores">—</strong></div>
+            <div class="sys-chip"><span>Platform</span><strong id="sysOs">—</strong></div>
+            <div class="sys-chip"><span>System Uptime</span><strong id="sysUptime">—</strong></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Latest Git Commits -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">Latest Git Commits</div>
+          <div class="panel-meta" id="gitBranchMeta">XENO-2765</div>
+        </div>
+        <div class="panel-body">
+          <div id="gitCommits" class="feed-list">
+            <div class="empty-state" style="padding:18px;">Loading commits...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- GitHub Actions CI Runs -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="panel-title">GitHub Actions CI</div>
+          <div class="panel-meta" id="ciRepoMeta">bahira/xeno</div>
+        </div>
+        <div class="panel-body">
+          <div id="ciRuns" class="feed-list">
+            <div class="empty-state" style="padding:18px;">Loading CI runs...</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+(() => {
+  const state = {
+    events: [],
+    queuedEvents: [],
+    projects: [],
+    stats: {
+      total_events: 0,
+      counts_by_type: { CREATED: 0, MODIFIED: 0, DELETED: 0 },
+      active_projects: 0,
+      total_projects: 0,
+      watched_files: 0,
+      last_scan_ms: 0,
+      scan_ready: false
+    },
+    telemetry: null,
+    paused: false,
+    filterType: "ALL",
+    filterProject: null,
+    searchQuery: "",
+    connected: false
+  };
+
+  const MAX_UI_EVENTS = 1000;
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtNum(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  function fmtUptime(sec) {
+    if (sec == null || isNaN(sec)) return "—";
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m`;
+  }
+
+  function updateConnectionUI() {
+    const pill = $("connStatus");
+    const txt = $("connText");
+    pill.classList.remove("live", "paused", "offline");
+    if (!state.connected) {
+      pill.classList.add("offline");
+      txt.textContent = "Reconnecting";
+    } else if (state.paused) {
+      pill.classList.add("paused");
+      txt.textContent = "Paused";
+    } else {
+      pill.classList.add("live");
+      txt.textContent = "Live";
+    }
+    $("queuedNote").textContent = state.queuedEvents.length > 0
+      ? `+${state.queuedEvents.length} buffered`
+      : "";
+  }
+
+  function renderStats() {
+    const s = state.stats;
+    const c = s.counts_by_type || {};
+    $("kpiTotalEvents").textContent = fmtNum(s.total_events);
+    $("kpiCreated").textContent = `+${fmtNum(c.CREATED || 0)}`;
+    $("kpiModified").textContent = `~${fmtNum(c.MODIFIED || 0)}`;
+    $("kpiDeleted").textContent = `-${fmtNum(c.DELETED || 0)}`;
+    $("kpiActiveProjects").textContent = fmtNum(s.active_projects);
+    $("kpiTotalProjects").textContent = `${fmtNum(s.total_projects)} top-level folders indexed`;
+    $("kpiWatchedFiles").textContent = fmtNum(s.watched_files);
+    $("kpiScanSpeed").textContent = s.scan_ready
+      ? `Last scan ${s.last_scan_ms} ms (#${fmtNum(s.scan_count || 0)})`
+      : "Initial directory scan running...";
+    $("scanMeta").textContent = s.scan_ready
+      ? `• ${s.last_scan_ms} ms scan`
+      : "• scanning...";
+  }
+
+  function renderHeatmap() {
+    const container = $("heatmapList");
+    const items = (state.projects || []).slice(0, 10);
+    if (!items.length) {
+      container.innerHTML = `<div class="empty-state" style="padding:18px;">No project folders indexed yet.</div>`;
+      return;
+    }
+
+    const maxChanges = Math.max(...items.map((p) => p.changes || 0), 0);
+    const maxFiles = Math.max(...items.map((p) => p.files || 0), 1);
+    const useChanges = maxChanges > 0;
+
+    $("heatmapMeta").textContent = useChanges
+      ? `Top ${items.length} by live activity (click to filter)`
+      : `Top ${items.length} by file count (click to filter)`;
+
+    container.innerHTML = items.map((p) => {
+      const val = useChanges ? (p.changes || 0) : (p.files || 0);
+      const denom = useChanges ? maxChanges : maxFiles;
+      const pct = Math.max(3, Math.round((val / denom) * 100));
+      const selected = state.filterProject === p.name ? "selected" : "";
+      const hot = (p.changes || 0) > 0 ? "hot" : "";
+      return `
+        <div class="heatmap-row ${selected}" data-project="${esc(p.name)}">
+          <div class="hm-name" title="${esc(p.name)}">${esc(p.name)}</div>
+          <div class="hm-track"><div class="hm-bar ${hot}" style="width:${pct}%"></div></div>
+          <div class="hm-stats"><strong>${fmtNum(p.changes || 0)}</strong> ev · ${fmtNum(p.files || 0)} f</div>
+        </div>
+      `;
+    }).join("");
+
+    container.querySelectorAll(".heatmap-row").forEach((row) => {
+      row.addEventListener("click", () => {
+        const proj = row.getAttribute("data-project");
+        state.filterProject = state.filterProject === proj ? null : proj;
+        renderProjectChip();
+        renderHeatmap();
+        renderEvents();
+      });
+    });
+  }
+
+  function renderProjectChip() {
+    const chip = $("projectFilterChip");
+    if (state.filterProject) {
+      chip.style.display = "inline-flex";
+      chip.textContent = `project: ${state.filterProject} ×`;
+    } else {
+      chip.style.display = "none";
+    }
+  }
+
+  function getFilteredEvents() {
+    const q = state.searchQuery.trim().toLowerCase();
+    return state.events.filter((ev) => {
+      if (state.filterType !== "ALL" && ev.type !== state.filterType) return false;
+      if (state.filterProject && ev.project !== state.filterProject) return false;
+      if (q) {
+        const hay = `${ev.path} ${ev.project} ${ev.type}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function splitPath(relPath) {
+    const idx = relPath.lastIndexOf("/");
+    if (idx === -1) return { dir: "", file: relPath };
+    return { dir: relPath.slice(0, idx + 1), file: relPath.slice(idx + 1) };
+  }
+
+  function renderEvents() {
+    const wrap = $("streamWrap");
+    const filtered = getFilteredEvents();
+    $("streamMeta").textContent = `${fmtNum(filtered.length)} visible / ${fmtNum(state.events.length)} captured`;
+
+    if (!filtered.length) {
+      wrap.innerHTML = `<div class="empty-state">${
+        state.events.length === 0
+          ? "Listening for live CREATED / MODIFIED / DELETED events..."
+          : "No events match the current filter."
+      }</div>`;
+      return;
+    }
+
+    // Show newest first, cap DOM nodes at 250 for buttery scrolling.
+    const slice = filtered.slice(-250).reverse();
+    wrap.innerHTML = slice.map((ev) => {
+      const parts = splitPath(ev.path || "");
+      return `
+        <div class="event-row">
+          <div><span class="badge ${esc(ev.type)}">${esc(ev.type)}</span></div>
+          <div class="ev-proj" data-project="${esc(ev.project)}" title="Filter by ${esc(ev.project)}">${esc(ev.project)}</div>
+          <div class="ev-path" title="${esc(ev.path)}"><span class="dir">${esc(parts.dir)}</span><span class="file">${esc(parts.file)}</span></div>
+          <div class="ev-size">${esc(ev.size_human || "")}</div>
+          <div class="ev-time">${esc(ev.time_local || "")}</div>
+        </div>
+      `;
+    }).join("");
+
+    wrap.querySelectorAll(".ev-proj").forEach((el) => {
+      el.addEventListener("click", () => {
+        const proj = el.getAttribute("data-project");
+        state.filterProject = state.filterProject === proj ? null : proj;
+        renderProjectChip();
+        renderHeatmap();
+        renderEvents();
+      });
+    });
+  }
+
+  function renderTelemetry(tel) {
+    if (!tel) return;
+    state.telemetry = tel;
+    if (tel.projects) {
+      state.projects = tel.projects;
+      renderHeatmap();
+    }
+
+    $("telRefreshed").textContent = tel.refreshed_local ? `Updated ${tel.refreshed_local}` : "Live";
+
+    const sys = tel.system || {};
+    const cpu = Number(sys.cpu_percent || 0);
+    const mem = sys.memory || {};
+    const ramPct = Number(mem.percent || 0);
+
+    $("cpuVal").textContent = `${cpu.toFixed(1)}%`;
+    $("cpuBar").style.width = `${Math.min(100, Math.max(0, cpu))}%`;
+    $("cpuBar").classList.toggle("high", cpu >= 85);
+
+    $("ramVal").textContent = `${mem.used_gb || 0} / ${mem.total_gb || 0} GB (${ramPct.toFixed(1)}%)`;
+    $("ramBar").style.width = `${Math.min(100, Math.max(0, ramPct))}%`;
+    $("ramBar").classList.toggle("high", ramPct >= 85);
+
+    $("sysHost").textContent = sys.hostname || "—";
+    $("sysCores").textContent = `${sys.cpu_cores || "?"} cores · Py ${sys.python || "?"}`;
+    $("sysOs").textContent = sys.os || "—";
+    $("sysUptime").textContent = fmtUptime(sys.uptime_seconds);
+
+    // Git commits
+    const git = tel.git || {};
+    const branchTxt = git.branch
+      ? `${git.branch}${git.dirty_count ? ` · ${git.dirty_count} dirty` : " · clean"}`
+      : "unavailable";
+    $("gitBranchMeta").textContent = branchTxt;
+
+    const gitEl = $("gitCommits");
+    if (!git.available) {
+      gitEl.innerHTML = `<div class="fallback-note">${esc(git.error || "Git telemetry unavailable")}</div>`;
+    } else if (!(git.commits || []).length) {
+      gitEl.innerHTML = `<div class="fallback-note">No commits found.</div>`;
+    } else {
+      gitEl.innerHTML = git.commits.map((c) => `
+        <div class="feed-item">
+          <div class="feed-top">
+            <span class="commit-hash">${esc(c.hash)}</span>
+            <span style="font-size:11.5px; color:var(--text-dim);">${esc(c.relative_time)}</span>
+          </div>
+          <div class="feed-subject">${esc(c.subject)}</div>
+          <div class="feed-sub"><span>by ${esc(c.author)}</span></div>
+        </div>
+      `).join("");
+    }
+
+    // GitHub Actions CI
+    const ci = tel.ci || {};
+    $("ciRepoMeta").textContent = ci.repo || "bahira/xeno";
+    $("kpiCiRepo").textContent = ci.repo || "bahira/xeno";
+
+    const ciEl = $("ciRuns");
+    if (!ci.available) {
+      ciEl.innerHTML = `<div class="fallback-note">${esc(ci.error || "GitHub CLI telemetry unavailable")}</div>`;
+      $("kpiCiHeadline").textContent = "Unavailable";
+      $("kpiCiHeadline").style.color = "var(--text-dim)";
+      $("kpiCiSub").textContent = ci.error || "gh CLI not available";
+    } else if (!(ci.runs || []).length) {
+      ciEl.innerHTML = `<div class="fallback-note">No recent workflow runs found.</div>`;
+      $("kpiCiHeadline").textContent = "No Runs";
+      $("kpiCiSub").textContent = "0 recent workflow runs";
+    } else {
+      const runs = ci.runs;
+      const latest = runs[0];
+      const latestState = latest.conclusion || latest.status || "unknown";
+      const okCount = runs.filter((r) => r.conclusion === "success").length;
+      const activeCount = runs.filter((r) => r.status === "queued" || r.status === "in_progress").length;
+
+      $("kpiCiHeadline").textContent = latestState.toUpperCase();
+      $("kpiCiHeadline").style.color =
+        latestState === "success" ? "var(--emerald)"
+        : (latestState === "failure" ? "var(--rose)" : "var(--amber)");
+      $("kpiCiSub").textContent = `${okCount}/${runs.length} passing${activeCount ? ` · ${activeCount} running/queued` : ""}`;
+
+      ciEl.innerHTML = runs.map((r) => {
+        const badgeState = (r.conclusion || r.status || "other").toLowerCase();
+        const cls = ["success","failure","cancelled","timed_out","queued","in_progress","pending"].includes(badgeState)
+          ? badgeState : "other";
+        const title = r.displayTitle || r.name || "Workflow run";
+        return `
+          <div class="feed-item">
+            <div class="feed-top">
+              <span class="ci-badge ${cls}">${esc(badgeState)}</span>
+              <span style="font-family:var(--mono); font-size:11px; color:var(--text-dim);">${esc(r.headBranch || "")} · ${esc(r.event || "")}</span>
+            </div>
+            <div class="feed-subject">
+              ${r.url ? `<a class="ci-link" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.name || title)}</a>` : esc(r.name || title)}
+            </div>
+            <div class="feed-sub">
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%;">${esc(title)}</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  function applySnapshot(snap) {
+    if (!snap) return;
+    $("rootPath").textContent = snap.root || "—";
+    state.stats = snap.stats || state.stats;
+    state.projects = snap.projects || [];
+    state.events = (snap.events || []).slice(-MAX_UI_EVENTS);
+    renderStats();
+    renderHeatmap();
+    renderEvents();
+    if (snap.telemetry) renderTelemetry(snap.telemetry);
+  }
+
+  function pushLiveEvent(ev) {
+    if (state.paused) {
+      state.queuedEvents.push(ev);
+      if (state.queuedEvents.length > MAX_UI_EVENTS) state.queuedEvents.shift();
+      updateConnectionUI();
+      return;
+    }
+    state.events.push(ev);
+    if (state.events.length > MAX_UI_EVENTS) state.events.shift();
+
+    // Optimistically update local project counter so heatmap feels instant.
+    const existing = state.projects.find((p) => p.name === ev.project);
+    if (existing) {
+      existing.changes = (existing.changes || 0) + 1;
+      existing.last_event = ev.timestamp;
+    } else {
+      state.projects.push({ name: ev.project, changes: 1, files: 1, last_event: ev.timestamp });
+    }
+    state.projects.sort((a, b) => (b.changes - a.changes) || (b.files - a.files) || a.name.localeCompare(b.name));
+
+    renderHeatmap();
+    renderEvents();
+  }
+
+  // Controls
+  $("searchInput").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    renderEvents();
+  });
+
+  document.querySelectorAll(".filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.filterType = btn.getAttribute("data-type") || "ALL";
+      renderEvents();
+    });
+  });
+
+  $("projectFilterChip").addEventListener("click", () => {
+    state.filterProject = null;
+    renderProjectChip();
+    renderHeatmap();
+    renderEvents();
+  });
+
+  $("pauseBtn").addEventListener("click", () => {
+    state.paused = !state.paused;
+    $("pauseBtn").textContent = state.paused ? "Resume" : "Pause";
+    $("pauseBtn").classList.toggle("warn", state.paused);
+    if (!state.paused && state.queuedEvents.length > 0) {
+      state.events.push(...state.queuedEvents);
+      if (state.events.length > MAX_UI_EVENTS) {
+        state.events = state.events.slice(-MAX_UI_EVENTS);
+      }
+      state.queuedEvents = [];
+      renderEvents();
+    }
+    updateConnectionUI();
+  });
+
+  $("clearBtn").addEventListener("click", () => {
+    state.events = [];
+    state.queuedEvents = [];
+    renderEvents();
+    updateConnectionUI();
+  });
+
+  $("exportBtn").addEventListener("click", () => {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      root: $("rootPath").textContent,
+      filter: { type: state.filterType, project: state.filterProject, query: state.searchQuery },
+      stats: state.stats,
+      events: getFilteredEvents()
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `documents-events-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  $("refreshTelBtn").addEventListener("click", async () => {
+    const btn = $("refreshTelBtn");
+    btn.textContent = "Refreshing...";
+    try {
+      await fetch("/api/telemetry/refresh", { method: "POST" });
+      setTimeout(async () => {
+        const res = await fetch("/api/telemetry");
+        if (res.ok) renderTelemetry(await res.json());
+        btn.textContent = "Refresh Telemetry";
+      }, 900);
+    } catch {
+      btn.textContent = "Refresh Telemetry";
+    }
+  });
+
+  // SSE Connection
+  function connectSSE() {
+    const es = new EventSource("/events");
+
+    es.onopen = () => {
+      state.connected = true;
+      updateConnectionUI();
+    };
+
+    es.onerror = () => {
+      state.connected = false;
+      updateConnectionUI();
+    };
+
+    es.addEventListener("snapshot", (e) => {
+      state.connected = true;
+      updateConnectionUI();
+      try { applySnapshot(JSON.parse(e.data)); } catch {}
+    });
+
+    es.addEventListener("fs", (e) => {
+      try { pushLiveEvent(JSON.parse(e.data)); } catch {}
+    });
+
+    es.addEventListener("stats", (e) => {
+      try {
+        state.stats = JSON.parse(e.data);
+        renderStats();
+      } catch {}
+    });
+
+    es.addEventListener("telemetry", (e) => {
+      try { renderTelemetry(JSON.parse(e.data)); } catch {}
+    });
+  }
+
+  // Initial fast REST bootstrap + live SSE stream
+  fetch("/api/snapshot")
+    .then((r) => r.ok ? r.json() : null)
+    .then((snap) => { if (snap) applySnapshot(snap); })
+    .catch(() => {})
+    .finally(() => connectSSE());
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Live Documents Observatory — real-time filesystem & telemetry web dashboard."
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"TCP port to listen on (default: {DEFAULT_PORT}, use 0 for ephemeral port)",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help=f"Bind address (default: {DEFAULT_HOST})",
+    )
+    parser.add_argument(
+        "--root",
+        default=DEFAULT_ROOT,
+        help=f"Root directory to watch (default: {DEFAULT_ROOT})",
+    )
+    parser.add_argument(
+        "--git-repo",
+        default=DEFAULT_GIT_REPO,
+        help=f"Git repository for recent commits panel (default: {DEFAULT_GIT_REPO})",
+    )
+    parser.add_argument(
+        "--gh-repo",
+        default=DEFAULT_GH_REPO,
+        help=f"GitHub owner/repo for Actions CI panel (default: {DEFAULT_GH_REPO})",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL,
+        help=f"Filesystem poll interval in seconds (default: {DEFAULT_POLL_INTERVAL})",
+    )
+    parser.add_argument(
+        "--telemetry-interval",
+        type=float,
+        default=DEFAULT_TELEMETRY_INTERVAL,
+        help=f"Telemetry refresh interval in seconds (default: {DEFAULT_TELEMETRY_INTERVAL})",
+    )
+    parser.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        help="Automatically open the dashboard in your default web browser",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+
+    state = DashboardState(
+        root_dir=args.root,
+        git_repo=args.git_repo,
+        gh_repo=args.gh_repo,
+        poll_interval=args.interval,
+        telemetry_interval=args.telemetry_interval,
+    )
+    state.start()
+
+    server = DashboardHTTPServer((args.host, args.port), state)
+    actual_port = server.server_address[1]
+    url = f"http://{args.host}:{actual_port}/"
+
+    print(f"[live_documents_dashboard] Serving on {url}", flush=True)
+    print(f"[live_documents_dashboard] Watching: {state.root_dir}", flush=True)
+    print(
+        f"[live_documents_dashboard] Telemetry: git={state.git_repo} | ci={state.gh_repo}",
+        flush=True,
+    )
+
+    if args.open_browser:
+        threading.Timer(0.35, lambda: webbrowser.open(url)).start()
+
+    def _shutdown_handler(signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _shutdown_handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _shutdown_handler)
+
+    try:
+        server.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        state.stop()
+        print("[live_documents_dashboard] Shut down cleanly.", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
