@@ -129,17 +129,19 @@ def main():
         for h in range(q_np.shape[0]):
             k_np = k[0, h // group].float().numpy()
             v_np = v[0, h // group].float().numpy()
-            with XenoExactKVHead(k_np, v_np) as head:
-                pruned, st = head.attend(q_np[h], scale=self.scaling,
-                                        delta_cut=args.delta_cut, return_stats=True)
-            w = softmax_weights(k_np, q_np[h], self.scaling)
-            ref = w @ v_np.astype(np.float64)
-            out[h] = pruned
-            s["heads"] += 1
-            s["top1"] += int(int(np.argmax(w)) == int(st["best_idx"]))
-            s["cos"] += float(ref @ pruned / max(np.linalg.norm(ref) * np.linalg.norm(pruned), 1e-12))
-            s["surviving"] += int(st.get("surviving_vecs") or 0)
-            s["dense"] += int(st.get("vecs_evaluated") or 0)
+            for t in range(q_np.shape[1]):
+                kt, vt = k_np[: t + 1], v_np[: t + 1]
+                with XenoExactKVHead(kt, vt) as head:
+                    pruned, st = head.attend(q_np[h, t], scale=self.scaling,
+                                            delta_cut=args.delta_cut, return_stats=True)
+                w = softmax_weights(kt, q_np[h, t], self.scaling)
+                ref = w @ vt.astype(np.float64)
+                out[h, t] = pruned
+                s["heads"] += 1
+                s["top1"] += int(int(np.argmax(w)) == int(st["best_idx"]))
+                s["cos"] += float(ref @ pruned / max(np.linalg.norm(ref) * np.linalg.norm(pruned), 1e-12))
+                s["surviving"] += int(st.get("surviving_vecs") or 0)
+                s["dense"] += int(st.get("vecs_evaluated") or 0)
         out_t = np.transpose(out, (1, 0, 2))  # [T, H, D] like eager attention output
         attn_output = torch.from_numpy(out_t).unsqueeze(0).to(hidden_states.dtype)
         gate = torch.sigmoid(self.gate_proj(hidden_states)).unsqueeze(-1)  # [B, T, H, 1]
