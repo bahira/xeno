@@ -1,0 +1,105 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-12-16",
+  "hub_repo": "bahira/xeno",
+  "plan_doc": "docs/PLAN_SSS_TOP25_2026-12-16.md",
+  "core_repos": [
+    {
+      "id": "xeno",
+      "repo": "bahira/xeno",
+      "url": "https://github.com/bahira/xeno",
+      "primary_language": "C",
+      "secondary_languages": ["CUDA", "Python", "Assembly"],
+      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XPv4 out-of-core mmap retrieval, CUDA VocabHorizon & Holder KV kernels, xenocodec 4-OS wheels.",
+      "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all 7 satellite repos.",
+      "synergy_pillar": "Pillar A (Core/GPU) & Pillar E (v1.0/Adoption)",
+      "status": "v1.0.0-rc"
+    },
+    {
+      "id": "xeno-osfs",
+      "repo": "bahira/xeno-osfs",
+      "url": "https://github.com/bahira/xeno-osfs",
+      "primary_language": "C",
+      "secondary_languages": ["Shell"],
+      "role": "XVM (XENO Virtual Memory): transparent compressed VFS for Linux (LD_PRELOAD, PROT_NONE/SIGSEGV demand paging, FIFO eviction, FALLOC_FL_PUNCH_HOLE) and Windows (IAT hooks).",
+      "xeno_integration_target": "Upstream sync with `osfs/libxenofs.c` in `bahira/xeno`; powers fixed-RAM execution (36 MiB in 2 MiB RAM, 0 bit drift) and fixes #57 SIGBUS edge case.",
+      "synergy_pillar": "Pillar B (Ecosystem Fusion) & Pillar D (Rigor/Security)",
+      "status": "active"
+    },
+    {
+      "id": "xeno-lang",
+      "repo": "bahira/xeno-lang",
+      "url": "https://github.com/bahira/xeno-lang",
+      "primary_language": "Python",
+      "secondary_languages": ["C"],
+      "role": "XL: statically shaped, AI-native language compiling to C99 with zero-overhead tensor memory layout.",
+      "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers and execute transparently inside XVM (`tests/osfs_xl_test.sh`).",
+      "synergy_pillar": "Pillar B (Ecosystem Fusion)",
+      "status": "active"
+    },
+    {
+      "id": "kernel-forge",
+      "repo": "bahira/kernel-forge",
+      "url": "https://github.com/bahira/kernel-forge",
+      "primary_language": "Python",
+      "secondary_languages": ["C"],
+      "role": "Certified minimax kernels in a bytecode VM using Chebyshev proposals and exact Bernstein/interval error certificates.",
+      "xeno_integration_target": "Emit certified transcendental/activation approximations (exp/softmax/RoPE/GELU) with formal max-error bounds directly into `bahira/xeno` C99/CUDA headers.",
+      "synergy_pillar": "Pillar B (Ecosystem Fusion) & Pillar D (Rigor/Security)",
+      "status": "active"
+    },
+    {
+      "id": "superspear",
+      "repo": "bahira/superspear",
+      "url": "https://github.com/bahira/superspear",
+      "primary_language": "TypeScript",
+      "secondary_languages": ["C"],
+      "role": "Symbolic regression engine that discovers compact closed-form math kernels and exports deterministic C/TS code.",
+      "xeno_integration_target": "Discover closed-form surrogates for routing heuristics, adaptive block-mode selectors, and post-RoPE KV page-bound estimators inside `bahira/xeno`.",
+      "synergy_pillar": "Pillar B (Ecosystem Fusion)",
+      "status": "active"
+    },
+    {
+      "id": "spearvm",
+      "repo": "bahira/SpearVM",
+      "url": "https://github.com/bahira/SpearVM",
+      "primary_language": "C",
+      "secondary_languages": ["Python"],
+      "role": "Zero-framework CPU SIMD math and neural-network kernels (AVX2/AVX-512/NEON) in portable C and Python.",
+      "xeno_integration_target": "Share SIMD microkernel primitives and benchmark harnesses with `bahira/xeno` (`ci-xeno-spear.yml`, `xeno_py`) for dependency-free CPU inference parity.",
+      "synergy_pillar": "Pillar A (Core/GPU) & Pillar B (Ecosystem Fusion)",
+      "status": "active"
+    },
+    {
+      "id": "omega-inference",
+      "repo": "bahira/omega-inference",
+      "url": "https://github.com/bahira/omega-inference",
+      "primary_language": "Python",
+      "secondary_languages": [],
+      "role": "Exact integer decision certificates, bounded ensemble early stopping, and adaptive inference control.",
+      "xeno_integration_target": "Provide exact integer argmax/top-k stopping certificates for `bahira/xeno` XPv4 INT8 pre-filter, VocabHorizon 2-stage pruning (#68), and MoE router gating (#60).",
+      "synergy_pillar": "Pillar B (Ecosystem Fusion) & Pillar D (Rigor/Security)",
+      "status": "active"
+    },
+    {
+      "id": "xeno-u",
+      "repo": "bahira/xeno-u",
+      "url": "https://github.com/bahira/xeno-u",
+      "primary_language": "C",
+      "secondary_languages": [],
+      "role": "Pure C99 certified exact pruning engine using spectral bounds, BVH spatial trees, and Parseval-16D projections.",
+      "xeno_integration_target": "Upstream spectral-bound and Parseval-16D exact pruning primitives into `bahira/xeno` deep-layer post-RoPE KV super-pages (#69) and XPv4 retrieval.",
+      "synergy_pillar": "Pillar A (Core/GPU) & Pillar B (Ecosystem Fusion)",
+      "status": "active"
+    }
+  ],
+  "companion_templates": [
+    {
+      "id": "smallest-ttm-app",
+      "repo": "bahira/smallest-ttm-app",
+      "url": "https://github.com/bahira/smallest-ttm-app",
+      "primary_language": "HTML",
+      "role": "Minimal zero-bundler web app template for smallest possible Time-To-Market; architectural blueprint for Dimension Access Portal sandboxed micro-iframes and GitHub Pages widgets."
+    }
+  ]
+}

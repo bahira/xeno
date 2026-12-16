@@ -213,5 +213,39 @@ jobs:
           python examples/showcase/01_zero_rebuild_private_rag.py
           python examples/showcase/02_tamperproof_checkpoint_vault.py
           python examples/showcase/03_fixed_ram_moe_and_kv_bridge.py
+      - name: Secret & PII hygiene gate (tracked files)
+        if: matrix.python-version == '3.12'
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          patterns = [
+              ("pypi-token", re.compile(r"pypi" + r"-[A-Za-z0-9_-]{20,}")),
+              ("github-token", re.compile(r"gh" + r"[po]_[A-Za-z0-9]{20,}")),
+              ("aws-access-key", re.compile(r"AK" + r"IA[0-9A-Z]{16}")),
+              ("private-key", re.compile(r"-----BEGIN " + r"(?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+          ]
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          hits = []
+          for raw in files:
+              if not raw:
+                  continue
+              p = pathlib.Path(raw.decode("utf-8", "surrogateescape"))
+              if not p.is_file() or p.stat().st_size > 2_000_000:
+                  continue
+              try:
+                  text = p.read_bytes().decode("utf-8", errors="ignore")
+              except OSError:
+                  continue
+              for name, rx in patterns:
+                  if rx.search(text):
+                      hits.append(f"{p}: matched {name}")
+          if hits:
+              print("Secret/PII hygiene gate FAILED:", file=sys.stderr)
+              for h in hits:
+                  print("  -", h, file=sys.stderr)
+              sys.exit(1)
+          print(f"Secret/PII hygiene gate PASS ({len(files) - 1} tracked files scanned)")
+          PY
       - name: Bench regression-budget parser
         run: python -m pytest tests/test_bench_regression.py -q
