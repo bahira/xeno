@@ -10,9 +10,12 @@ async function handleRequest(request) {
     return new Response('Method not allowed', { status: 405 });
   }
 
-  // Verify webhook token
+  // Verify webhook token (set via: wrangler secret put KOFI_TOKEN)
+  if (typeof KOFI_TOKEN === 'undefined') {
+    return new Response('Server misconfigured', { status: 500 });
+  }
   const token = request.headers.get('X-KoFi-Verification-Token');
-  const expectedToken = '329788ac-d418-4389-9941-01a2f32637bc';
+  const expectedToken = KOFI_TOKEN;
   
   if (token !== expectedToken) {
     return new Response('Invalid token', { status: 401 });

@@ -73,6 +73,9 @@ XV_EXPORT int xv_decode_frame(const uint8_t *in, int len, int w, int h,
     if(psz<20) return -1;
     uint32_t bw,bh; memcpy(&bw,in+5,4); memcpy(&bh,in+9,4);
     if(bw!=(uint32_t)w || bh!=(uint32_t)h) return -1;
+    uint32_t c0,c1,c2; memcpy(&c0,in+13,4); memcpy(&c1,in+17,4); memcpy(&c2,in+21,4);
+    if(!c0 || !c1 || !c2) return -1;
+    if(20ULL + c0 + c1 + c2 > (uint64_t)psz) return -1;
 
     if(!xv_grow(&g_pad,&g_pad_cap,(size_t)psz+16)) return -1;
     memcpy(g_pad,in+5,psz); memset(g_pad+psz,0,16);
@@ -102,7 +105,11 @@ XV_EXPORT int xv_compress_plane(const uint8_t *plane, int w, int h, uint8_t *out
 }
 
 XV_EXPORT int xv_decompress_plane(const uint8_t *in, int len, int w, int h, uint8_t *plane){
-    if(!in || !plane || len <= 0 || w <= 0 || h <= 0) return -1;
+    if(!in || !plane || len < 20 || w <= 0 || h <= 0) return -1;
+    uint32_t W,H; memcpy(&W,in,4); memcpy(&H,in+4,4);
+    if(W!=(uint32_t)w || H!=(uint32_t)h) return -1;
+    uint32_t c0,c1,c2; memcpy(&c0,in+8,4); memcpy(&c1,in+12,4); memcpy(&c2,in+16,4);
+    if(!c0 || !c1 || !c2 || 20ULL + c0 + c1 + c2 > (uint64_t)len) return -1;
     size_t npix = (size_t)w * (size_t)h * 3, pad_n = ((size_t)w * (size_t)h + 7) & ~7ULL;
     if(!xv_grow(&g_pad, &g_pad_cap, (size_t)len + 16)) return -1;
     if(!xv_grow(&g_work, &g_work_cap, pad_n * 7 + 65536)) return -1;

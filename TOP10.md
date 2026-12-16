@@ -1,5 +1,11 @@
 # TOP 10 must-have, by aspect (Socratic compilation)
 
+> **Status note (2026-12-16):** some answers below predate shipped work. Known-stale
+> entries: 8M-key mmap ("untested" - `XPv4Mmap` is shipped), Dinkelbach exact softmax
+> ("prototype to build" - implemented and parity-measured), the lossless dense ceiling
+> (ternary Mode 0x08 now beats dense at batch 1), and HF shard upload state (33/33
+> verified). Treat the rest as the dated snapshot it is.
+
 Each line is a question and the measured answer that closes it. Nothing here is a
 hope: every answer is backed by a run recorded in `real-kv-validation/RESULTS.md`,
 `SPEAR-FAST-SLOTS.md`, or the `xeno-llamacpp` notes. Where the answer is "not

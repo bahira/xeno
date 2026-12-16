@@ -22,7 +22,7 @@ Current release: `0.9.1` (`CHANGELOG.md`, `pyproject.toml`).
 
 - **[measured]** PyPI package `xenocodec` `0.9.1` (sdist + multi-platform `cibuildwheel` matrix in `.github/workflows/publish-pypi.yml`, `CHANGELOG.md` 0.9.1).
 - **[built]** Compressed HF model `ichibanm/Qwen4-35B-A3B-XENO` (33/33 shards verified bit-exact `SHA-256`, referenced in `index.html` and `README.md`).
-- **[built]** Zenodo archive of the release (`CITATION.cff` / DOI `10.5281/zenodo.25120889`).
+- **[built]** Zenodo archive of the release (`CITATION.cff` / DOI `10.5281/zenodo.25122211`).
 - **[measured]** CI: full CTest suite (23/23 suites with ASAN/UBSAN) and the Python suite pass on the maintained platforms.
 
 ### Core codec & CPU Reference Baselines
@@ -37,7 +37,7 @@ Current release: `0.9.1` (`CHANGELOG.md`, `pyproject.toml`).
 
 ### P0 - Reproducibility
 
-- **Dockerfile** - **[not measured]** There is no Dockerfile in the repository today. Goal: one command reproduces the C build, CTest and the Python tests on a clean machine.
+- **Dockerfile** - **[built]** `Dockerfile` (dev/bench container: full CMake + CTest at build) and `Dockerfile.mcp` (minimal MCP server image) exist and are tracked. The "one command on a clean machine" gate is only partially verified end-to-end.
 - **SHA-256 manifest for the HF shards** - **[measured]** All 33/33 shards on `ichibanm/Qwen4-35B-A3B-XENO` have been verified with 0 mismatches; publish a standalone `SHA256SUMS.txt` next to the HF release.
 
 ### P1 - Robustness

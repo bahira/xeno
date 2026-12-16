@@ -11,6 +11,7 @@ import struct
 import numpy as np
 
 from . import v7
+from .fwht import fwht_last_axis
 
 __all__ = [
     "MAGIC",
@@ -31,18 +32,7 @@ def _fwht_signs(d: int, seed: int) -> np.ndarray:
 
 def _fwht_apply(x: np.ndarray, d_pad: int) -> np.ndarray:
     """Self-adjoint unitary Walsh-Hadamard transform along last dim of shape (rows, cols)."""
-    rows, cols = x.shape
-    buf = np.zeros((rows, d_pad), dtype=np.float32)
-    buf[:, :cols] = x
-    h = 1
-    while h < d_pad:
-        buf = buf.reshape(rows, d_pad // (2 * h), 2, h)
-        a = buf[:, :, 0, :].copy()
-        b = buf[:, :, 1, :]
-        buf[:, :, 0, :] = a + b
-        buf[:, :, 1, :] = a - b
-        h *= 2
-    return buf.reshape(rows, d_pad) * np.float32(1.0 / np.sqrt(float(d_pad)))
+    return fwht_last_axis(x, d_pad)
 
 
 def _f32_to_bf16_u16(arr_f32: np.ndarray) -> np.ndarray:

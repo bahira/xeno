@@ -16,6 +16,8 @@ from functools import lru_cache
 import math
 import numpy as np
 
+from .fwht import fwht_last_axis
+
 from .xpv4 import XPv4Index, _as_f32_1d, _normalize_prefilter
 
 _MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -61,20 +63,7 @@ def _splitmix64_signs(d_rot: int, seed: int) -> np.ndarray:
 
 def _fwht_last_axis_f64(y: np.ndarray, d_rot: int) -> np.ndarray:
     """Apply unnormalized Walsh-Hadamard butterfly across the last axis in float64."""
-    lead_shape = y.shape[:-1]
-    m_rows = y.size // d_rot
-    if m_rows == 0:
-        return np.empty(lead_shape + (d_rot,), dtype=np.float64)
-    work = np.ascontiguousarray(y, dtype=np.float64).reshape(m_rows, d_rot)
-    stages = d_rot.bit_length() - 1
-    for s in range(stages):
-        stride = 1 << s
-        n_groups = d_rot >> (s + 1)
-        view = work.reshape(m_rows, n_groups, 2, stride)
-        a = view[:, :, 0, :]
-        b = view[:, :, 1, :]
-        work = np.concatenate((a + b, a - b), axis=2).reshape(m_rows, d_rot)
-    return work.reshape(lead_shape + (d_rot,))
+    return fwht_last_axis(y, d_rot, dtype=np.float64, normalize=False)
 
 
 def orthogonal_rotate(x, seed: int) -> np.ndarray:

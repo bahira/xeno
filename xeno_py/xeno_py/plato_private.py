@@ -9,6 +9,8 @@ import struct
 
 import numpy as np
 
+from .fwht import fwht_last_axis
+
 __all__ = [
     "PLTO_MAGIC",
     "fwht_signs",
@@ -34,23 +36,7 @@ def _padded_pow2(d: int) -> int:
 
 
 def _fwht_matrix_rows(x: np.ndarray, d_pad: int) -> np.ndarray:
-    arr = np.asarray(x, dtype=np.float32)
-    single = arr.ndim == 1
-    if single:
-        arr = arr[None, :]
-    rows, cols = arr.shape
-    buf = np.zeros((rows, d_pad), dtype=np.float32)
-    buf[:, :cols] = arr
-    h = 1
-    while h < d_pad:
-        buf = buf.reshape(rows, d_pad // (2 * h), 2, h)
-        a = buf[:, :, 0, :].copy()
-        b = buf[:, :, 1, :]
-        buf[:, :, 0, :] = a + b
-        buf[:, :, 1, :] = a - b
-        h *= 2
-    out = buf.reshape(rows, d_pad) * np.float32(1.0 / np.sqrt(float(d_pad)))
-    return out[0] if single else out
+    return fwht_last_axis(np.asarray(x, dtype=np.float32), d_pad)
 
 
 def fwht_rotate(vec_or_mat: np.ndarray, seed: int) -> np.ndarray:

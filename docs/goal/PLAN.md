@@ -41,6 +41,47 @@ arXiv paper need the user's accounts, so they are filed as issues but not done.
 - [ ] M5
 - [ ] M6
 
+> Note 2026-12-16: the Status block above is stale (M1-M4 reports exist in this
+> directory although the boxes are unchecked). Left as-is for history.
+
+---
+
+## Run 2026-12-16 (from the swarm analysis, docs/ANALYSIS_SWARM_2026-12-16.md)
+
+Objective (restated): fix the indispensable defects found by the 4-way repo
+survey and empirical runs - red CI on the lazy-FS path, a non-deterministic
+test suite, a leaked secret plus a broken Cloudflare config, invisible or
+fragile tests, a decoder without integrity checks, duplicated FWHT math, and
+contradictory docs - documenting and verifying each step.
+
+1. **M1 - Cloudflare hygiene** (quick win): remove the hard-coded Ko-fi token
+   from `cloudflare/kofi-webhook.js`, convert `wrangler.toml` (which contains
+   JSON) to a valid `wrangler.jsonc`. Done = no secret in source, config parses,
+   worker behavior unchanged.
+2. **M2 - Test hygiene** (quick win): gcc-availability and x86 guards in
+   `tests/test_xpv4_plato_mcp.py` + `tests/test_xpv4_mcp.py`; make
+   `xeno_py/tests/test_portable_parity.py` a collected pytest module.
+   Done = it collects and passes; gcc-less hosts skip instead of erroring.
+3. **M3 - Video decoder integrity**: propagate decode errors from
+   `decode_mode3_rgb2d` so corrupt payloads are rejected.
+   Done = corrupt payload returns an error, valid roundtrip unaffected.
+4. **M4 - Docs refresh** (quick win): fix the stale/contradictory lines
+   (Dockerfile "missing", two Zenodo DOIs, outdated TOP10 entries).
+   Done = each corrected claim anchored to the current tree state.
+5. **M5 - FWHT consolidation**: one shared helper used by `tfq.py`,
+   `plato_private.py`, `exact_kv.py`. Done = the three test modules stay green.
+6. **M6 - Suite stability**: looped runs to catch the intermittent failure or
+   the silent native crash; fix if identified. Done = 3 consecutive clean runs
+   or offender fixed with evidence.
+7. **M7 - CI SIGBUS root cause**: analyze `tests/osfs_lazy_test.sh:229` and the
+   lazy-FS path (`docs/data/ci/ci-49600287895.log:1384`). Done = code-anchored
+   hypothesis plus a fix, or a documented blocker with exact evidence.
+
+Constraints: no push/publish; commit locally only if asked; every claim in
+`docs/goal/<milestone>.md` must be run-verified or marked unverified.
+
+Status 2026-12-16: [x] M1 [x] M2 [x] M3 [x] M4 [x] M5 [x] M6 (residual risk documented) [x] M7
+
 ## Constraints
 
 - Subagents have non-overlapping file scopes: A owns README + Dockerfile +

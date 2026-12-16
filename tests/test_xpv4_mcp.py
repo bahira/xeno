@@ -11,6 +11,7 @@ Compiles tools/xeno_xpv4_mcp.c into a pytest tmp_path executable and verifies:
 
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,8 @@ def _compile_mcp(out_exe, extra_flags=None):
     if extra_flags:
         cmd.extend(extra_flags)
     else:
+        if platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686"):
+            pytest.skip("Default AVX2 flags require an x86 host")
         cmd.extend(["-mavx2", "-mbmi2", "-mfma"])
     cmd.extend([f"-I{_CORE}", _SRC, "-o", str(out_exe), "-lm"])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -13,12 +14,15 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class TestXpv4PlatoMcp(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        gcc = shutil.which("gcc") or shutil.which("cc")
+        if gcc is None:
+            raise unittest.SkipTest("No C compiler (gcc/cc) found")
         cls.tmpdir = tempfile.TemporaryDirectory()
         cls.exe = os.path.join(
             cls.tmpdir.name, "xeno_xpv4_mcp.exe" if os.name == "nt" else "xeno_xpv4_mcp"
         )
         cmd = [
-            "gcc", "-O2", "-std=c99", "-Wall", "-Wextra",
+            gcc, "-O2", "-std=c99", "-Wall", "-Wextra",
             "-I", os.path.join(REPO, "core"),
             os.path.join(REPO, "tools", "xeno_xpv4_mcp.c"),
             "-o", cls.exe, "-lm",
