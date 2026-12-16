@@ -1,0 +1,102 @@
+{
+  "suite": "XENO_T4_MASTER_BENCHMARK_2026-12-16",
+  "status": "complete",
+  "runs": [
+    "run1: Part 1 (0.5B & 3B throughput, NF4, speculative) + Part 2 (unsorted LM-head)",
+    "run2: Part 2 (sorted clustered LM-head control + BF16 stats) + Part 3 (real T=2048 KV) + Part 4 (Qwen4 UD-IQ2_XXS shard-1 sha256 & GGUF audit) + Part 5 (xnt-gpu Mode 3 check)"
+  ],
+  "env": {
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "gpu": "Tesla T4, 15360 MiB",
+    "sm": "sm_75",
+    "vram_gib": 14.56,
+    "ram_gb": 12.67,
+    "high_ram": false,
+    "disk_free_gb": 120.8,
+    "cpus": 2,
+    "torch": "2.14.1+cu130"
+  },
+  "part1_tok_s": {
+    "0.5B_sdpa_tok_s": 19.96,
+    "0.5B_eager_tok_s": 20.21,
+    "0.5B_compile_tok_s": 25.16,
+    "0.5B_compile_vs_sdpa": 1.26,
+    "0.5B_batch1_tok_s": 32.63,
+    "0.5B_batch4_tok_s": 129.29,
+    "0.5B_batch8_tok_s": 259.75,
+    "0.5B_batch8_scaling": 7.96,
+    "3B_fp16_tok_s": 22.71,
+    "3B_fp16_vram_gb": 7.17,
+    "3B_fp16_spec_tok_s": 16.5,
+    "3B_fp16_spec_speedup": 0.73,
+    "3B_nf4_tok_s": 11.28,
+    "3B_nf4_vram_gb": 3.23,
+    "3B_nf4_vram_saving_pct": 54.95,
+    "3B_nf4_spec_tok_s": 7.73,
+    "3B_nf4_spec_speedup": 0.69
+  },
+  "part2_lm_head": {
+    "model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "shape": [151936, 896],
+    "dense_us_run1": 2244.0,
+    "dense_bw_gibs_run1": 226.0,
+    "dense_us_run2": 3134.1,
+    "dense_bw_gibs_run2": 161.8,
+    "argmax": 1234,
+    "xpv4_exact": true,
+    "xpv4_real_unsorted_eval_pct": 100.0,
+    "xpv4_clustered_sorted_us": 2599.1,
+    "xpv4_clustered_sorted_eval_pct": 10.78,
+    "xpv4_clustered_sorted_pruned_pct": 89.22,
+    "xpv4_clustered_sorted_speedup": 1.21,
+    "bf16_exp_entropy_bits": 2.578,
+    "bf16_top7_cov_pct": 97.29,
+    "est_top7_3bit_pct_of_bf16": 70.11
+  },
+  "part3_kv_prune": {
+    "model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "layer": 6,
+    "T": 2048,
+    "head_dim": 64,
+    "chunk_C": 16,
+    "prompt_type": "repeated_paragraph_x60_flat_attention_control",
+    "top16_softmax_mass": 0.2543,
+    "zero_false_negatives": true,
+    "margins": {
+      "18": { "holder_pruned_pct": 0.0, "xpv4_pruned_pct": 0.0 },
+      "10": { "holder_pruned_pct": 0.0, "xpv4_pruned_pct": 0.0 },
+      "6":  { "holder_pruned_pct": 0.0, "xpv4_pruned_pct": 0.0 }
+    },
+    "note": "Confirms Flat-Attention pathology on repetitive text (top-16 mass 0.2543 -> 0% pruned, 0 false negatives)."
+  },
+  "part4_qwen4": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "quant": "UD-IQ2_XXS",
+    "shard1_size_gb": 11.88,
+    "sha256_match": true,
+    "shard1_tensor_types_M": {
+      "IQ2_XXS (16)": 12884.9,
+      "IQ2_XS (17)": 10737.42,
+      "IQ3_S (22)": 6442.45,
+      "IQ3_XXS (18)": 2147.48,
+      "Q4_K (12)": 1779.5,
+      "Q6_K (14)": 524.29,
+      "Q5_K (13)": 508.56,
+      "IQ4_NL (20)": 508.56,
+      "Q8_0 (8)": 304.35,
+      "BF16 (30)": 35.39,
+      "F32 (0)": 23.3,
+      "F16 (1)": 0.03
+    },
+    "bf16_element_share_pct": 0.10,
+    "xenoify_note": "GGUFReader audit directly proves only 0.10% of elements (35.39M / ~35.9B, ~71 MB of 11.88 GB) are BF16; xeno_gguf.py pack exited with ModuleNotFoundError: xenocodec.",
+    "llamacpp_sweep": {
+      "skipped": "RAM 12.7 GB < 28 GB (Colab Free T4)"
+    }
+  },
+  "part5_mode3": {
+    "repo": "bahira/xnt-gpu",
+    "reachable": true,
+    "mode3_cells_found": 0
+  }
+}
