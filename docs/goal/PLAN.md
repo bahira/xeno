@@ -80,7 +80,7 @@ contradictory docs - documenting and verifying each step.
 Constraints: no push/publish; commit locally only if asked; every claim in
 `docs/goal/<milestone>.md` must be run-verified or marked unverified.
 
-Status 2026-12-16: [x] M1 [x] M2 [x] M3 [x] M4 [x] M5 [x] M6 (residual risk documented) [x] M7
+Status 2026-12-16: [x] M1 [x] M2 [x] M3 [x] M4 [x] M5 [x] M6 (residual risk documented) [x] M7 [x] M8 (KV bridge measured: +18.6% ppl, gate not met - see M8-kv-bridge-real.md)
 
 ## Constraints
 
