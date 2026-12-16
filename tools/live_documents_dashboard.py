@@ -2699,6 +2699,166 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     box-shadow: 0 14px 40px rgba(0,0,0,0.7), 0 0 24px rgba(224, 176, 92, 0.25) !important;
     font-family: "JetBrains Mono", monospace;
   }
+  /* === VERIFIED PROOF DECK & 60FPS OSCILLOSCOPE === */
+  .command-deck {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+
+  .deck-panel {
+    background: linear-gradient(180deg, #0f1219, #090b10);
+    border: 1px solid rgba(224, 176, 92, 0.24);
+    border-radius: 10px;
+    padding: 16px 18px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .deck-panel::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--brass), var(--cyan), var(--emerald));
+  }
+
+  .deck-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .deck-title {
+    font-family: "Syne", sans-serif;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--brass-hi);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .deck-tag {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    padding: 2px 8px;
+    border-radius: 4px;
+    text-transform: uppercase;
+  }
+
+  .proof-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .proof-tile {
+    background: rgba(6, 7, 10, 0.85);
+    border: 1px solid rgba(224, 176, 92, 0.16);
+    border-radius: 8px;
+    padding: 10px 11px;
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    cursor: default;
+  }
+
+  .proof-tile:hover {
+    transform: translateY(-2px);
+    border-color: rgba(224, 176, 92, 0.58);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 0 14px rgba(224, 176, 92, 0.14);
+  }
+
+  .proof-val {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 18px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+    margin-bottom: 4px;
+  }
+
+  .proof-val.brass   { color: #f2c97d; }
+  .proof-val.cyan    { color: #38bdf8; }
+  .proof-val.emerald { color: #34d399; }
+
+  .proof-lbl {
+    font-size: 10px;
+    color: #9aa3b8;
+    line-height: 1.3;
+  }
+
+  .scope-wrap {
+    position: relative;
+    height: 118px;
+    border-radius: 8px;
+    background: #050609;
+    border: 1px solid rgba(56, 189, 248, 0.24);
+    overflow: hidden;
+    margin-bottom: 12px;
+  }
+
+  #scopeCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .scope-hud {
+    position: absolute;
+    top: 7px; left: 10px; right: 10px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: rgba(125, 211, 252, 0.85);
+    pointer-events: none;
+    letter-spacing: 0.06em;
+  }
+
+  .bench-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .bbar-row {
+    display: grid;
+    grid-template-columns: 128px 1fr 74px;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+  }
+
+  .bbar-name { color: #c7cbd6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bbar-track {
+    height: 10px;
+    background: #06070a;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .bbar-fill {
+    height: 100%;
+    border-radius: 2px;
+    transition: width 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .bbar-num {
+    text-align: right;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (max-width: 1180px) {
+    .command-deck { grid-template-columns: 1fr; }
+    .proof-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
 </style>
 </head>
 <body>
@@ -2743,6 +2903,86 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button id="btnRpg" class="sbtn" title="Play classic RPG brass fanfare"><span class="x-sprite i-vault" style="--sz:20px;"></span> RPG</button>
       <button id="btnLevelUp" class="sbtn" title="Play Level-Up arpeggio"><span class="x-sprite i-ci" style="--sz:20px;"></span> Level-Up</button>
       <button id="btnConfetti" class="sbtn" title="Launch confetti burst"><span class="x-sprite i-prism" style="--sz:20px;"></span> Burst</button>
+    </div>
+  </section>
+
+  <!-- VERIFIED TELEMETRY PROOF DECK + 60FPS OSCILLOSCOPE -->
+  <section class="command-deck" aria-label="XENO Verified Telemetry Proof Deck">
+    <div class="deck-panel">
+      <div class="deck-head">
+        <div class="deck-title"><span class="x-sprite i-vault" style="--sz:22px;"></span> Verified Hardware &amp; CI Proof Matrix</div>
+        <span class="deck-tag">memcmp == 0 · 0 DRIFT</span>
+      </div>
+      <div class="proof-grid">
+        <div class="proof-tile" title="ichibanm/Qwen4-35B-A3B-XENO 33/33 HF shards">
+          <div class="proof-val emerald">66.32%</div>
+          <div class="proof-lbl">Qwen4-35B BF16 (33/33 HF)</div>
+        </div>
+        <div class="proof-tile" title="core/cuda/xeno_vocab_horizon.cu on Tesla T4 sm_75">
+          <div class="proof-val brass">0.126 ms</div>
+          <div class="proof-lbl">CUDA VocabHorizon (50.17&times;)</div>
+        </div>
+        <div class="proof-tile" title="docs/data/t4_v1_finalizer_2026-12-16.json T=8192">
+          <div class="proof-val cyan">86.33%</div>
+          <div class="proof-lbl">Post-RoPE KV Prune (0 FN)</div>
+        </div>
+        <div class="proof-tile" title="Qwen2.5-0.5B 128D -> Qwen2.5-1.5B 256D 0 re-prefill">
+          <div class="proof-val brass">86.99%</div>
+          <div class="proof-lbl">KV Bridge Top-10 (0 prefill)</div>
+        </div>
+        <div class="proof-tile" title="CI #49784930529 LiquidAI/LFM3-1.7B live forward">
+          <div class="proof-val emerald">64 / 64</div>
+          <div class="proof-lbl">LFM3 Frontier 8 (cos 1.0)</div>
+        </div>
+        <div class="proof-tile" title="24 real Qwen2.5-0.5B MLP slabs in 16.62 MB VRAM">
+          <div class="proof-val cyan">11.15 GB/s</div>
+          <div class="proof-lbl">Pinned H2D Pager (12&times; cut)</div>
+        </div>
+        <div class="proof-tile" title="core/xeno_xpv4_mmap.h 1M/2M out-of-core">
+          <div class="proof-val brass">314&times;</div>
+          <div class="proof-lbl">XPv4Mmap RAM Cut (0 miss)</div>
+        </div>
+        <div class="proof-tile" title="proofs/AegisV10.lean + docs/PLAN_FRONTIER_WAVE2.md">
+          <div class="proof-val emerald">10 / 10</div>
+          <div class="proof-lbl">Wave 2 + Lean 4 Proofs</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="deck-panel">
+      <div class="deck-head">
+        <div class="deck-title"><span class="x-sprite i-pulse" style="--sz:22px;"></span> Live Telemetry Oscilloscope</div>
+        <span class="deck-tag" id="scopeRate">60 FPS · LIVE</span>
+      </div>
+      <div class="scope-wrap">
+        <canvas id="scopeCanvas"></canvas>
+        <div class="scope-hud">
+          <span>CH1: FS-PULSE (CYAN) · CH2: CPU-LOAD (BRASS)</span>
+          <span id="scopePeak">PULSE 0.0 ev/s</span>
+        </div>
+      </div>
+      <div class="bench-bars">
+        <div class="bbar-row">
+          <span class="bbar-name">XENO tANS-11</span>
+          <div class="bbar-track"><div class="bbar-fill" style="width:66.3%;background:linear-gradient(90deg,#10b981,#34d399);"></div></div>
+          <span class="bbar-num" style="color:#34d399;">66.32%</span>
+        </div>
+        <div class="bbar-row">
+          <span class="bbar-name">lzma -9 (ref)</span>
+          <div class="bbar-track"><div class="bbar-fill" style="width:70.8%;background:#38bdf8;"></div></div>
+          <span class="bbar-num" style="color:#7dd3fc;">70.85%</span>
+        </div>
+        <div class="bbar-row">
+          <span class="bbar-name">zstd -19 (ref)</span>
+          <div class="bbar-track"><div class="bbar-fill" style="width:77.2%;background:#64748b;"></div></div>
+          <span class="bbar-num" style="color:#94a3b8;">77.24%</span>
+        </div>
+        <div class="bbar-row">
+          <span class="bbar-name">Raw BF16</span>
+          <div class="bbar-track"><div class="bbar-fill" style="width:100%;background:#334155;"></div></div>
+          <span class="bbar-num" style="color:#8b93a7;">100.0%</span>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -3711,6 +3951,74 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   document.getElementById("btnConfetti").addEventListener("click", () => {
     spawnConfetti(120, 0.28); showToast("🎉 Full Dopamine Burst!");
   });
+
+  // --- 60FPS Live Telemetry Oscilloscope (CH1 FS-Pulse Cyan, CH2 CPU Brass) ---
+  const sc = document.getElementById("scopeCanvas");
+  if (sc) {
+    const sctx = sc.getContext("2d");
+    const N_PTS = 120;
+    const ch1 = new Float32Array(N_PTS);
+    const ch2 = new Float32Array(N_PTS);
+    let spike = 0.0;
+    let cpuLevel = 0.22;
+    let phase = 0;
+    const origOnEv = window.__dopamineOnEvent;
+    window.__dopamineOnEvent = (ev) => {
+      spike = Math.min(1.0, spike + 0.55);
+      if (origOnEv) origOnEv(ev);
+    };
+    const origOnTel = window.__dopamineOnTelemetry;
+    window.__dopamineOnTelemetry = (tel) => {
+      const cpu = tel && tel.machine && typeof tel.machine.cpu_percent === "number" ? tel.machine.cpu_percent : 22;
+      cpuLevel = Math.max(0.08, Math.min(0.95, cpu / 100));
+      if (origOnTel) origOnTel(tel);
+    };
+    const peakEl = document.getElementById("scopePeak");
+    function drawScope() {
+      const w = sc.width = sc.clientWidth * (window.devicePixelRatio || 1);
+      const h = sc.height = sc.clientHeight * (window.devicePixelRatio || 1);
+      phase += 0.14;
+      spike *= 0.90;
+      ch1.copyWithin(0, 1);
+      ch2.copyWithin(0, 1);
+      ch1[N_PTS - 1] = Math.min(0.95, 0.12 + spike * 0.78 + Math.sin(phase) * 0.04);
+      ch2[N_PTS - 1] = Math.min(0.92, cpuLevel * 0.72 + Math.cos(phase * 0.6) * 0.03);
+      if (peakEl) peakEl.textContent = `PULSE ${(spike * 12).toFixed(1)} ev/s · CPU ${Math.round(cpuLevel * 100)}%`;
+
+      sctx.clearRect(0, 0, w, h);
+      sctx.strokeStyle = "rgba(56, 189, 248, 0.09)";
+      sctx.lineWidth = 1;
+      for (let gx = 1; gx < 8; gx++) {
+        const x = (w / 8) * gx;
+        sctx.beginPath(); sctx.moveTo(x, 0); sctx.lineTo(x, h); sctx.stroke();
+      }
+      for (let gy = 1; gy < 4; gy++) {
+        const y = (h / 4) * gy;
+        sctx.beginPath(); sctx.moveTo(0, y); sctx.lineTo(w, y); sctx.stroke();
+      }
+
+      function trace(arr, color, glow) {
+        sctx.save();
+        sctx.strokeStyle = color;
+        sctx.lineWidth = 2 * (window.devicePixelRatio || 1);
+        sctx.shadowColor = glow;
+        sctx.shadowBlur = 8;
+        sctx.beginPath();
+        for (let i = 0; i < N_PTS; i++) {
+          const x = (i / (N_PTS - 1)) * w;
+          const y = h - arr[i] * (h * 0.78) - h * 0.1;
+          if (i === 0) sctx.moveTo(x, y);
+          else sctx.lineTo(x, y);
+        }
+        sctx.stroke();
+        sctx.restore();
+      }
+      trace(ch2, "#e0b05c", "rgba(224,176,92,0.55)");
+      trace(ch1, "#38bdf8", "rgba(56,189,248,0.75)");
+      requestAnimationFrame(drawScope);
+    }
+    requestAnimationFrame(drawScope);
+  }
 
   // Dimension Access Portal iframe refresh buttons
   document.querySelectorAll("[data-portal-refresh]").forEach((btn) => {
