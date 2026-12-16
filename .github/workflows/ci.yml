@@ -208,5 +208,10 @@ jobs:
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'
         run: python benchmarks/bench_xnt_demand_chunks.py --quick
+      - name: Real-world showcase demos (Private RAG, TFQ Vault, MoE Pager + KV Bridge)
+        run: |
+          python examples/showcase/01_zero_rebuild_private_rag.py
+          python examples/showcase/02_tamperproof_checkpoint_vault.py
+          python examples/showcase/03_fixed_ram_moe_and_kv_bridge.py
       - name: Bench regression-budget parser
         run: python -m pytest tests/test_bench_regression.py -q

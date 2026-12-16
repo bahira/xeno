@@ -2,17 +2,32 @@
 
 ## Unreleased
 
-- XPv4 INT8 pre-filter tier (opt-in): `xeno_xpv4_build_i8` +
-  `xeno_xpv4_topk_i8`, an exact top-k that scans 1-byte/coord keys with a
-  rigorous per-row upper bound and re-ranks survivors on the FP32 keys.
-  400/400 exact vs `xeno_xpv4_topk` (gamma 0/1), 1.50x at N=1M (min over runs),
-  3.56x fewer key bytes. Default memory is unchanged unless the tier is built.
-- `tests/test_topk_i8.c` (exactness) and the XPV4 benchmarks are now CMake
-  targets; `docs/OPT_XPV4_FINDINGS.md` records what was measured, what was
-  rejected (8-wide SIMD, 0.78x) and why 100x is unreachable on isotropic data.
-- `benchmarks/RESULTS_XPV4_NATIVE_MINGW.md`: the native C kernel compiled and
-  measured on this machine (codex_v8 17/17 and unprecedented 4/4 pass; Top-8 is
-  10-15x on clustered data at 99.9 % pruned, but 0.58-1.23x on isotropic).
+## [1.0.0] - 2026-12-16
+
+- **Frontier Wave 2 (10/10 features verified)**:
+  - Frontier 8 LFM3 exact verification: `64/64` argmax and `6,144/6,144` Top-1 match against dense oracle.
+  - Real cross-model KV Bridge (`0.5B -> 1.5B`): `86.99%` Top-10 agreement with `0` re-prefill.
+  - Pinned H2D Expert Pager: `199.5 MB` streamed in `16.62 MB` VRAM at `11.15 GB/s`.
+- **Standalone CUDA `sm_75` (T4) verification**:
+  - `xeno_vocab_horizon.cu`: `0.126 ms`, `50.17x` speedup, `99.79%` pruned on the 512-cluster control.
+  - `Top7`: `0.209 ms`; `Holder KV`: `19.60x` speedup; `Wave3D`: `61.86x` speedup.
+- **Post-RoPE real-KV pruning**:
+  - At `T=8192`: `78.91%` (m18) / `86.33%` (m10) peak-head pruning, `0` false negatives, `max|diff| = 1.49e-8`.
+- **Showcase demos & packaging**:
+  - 3 runnable real-world showcase demos under `examples/showcase/` (`01_zero_rebuild_private_rag.py`, `02_tamperproof_checkpoint_vault.py`, `03_fixed_ram_moe_and_kv_bridge.py`), regression-tested in GitHub CI.
+  - PyPI `xenocodec` 4-OS wheel pipeline (`.github/workflows/publish-pypi.yml`: `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest` arm64, `windows-latest` for CPython 3.10–3.12 + sdist `twine check`).
+- **XPv4 INT8 pre-filter & native benchmarks**:
+  - XPv4 INT8 pre-filter tier (opt-in): `xeno_xpv4_build_i8` +
+    `xeno_xpv4_topk_i8`, an exact top-k that scans 1-byte/coord keys with a
+    rigorous per-row upper bound and re-ranks survivors on the FP32 keys.
+    400/400 exact vs `xeno_xpv4_topk` (gamma 0/1), 1.50x at N=1M (min over runs),
+    3.56x fewer key bytes. Default memory is unchanged unless the tier is built.
+  - `tests/test_topk_i8.c` (exactness) and the XPV4 benchmarks are now CMake
+    targets; `docs/OPT_XPV4_FINDINGS.md` records what was measured, what was
+    rejected (8-wide SIMD, 0.78x) and why 100x is unreachable on isotropic data.
+  - `benchmarks/RESULTS_XPV4_NATIVE_MINGW.md`: the native C kernel compiled and
+    measured on this machine (codex_v8 17/17 and unprecedented 4/4 pass; Top-8 is
+    10-15x on clustered data at 99.9 % pruned, but 0.58-1.23x on isotropic).
 
 ## 0.9.1 (2026-12-12)
 
