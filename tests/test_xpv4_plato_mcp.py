@@ -49,7 +49,7 @@ class TestXpv4PlatoMcp(unittest.TestCase):
         # True orthonormal rectangular lifting R: d_B x d_A (R^T R = I_{d_A})
         q_qr, _ = np.linalg.qr(rng.standard_normal((d_b, d_a)), mode="reduced")
         R = q_qr.astype(np.float32)
-        muA = np.zeros(d_a, dtype=np.float32)
+        muA = (rng.standard_normal(d_a) * 0.5).astype(np.float32)  # non-zero mean: exercises mu_A handling
         muB = rng.standard_normal(d_b).astype(np.float32) * 0.25
         s_scale = 1.85
 
@@ -67,7 +67,8 @@ class TestXpv4PlatoMcp(unittest.TestCase):
 
         target_id = 317
         q_a = bank_a[target_id] * 2.0
-        q_b = muB + (R @ q_a)
+        # Forward model B ~= muB + s * (A - muA) R^T, so the adjoint must recover q_a exactly
+        q_b = muB + s_scale * (R @ (q_a - muA))
 
         resps = self.run_mcp([
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},

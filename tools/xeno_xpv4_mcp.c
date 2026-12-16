@@ -1285,15 +1285,18 @@ static int tool_xpv4_plato_search_mmap(
     }
     fclose(fp);
 
+    const float *muA = plato_buf;
     const float *muB = plato_buf + (size_t)d_A;
     const float *R   = muB + (size_t)d_B; /* row-major d_B x d_A */
+    const double inv_s = (s_fit > 0.0f) ? 1.0 / (double)s_fit : 1.0;
     float q_adj[XENO_XPV4_MAX_D];
     for (uint32_t j = 0; j < d_A; j++) {
         double acc = 0.0;
         for (uint32_t i = 0; i < d_B; i++) {
             acc += (double)R[(size_t)i * (size_t)d_A + (size_t)j] * ((double)q_b[i] - (double)muB[i]);
         }
-        q_adj[j] = (float)acc;
+        /* inverse of B ~= muB + s * (A - muA) R^T :  A_hat = R^T (q_B - muB) / s + muA */
+        q_adj[j] = (float)(acc * inv_s + (double)muA[j]);
     }
     free(plato_buf);
 

@@ -1,0 +1,56 @@
+{
+  "layers": {
+    "n_layers": 24,
+    "conv": 13,
+    "full_attention": 6,
+    "sliding_attention": 5
+  },
+  "exact_kv_pruning_applicable_layers": [
+    2,
+    6,
+    10,
+    14,
+    18,
+    22
+  ],
+  "exact_kv_pruning_not_applicable": {
+    "conv": "no KV cache (fixed conv state)",
+    "sliding_attention": "window 256 tokens leaves little to prune"
+  },
+  "assumptions": {
+    "dtype_bytes": 2,
+    "conv_state_elements": "hidden_size * conv_L_cache (upper bound)"
+  },
+  "footprints": [
+    {
+      "ctx_tokens": 4096,
+      "kv_bytes_per_token_per_layer": 2048,
+      "full_attention_bytes": 50331648,
+      "sliding_attention_bytes": 2621440,
+      "conv_state_bytes": 372736,
+      "hybrid_total_bytes": 53325824,
+      "all_full_attention_baseline_bytes": 201326592,
+      "reduction_vs_all_full_attention_x": 3.7754051770489285
+    },
+    {
+      "ctx_tokens": 32768,
+      "kv_bytes_per_token_per_layer": 2048,
+      "full_attention_bytes": 402653184,
+      "sliding_attention_bytes": 2621440,
+      "conv_state_bytes": 372736,
+      "hybrid_total_bytes": 405647360,
+      "all_full_attention_baseline_bytes": 1610612736,
+      "reduction_vs_all_full_attention_x": 3.9704750845660626
+    },
+    {
+      "ctx_tokens": 262144,
+      "kv_bytes_per_token_per_layer": 2048,
+      "full_attention_bytes": 3221225472,
+      "sliding_attention_bytes": 2621440,
+      "conv_state_bytes": 372736,
+      "hybrid_total_bytes": 3224219648,
+      "all_full_attention_baseline_bytes": 12884901888,
+      "reduction_vs_all_full_attention_x": 3.996285394511683
+    }
+  ]
+}
