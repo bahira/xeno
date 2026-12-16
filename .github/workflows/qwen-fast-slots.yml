@@ -1,0 +1,51 @@
+name: Qwen Fast Slots
+
+# Manual only. Downloads two Qwen2.5-0.5B checkpoints (~2 GB) and runs the
+# fast-slot discovery on CPU; free on a public repo. The report is uploaded as
+# an artifact and pasted into the job summary.
+on:
+  workflow_dispatch:
+    inputs:
+      tokens:
+        description: "Sequence length for calibration and eval"
+        default: "128"
+        required: false
+      verify_single:
+        description: "How many top slots to verify one by one"
+        default: "6"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  fast-slots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU torch + deps
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install transformers datasets pyarrow
+
+      - name: Run fast-slot discovery
+        run: |
+          python experiments/fast_slots/run_fast_slots.py \
+            --tokens ${{ inputs.tokens }} \
+            --verify-single ${{ inputs.verify_single }} \
+            --threads "$(nproc)" \
+            --out fast_slots_report.json
+
+      - name: Job summary
+        run: cat fast_slots_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fast-slots-report
+          path: fast_slots_report.*

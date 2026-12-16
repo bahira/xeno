@@ -5,6 +5,8 @@ falling back to the repo core/ directory, then to a local gcc build cache.
 """
 import ctypes, os, platform, subprocess, sys, tempfile
 
+from ._dll import load_cdll
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(os.path.dirname(_HERE))  # package source inside the xeno repo
 _LIBNAME = "xeno_core.dll" if sys.platform == "win32" else ("libxeno_core.dylib" if sys.platform == "darwin" else "libxeno_core.so")
@@ -44,7 +46,7 @@ def _build():
 def load():
     """Return the loaded xeno_core shared library."""
     p = next(iter(_candidates()), None) or _build()
-    lib = ctypes.CDLL(p)
+    lib = load_cdll(p)
     lib.xeno_compress_bf16.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
     lib.xeno_compress_bf16.restype = ctypes.c_size_t
     lib.xeno_decompress_bf16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
