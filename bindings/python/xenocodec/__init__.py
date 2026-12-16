@@ -15,16 +15,23 @@ from .torch_v3 import (
     verify_all_xeno_v3_bit_exact,
 )
 
-__version__ = "0.9.1"
+from .checkpoint import load_xeno_checkpoint, save_xeno_checkpoint
+from .vault import freivalds_fingerprint_f61, sign_file, verify_file
+
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",
     "XenoV3Linear",
     "XenoV3SpearSwiGLUFFN",
     "detect_isa",
+    "freivalds_fingerprint_f61",
+    "load_xeno_checkpoint",
     "load_xeno_v3_lib",
     "pack_bf16_storage",
     "repack_all_xeno_v3",
+    "save_xeno_checkpoint",
+    "sign_file",
     "spear_exp_pareto_fast",
     "spear_exp_pareto_prec",
     "spear_mhc_sinkhorn",
@@ -33,4 +40,5 @@ __all__ = [
     "spear_v3_swiglu",
     "unpack_bf16_storage",
     "verify_all_xeno_v3_bit_exact",
+    "verify_file",
 ]

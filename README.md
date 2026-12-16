@@ -19,6 +19,8 @@
 
 Canonical repository: **`https://github.com/bahira/xeno`** *(successor to `bahira/xeno-2765`)*
 
+![XENO-2765 v1.0 Verified Benchmarks](docs/assets/xeno_hero_benchmarks.png)
+
 <br/>
 
 <img src="docs/dashboard.svg" alt="XENO Verified Telemetry Dashboard" width="900"/>
