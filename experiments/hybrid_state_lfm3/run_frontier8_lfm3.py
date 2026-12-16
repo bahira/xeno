@@ -85,9 +85,10 @@ def main():
     conv_states, handles = {}, []
     for mod in model.modules():
         if isinstance(mod, m.Lfm3ShortConv):
-            def hook(mod_, args_, out_, L=mod.conv_kernel_size, layer=mod.layer_idx):
-                conv_states[layer] = args_[0][0].detach()[:, -L:].contiguous()
-            handles.append(mod.register_forward_hook(hook))
+            def hook(mod_, args_, kwargs_, out_, L=mod.conv_kernel_size, layer=mod.layer_idx):
+                hs = args_[0] if args_ else kwargs_["hidden_states"]
+                conv_states[layer] = hs[0].detach()[:, -L:].contiguous()
+            handles.append(mod.register_forward_hook(hook, with_kwargs=True))
     with torch.no_grad():
         full_logits = model(ids).logits[0].float()
     for h in handles:
