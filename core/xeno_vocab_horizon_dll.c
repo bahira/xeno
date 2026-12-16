@@ -197,6 +197,17 @@ VH_API int xeno_vh_lib_masked_topk(
     return rc;
 }
 
+VH_API int xeno_vh_lib_verify_draft(
+    const XenoVHIndex *idx,
+    const float *x,
+    uint32_t draft_id,
+    int *out_accepted,
+    float *out_draft_score,
+    XenoVHStats *stats)
+{
+    return xeno_vh_verify_draft(idx, x, draft_id, out_accepted, out_draft_score, stats);
+}
+
 VH_API int xeno_vh_lib_sample_dense_oracle(
     const XenoVHIndex *idx,
     const float *x,

@@ -241,6 +241,16 @@ def load_vocab_horizon_lib():
     ]
     lib.xeno_vh_lib_masked_topk.restype = c_int
 
+    lib.xeno_vh_lib_verify_draft.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_uint32,
+        ctypes.POINTER(c_int),
+        ctypes.POINTER(c_float),
+        ctypes.POINTER(XenoVHStats),
+    ]
+    lib.xeno_vh_lib_verify_draft.restype = c_int
+
     _LIB_CACHE = lib
     return lib
 
@@ -503,3 +513,27 @@ class VocabHorizon:
         if return_stats:
             return out_ids[:cnt], out_scores[:cnt], st.to_dict(self.vocab)
         return out_ids[:cnt], out_scores[:cnt]
+
+    def verify_draft(self, x, draft_id, return_stats=False):
+        """Speculative decoding early-accept: True iff draft_id is the exact dense INT8 argmax."""
+        self._check_open()
+        x_arr = self._validate_x(x)
+        did = int(draft_id)
+        if did < 0 or did >= self.vocab:
+            raise ValueError(f"draft_id {did} out of range [0, {self.vocab})")
+        accepted = ctypes.c_int()
+        draft_score = ctypes.c_float()
+        st = XenoVHStats()
+        rc = self._lib.xeno_vh_lib_verify_draft(
+            self._ptr,
+            x_arr.ctypes.data,
+            did,
+            ctypes.byref(accepted),
+            ctypes.byref(draft_score),
+            ctypes.byref(st),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_vh_lib_verify_draft failed with code {rc}")
+        if return_stats:
+            return bool(accepted.value), float(draft_score.value), st.to_dict(self.vocab)
+        return bool(accepted.value), float(draft_score.value)

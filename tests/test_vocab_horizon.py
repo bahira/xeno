@@ -343,3 +343,31 @@ def test_grammar_masked_argmax_and_topk_exactness():
         empty_mask = np.zeros(v, dtype=bool)
         with pytest.raises(RuntimeError):
             vh.masked_argmax(x, empty_mask)
+
+
+def test_speculative_verify_draft_early_accept_and_reject():
+    """verify_draft must accept exact argmax (with block pruning) and reject non-argmax cleanly."""
+    rng = np.random.default_rng(2029)
+    v, d = 4096, 64
+    weights, centers = _make_clustered_weights(v, d, n_clusters=32, cluster_std=0.04, seed=2029)
+    bias = rng.standard_normal(v).astype(np.float32) * 0.05
+
+    with VocabHorizon(weights, bias=bias) as vh:
+        x = (centers[9] + rng.standard_normal(d).astype(np.float32) * 0.02).astype(np.float32)
+        dense = vh.dense_logits(x)
+        oracle_order = np.argsort(-dense, kind="mergesort")
+        true_top = int(oracle_order[0])
+        runner_up = int(oracle_order[1])
+        weak_tok = int(oracle_order[-1])
+
+        acc, z_d, st_acc = vh.verify_draft(x, true_top, return_stats=True)
+        assert acc is True
+        assert z_d == float(dense[true_top])
+        assert st_acc["prune_ratio"] > 0.40
+
+        acc_2, _, _ = vh.verify_draft(x, runner_up, return_stats=True)
+        assert acc_2 is False
+
+        acc_weak, _, st_rej = vh.verify_draft(x, weak_tok, return_stats=True)
+        assert acc_weak is False
+        assert st_rej["rows_eval"] < v

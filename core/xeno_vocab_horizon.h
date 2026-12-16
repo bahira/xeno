@@ -2268,6 +2268,90 @@ static inline int xeno_vh_masked_argmax(const XenoVHIndex *idx, const float *h,
     return 0;
 }
 
+/*
+ * Speculative Decoding Early-Accept via Certified Bounds:
+ *   Evaluates draft_id's exact logit z_draft first, then skips any Super-Page
+ *   or 16-row block whose min(Ball UB, Dual AABB UB) < z_draft. Stops immediately
+ *   with *out_accepted = 0 if any surviving token beats (z_draft, draft_id).
+ */
+static inline int xeno_vh_verify_draft(const XenoVHIndex *idx, const float *h,
+                                       uint32_t draft_id, int *out_accepted,
+                                       float *out_draft_score, XenoVHStats *stats) {
+    if (!idx || !h || !out_accepted || draft_id >= idx->vocab) return -1;
+
+    uint32_t r_draft = UINT32_MAX;
+    for (uint32_t r = 0u; r < idx->vocab; r++) {
+        if (idx->orig_id[r] == draft_id) {
+            r_draft = r;
+            break;
+        }
+    }
+    if (r_draft == UINT32_MAX) return -1;
+
+    XenoVHQuery q;
+    if (xeno_vh_prepare_query(h, idx->dim, idx->d_pad, &q) != 0) return -1;
+
+    const uint32_t d_pad = idx->d_pad;
+    const int32_t bias_x = (int32_t)(128 * q.xsum);
+    int32_t fdot = xeno_vh_dot_u8s8(idx->wq + (size_t)r_draft * d_pad, q.xq, d_pad) - bias_x;
+    float z_draft = (float)((double)fdot * (double)idx->wsc[r_draft] * (double)q.xsc);
+    if (idx->has_bias) z_draft += idx->bias[r_draft];
+    if (out_draft_score) *out_draft_score = z_draft;
+
+    const double tau = (double)z_draft;
+    const uint32_t n_pages  = idx->n_pages;
+    const uint32_t n_blocks = idx->n_blocks;
+    uint32_t pages_opened = 0u, blocks_opened = 0u, rows_eval = 1u;
+    int accepted = 1;
+
+    for (uint32_t p = 0u; p < n_pages && accepted; p++) {
+        double center_p = 0.0;
+        double b_ub = xeno_vh_ball_ub_and_center(&idx->pg_meta[p], idx->pg_mu + (size_t)p * d_pad, &q, d_pad, &center_p);
+        double a_ub = xeno_vh_box_ub(&idx->pg_meta[p], idx->pg_lo + (size_t)p * d_pad,
+                                     idx->pg_hi + (size_t)p * d_pad, &q, d_pad);
+        double pg_ub = (b_ub < a_ub) ? b_ub : a_ub;
+        if (pg_ub < tau) continue;
+
+        pages_opened++;
+        uint32_t b0 = p * XENO_VH_BLOCKS_PER_PG;
+        uint32_t b1 = b0 + XENO_VH_BLOCKS_PER_PG;
+        if (b1 > n_blocks) b1 = n_blocks;
+        for (uint32_t b = b0; b < b1 && accepted; b++) {
+            double ub_b = xeno_vh_ball_ub(&idx->blk_meta[b], idx->blk_mu + (size_t)b * d_pad, &q, d_pad);
+            if (ub_b < tau) continue;
+            double box_b = xeno_vh_box_ub(&idx->blk_meta[b], idx->blk_lo + (size_t)b * d_pad,
+                                          idx->blk_hi + (size_t)b * d_pad, &q, d_pad);
+            if (box_b < tau) continue;
+
+            blocks_opened++;
+            float bl[XENO_VH_BLOCK];
+            uint32_t start = idx->blk_meta[b].start;
+            uint32_t len   = idx->blk_meta[b].len;
+            xeno_vh_eval_block_logits(idx, &q, start, len, bl);
+            rows_eval += len;
+            for (uint32_t i = 0u; i < len; i++) {
+                uint32_t tok_id = idx->orig_id[start + i];
+                if (bl[i] > z_draft || (bl[i] == z_draft && tok_id < draft_id)) {
+                    accepted = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    *out_accepted = accepted;
+    if (stats) {
+        stats->pages_total   = n_pages;
+        stats->pages_opened  = pages_opened;
+        stats->blocks_total  = n_blocks;
+        stats->blocks_opened = blocks_opened;
+        stats->rows_eval     = rows_eval;
+        stats->used_fallback = 0;
+    }
+    xeno_vh_free_query(&q);
+    return 0;
+}
+
 /* ============================================================================
  * Certified Exact Top-Down Gumbel-Max Categorical Sampler
  *   Draws from the EXACT softmax(z / temperature) distribution over all V
