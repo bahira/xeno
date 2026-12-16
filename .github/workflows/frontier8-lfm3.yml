@@ -35,6 +35,12 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install transformers datasets pyarrow numpy
 
+      - name: Build the XPv4 native library
+        run: |
+          gcc -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra -Werror \
+            -std=c99 -shared -fPIC -Icore core/xeno_xpv4_dll.c \
+            -o core/libxeno_xpv4.so -lm
+
       - name: Run frontier 8 measurement
         run: |
           python experiments/hybrid_state_lfm3/run_frontier8_lfm3.py \
