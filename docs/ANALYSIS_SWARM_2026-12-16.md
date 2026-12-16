@@ -140,7 +140,11 @@ transcript (per-pruned-vector bound + norm commitment), or trustless re-executio
 
 **Ranked next combos** (each uses shipped pieces only):
 1. KV-bridge perplexity delta on a real model - converts two PARTIAL gates (#3, #8)
-   into one measured result; highest scientific leverage.
+   into one measured result; highest scientific leverage. **Measured**
+   (`real-kv-validation/bench_real_kv_bridge.py`, Qwen2.5-0.5B -> 0.5B-Instruct):
+   +18.57 % perplexity vs full target prefill (gate wanted < 0.5 %), argmax 97/128,
+   mean layer cosine 0.903, shuffled-anchor control 1.6M ppl. The gate fails; the
+   attention-level transfer is real. Details: `docs/goal/M8-kv-bridge-real.md`.
 2. VocabHorizon under lossy weights: inflate the AABB bounds by the quantization
    error bound (`||dW|| * ||x||`) to keep the argmax certificate valid on TFQ tier-1
    weights - real math, contained C change. **Prototype done** (`tests/test_vocab_horizon_quant_cert.py`):
