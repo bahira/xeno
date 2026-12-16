@@ -3,13 +3,14 @@
 Live Documents Observatory — Real-Time Filesystem & Telemetry Dashboard.
 
 Pure Python 3 standard library web server (zero third-party dependencies) that
-monitors a root directory (default: C:\\Users\\Yuri\\Documents) and streams live
+monitors a root directory (default: ~/Documents) and streams live
 CREATED / MODIFIED / DELETED filesystem events plus machine, Git, and GitHub
 Actions CI telemetry to a modern dark-mode web UI via SSE (/events) and REST
-(/api/snapshot, /api/telemetry).
+(/api/snapshot, /api/telemetry), with Full Dopamine visual FX & Web Audio
+Oriental / RPG / Level-Up fanfares.
 
 Usage:
-    python tools/live_documents_dashboard.py --port 8765 --root "C:\\Users\\Yuri\\Documents" --open
+    python tools/live_documents_dashboard.py --port 8765 --open
 """
 
 from __future__ import annotations
@@ -33,8 +34,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
-DEFAULT_ROOT = r"C:\Users\Yuri\Documents"
-DEFAULT_GIT_REPO = r"C:\Users\Yuri\Documents\XENO-2765"
+DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), "Documents")
+DEFAULT_GIT_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_GH_REPO = "bahira/xeno"
 DEFAULT_PORT = 8765
 DEFAULT_HOST = "127.0.0.1"
@@ -1738,9 +1739,183 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .event-row { grid-template-columns: 78px minmax(0, 1fr) 64px; }
     .ev-proj, .ev-size { display: none; }
   }
+  /* === FULL DOPAMINE FX & SOUNDBOARD === */
+  #fxCanvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    pointer-events: none;
+    z-index: 999;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: -20%;
+    background:
+      radial-gradient(circle at 18% 20%, rgba(34, 211, 238, 0.14), transparent 38%),
+      radial-gradient(circle at 82% 18%, rgba(168, 85, 247, 0.16), transparent 42%),
+      radial-gradient(circle at 50% 88%, rgba(16, 185, 129, 0.12), transparent 40%);
+    filter: blur(42px);
+    animation: auroraFloat 14s ease-in-out infinite alternate;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  @keyframes auroraFloat {
+    0%   { transform: translate3d(0, 0, 0) scale(1); }
+    100% { transform: translate3d(2%, -2%, 0) scale(1.06); }
+  }
+
+  .dopamine-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    margin-bottom: 16px;
+    border-radius: 14px;
+    background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(30, 27, 75, 0.78));
+    border: 1px solid rgba(139, 92, 246, 0.38);
+    box-shadow: 0 0 28px rgba(139, 92, 246, 0.16), inset 0 1px 0 rgba(255,255,255,0.08);
+  }
+
+  .xp-cluster {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex: 1 1 280px;
+  }
+
+  .lvl-badge {
+    font-weight: 800;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #06b6d4, #8b5cf6, #ec4899);
+    color: #fff;
+    box-shadow: 0 0 14px rgba(139, 92, 246, 0.55);
+    white-space: nowrap;
+  }
+
+  .xp-track {
+    flex: 1;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    overflow: hidden;
+  }
+
+  .xp-fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #22d3ee, #a855f7, #f472b6, #fbbf24);
+    background-size: 200% 100%;
+    animation: xpShimmer 3s linear infinite;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes xpShimmer {
+    0% { background-position: 0% 50%; }
+    100% { background-position: 200% 50%; }
+  }
+
+  .combo-pill {
+    font-weight: 800;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    color: #fde68a;
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+    white-space: nowrap;
+  }
+
+  .combo-pill.pop {
+    transform: scale(1.18);
+    box-shadow: 0 0 18px rgba(251, 191, 36, 0.75);
+  }
+
+  .soundboard {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .sbtn {
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(15, 23, 42, 0.75);
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    transition: transform 0.12s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .sbtn:hover {
+    transform: translateY(-1px);
+    border-color: #a855f7;
+    box-shadow: 0 0 12px rgba(168, 85, 247, 0.45);
+  }
+
+  .sbtn.oriental {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.24), rgba(236, 72, 153, 0.24));
+    border-color: rgba(251, 191, 36, 0.55);
+    color: #fef08a;
+  }
+
+  .sbtn.active {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: rgba(52, 211, 153, 0.55);
+    color: #6ee7b7;
+  }
+
+  .kpi-card {
+    transition: transform 0.18s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+  }
+
+  .kpi-card:hover {
+    transform: translateY(-3px);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), 0 0 22px rgba(34, 211, 238, 0.18);
+  }
+
+  .dopamine-toast {
+    position: fixed;
+    bottom: 22px;
+    right: 22px;
+    z-index: 1000;
+    padding: 12px 18px;
+    border-radius: 12px;
+    font-weight: 700;
+    font-size: 13px;
+    color: #fff;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.94), rgba(139, 92, 246, 0.94));
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5), 0 0 24px rgba(168, 85, 247, 0.55);
+    transform: translateY(20px);
+    opacity: 0;
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease;
+    pointer-events: none;
+  }
+
+  .dopamine-toast.show {
+    transform: translateY(0);
+    opacity: 1;
+  }
 </style>
 </head>
 <body>
+<canvas id="fxCanvas"></canvas>
+<div id="dopamineToast" class="dopamine-toast"></div>
 <div class="app">
   <header class="topbar">
     <div class="brand">
@@ -1769,6 +1944,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button id="refreshTelBtn" class="btn" title="Refresh machine, git, and CI telemetry now">Refresh Telemetry</button>
     </div>
   </header>
+
+  <section class="dopamine-bar" aria-label="Dopamine XP and Fanfare Soundboard">
+    <div class="xp-cluster">
+      <span id="lvlBadge" class="lvl-badge">LVL 1 &middot; 0 XP</span>
+      <div class="xp-track"><div id="xpFill" class="xp-fill"></div></div>
+      <span id="comboPill" class="combo-pill">COMBO x0</span>
+    </div>
+    <div class="soundboard">
+      <button id="audioToggleBtn" class="sbtn active" title="Toggle live event sounds and fanfares">🔊 Audio: ON</button>
+      <button id="btnOriental" class="sbtn oriental" title="Play Maqam Hijaz Ney + Darbouka victory fanfare">🎶 Oriental</button>
+      <button id="btnRpg" class="sbtn" title="Play classic RPG brass fanfare">🎺 RPG</button>
+      <button id="btnLevelUp" class="sbtn" title="Play Level-Up arpeggio">⚡ Level-Up</button>
+      <button id="btnConfetti" class="sbtn" title="Launch neon confetti burst">🎉 Burst</button>
+    </div>
+  </section>
 
   <section class="kpi-grid">
     <div class="kpi-card" style="--accent: var(--cyan);">
@@ -2333,7 +2523,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     });
 
     es.addEventListener("fs", (e) => {
-      try { pushLiveEvent(JSON.parse(e.data)); } catch {}
+      try {
+        const ev = JSON.parse(e.data);
+        pushLiveEvent(ev);
+        if (window.__dopamineOnEvent) window.__dopamineOnEvent(ev);
+      } catch {}
     });
 
     es.addEventListener("stats", (e) => {
@@ -2344,7 +2538,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     });
 
     es.addEventListener("telemetry", (e) => {
-      try { renderTelemetry(JSON.parse(e.data)); } catch {}
+      try {
+        const tel = JSON.parse(e.data);
+        renderTelemetry(tel);
+        if (window.__dopamineOnTelemetry) window.__dopamineOnTelemetry(tel);
+      } catch {}
     });
   }
 
@@ -2354,6 +2552,301 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .then((snap) => { if (snap) applySnapshot(snap); })
     .catch(() => {})
     .finally(() => connectSSE());
+})();
+
+// =========================================================================
+// FULL DOPAMINE ENGINE: Web Audio Oriental/RPG/LevelUp Synth + Confetti FX
+// =========================================================================
+(() => {
+  const canvas = document.getElementById("fxCanvas");
+  const ctx = canvas.getContext("2d");
+  let particles = [];
+  let animId = null;
+
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const COLORS = ["#22d3ee", "#a855f7", "#ec4899", "#fbbf24", "#34d399", "#f97316"];
+
+  function spawnConfetti(count = 75, originY = 0.25) {
+    const cx = window.innerWidth * (0.25 + Math.random() * 0.5);
+    const cy = window.innerHeight * originY;
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2.5 + Math.random() * 9.5;
+      particles.push({
+        x: cx, y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 3.2,
+        g: 0.16 + Math.random() * 0.08,
+        size: 4 + Math.random() * 6,
+        rot: Math.random() * 6.28,
+        vrot: (Math.random() - 0.5) * 0.28,
+        color: COLORS[i % COLORS.length],
+        life: 1.0,
+      });
+    }
+    if (!animId) tickFx();
+  }
+
+  function tickFx() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    particles = particles.filter((p) => p.life > 0.02 && p.y < canvas.height + 40);
+    for (const p of particles) {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += p.g;
+      p.vx *= 0.99;
+      p.rot += p.vrot;
+      p.life *= 0.982;
+      ctx.save();
+      ctx.globalAlpha = p.life;
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.size / 2, -p.size / 3, p.size, p.size * 0.6);
+      ctx.restore();
+    }
+    if (particles.length > 0) {
+      animId = requestAnimationFrame(tickFx);
+    } else {
+      animId = null;
+    }
+  }
+
+  const toastEl = document.getElementById("dopamineToast");
+  let toastTimer = null;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 3400);
+  }
+
+  // --- Web Audio API Synthesizer (zero external files) ---
+  let audioEnabled = true;
+  let audioCtx = null;
+  let lastBlipTs = 0;
+
+  function getAudio() {
+    if (!audioEnabled) return null;
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
+
+  function playTone(ac, freq, t0, dur, type = "triangle", gainVal = 0.14, vibrato = false) {
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (vibrato) {
+      const lfo = ac.createOscillator();
+      const lg = ac.createGain();
+      lfo.frequency.value = 5.8;
+      lg.gain.value = freq * 0.01;
+      lfo.connect(lg).connect(osc.frequency);
+      lfo.start(t0);
+      lfo.stop(t0 + dur);
+    }
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gainVal, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g).connect(ac.destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  function playDoum(ac, t0, vol = 0.32) {
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(175, t0);
+    osc.frequency.exponentialRampToValueAtTime(84, t0 + 0.11);
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.24);
+    osc.connect(g).connect(ac.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.25);
+  }
+
+  function playTek(ac, t0, vol = 0.15, bright = 1.0) {
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(1550 * bright, t0);
+    osc.frequency.exponentialRampToValueAtTime(620 * bright, t0 + 0.045);
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.06);
+    osc.connect(g).connect(ac.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.07);
+  }
+
+  function playOrientalFanfare() {
+    const ac = getAudio();
+    if (!ac) return;
+    const now = ac.currentTime + 0.02;
+    // Maqam Hijaz on D: D5 Eb5 F#5 G5 A5 Bb5 C6 D6
+    const melody = [
+      [587.33, 0.00, 0.20], [622.25, 0.20, 0.14], [739.99, 0.34, 0.30],
+      [783.99, 0.66, 0.15], [880.00, 0.81, 0.28], [932.33, 1.11, 0.14],
+      [880.00, 1.25, 0.14], [739.99, 1.39, 0.22], [880.00, 1.63, 0.14],
+      [932.33, 1.77, 0.14], [1046.5, 1.91, 0.15], [1174.66, 2.08, 0.88],
+    ];
+    for (const [f, s, d] of melody) {
+      playTone(ac, f, now + s, d, "triangle", 0.16, true);
+      playTone(ac, f * 2, now + s, d * 0.8, "sine", 0.045, false);
+    }
+    // Oud D3-A3 drone + final chord
+    playTone(ac, 146.83, now, 1.1, "sawtooth", 0.05);
+    playTone(ac, 220.00, now + 0.02, 1.1, "sawtooth", 0.04);
+    playTone(ac, 146.83, now + 2.08, 0.95, "sawtooth", 0.065);
+    playTone(ac, 369.99, now + 2.10, 0.92, "triangle", 0.06);
+    playTone(ac, 587.33, now + 2.12, 0.90, "triangle", 0.06);
+    // Baladi / Maqsum Darbouka groove + roll -> DOUM!
+    const drums = [
+      [0.00, "D"], [0.22, "D"], [0.55, "T"], [0.88, "D"], [1.21, "T"],
+      [1.43, "D"], [1.65, "T"], [1.80, "K"], [1.86, "T"], [1.92, "K"], [1.98, "T"],
+      [2.08, "D"],
+    ];
+    for (const [t, k] of drums) {
+      if (k === "D") playDoum(ac, now + t, t >= 2.0 ? 0.42 : 0.28);
+      else playTek(ac, now + t, 0.16, k === "K" ? 1.2 : 1.0);
+    }
+  }
+
+  function playRpgFanfare() {
+    const ac = getAudio();
+    if (!ac) return;
+    const now = ac.currentTime + 0.02;
+    const notes = [
+      [523.25, 0.00, 0.12], [523.25, 0.13, 0.12], [523.25, 0.26, 0.12],
+      [523.25, 0.39, 0.28], [415.30, 0.70, 0.28], [466.16, 1.00, 0.28],
+      [523.25, 1.30, 0.18], [466.16, 1.50, 0.13], [523.25, 1.65, 0.85],
+      [659.25, 1.65, 0.85], [392.00, 1.65, 0.85],
+    ];
+    for (const [f, s, d] of notes) playTone(ac, f, now + s, d, "sawtooth", 0.09);
+  }
+
+  function playLevelUp() {
+    const ac = getAudio();
+    if (!ac) return;
+    const now = ac.currentTime + 0.02;
+    [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => {
+      playTone(ac, f, now + i * 0.075, 0.26, "triangle", 0.13);
+    });
+  }
+
+  function playEventBlip(kind) {
+    const nowMs = Date.now();
+    if (nowMs - lastBlipTs < 240) return;
+    lastBlipTs = nowMs;
+    const ac = getAudio();
+    if (!ac) return;
+    const t = ac.currentTime + 0.01;
+    if (kind === "CREATED") playTone(ac, 880, t, 0.11, "sine", 0.09);
+    else if (kind === "DELETED") playTone(ac, 260, t, 0.14, "triangle", 0.08);
+    else playTone(ac, 587.33, t, 0.07, "sine", 0.05);
+  }
+
+  // --- XP, Level & Combo State ---
+  let xp = 0;
+  let level = 1;
+  let combo = 0;
+  let comboTimer = null;
+  let lastCommitSha = null;
+  let lastSuccessRunId = null;
+
+  const lvlBadge = document.getElementById("lvlBadge");
+  const xpFill = document.getElementById("xpFill");
+  const comboPill = document.getElementById("comboPill");
+
+  function addXp(amount, reason) {
+    xp += amount;
+    const needed = level * 100;
+    if (xp >= needed) {
+      xp -= needed;
+      level += 1;
+      playLevelUp();
+      spawnConfetti(65, 0.3);
+      showToast(`⚡ LEVEL UP! LVL ${level} (${reason})`);
+    }
+    const pct = Math.min(100, Math.round((xp / (level * 100)) * 100));
+    lvlBadge.textContent = `LVL ${level} · ${xp} XP`;
+    xpFill.style.width = `${Math.max(8, pct)}%`;
+  }
+
+  window.__dopamineOnEvent = (ev) => {
+    combo += 1;
+    clearTimeout(comboTimer);
+    comboTimer = setTimeout(() => { combo = 0; comboPill.textContent = "COMBO x0"; }, 4500);
+    comboPill.textContent = combo >= 5 ? `COMBO x${combo} 🔥` : `COMBO x${combo}`;
+    comboPill.classList.add("pop");
+    setTimeout(() => comboPill.classList.remove("pop"), 170);
+
+    playEventBlip(ev.event);
+    addXp(ev.event === "CREATED" ? 15 : 8, ev.project || "workspace");
+    if (combo === 10 || combo === 25 || (combo > 25 && combo % 25 === 0)) {
+      playLevelUp();
+      spawnConfetti(55, 0.35);
+      showToast(`🔥 COMBO x${combo} on ${ev.project || "Documents"}!`);
+    }
+  };
+
+  window.__dopamineOnTelemetry = (tel) => {
+    const commits = tel && tel.git && tel.git.commits ? tel.git.commits : [];
+    if (commits.length > 0) {
+      const sha = commits[0].sha;
+      if (lastCommitSha && sha && sha !== lastCommitSha) {
+        playOrientalFanfare();
+        spawnConfetti(110, 0.22);
+        addXp(60, "git commit");
+        showToast(`🎶 NEW COMMIT ${sha}: ${(commits[0].subject || "").slice(0, 48)}`);
+      }
+      lastCommitSha = sha;
+    }
+    const runs = tel && tel.ci && tel.ci.runs ? tel.ci.runs : [];
+    const topSuccess = runs.find((r) => r.conclusion === "success");
+    if (topSuccess) {
+      const rid = topSuccess.id || topSuccess.databaseId || topSuccess.name;
+      if (lastSuccessRunId && rid !== lastSuccessRunId) {
+        playOrientalFanfare();
+        spawnConfetti(120, 0.2);
+        addXp(80, "CI green");
+        showToast(`✅ CI GREEN: ${topSuccess.name || "workflow"}!`);
+      }
+      lastSuccessRunId = rid;
+    }
+  };
+
+  // Soundboard bindings
+  const audioBtn = document.getElementById("audioToggleBtn");
+  audioBtn.addEventListener("click", () => {
+    audioEnabled = !audioEnabled;
+    audioBtn.textContent = audioEnabled ? "🔊 Audio: ON" : "🔇 Audio: OFF";
+    audioBtn.classList.toggle("active", audioEnabled);
+  });
+  document.getElementById("btnOriental").addEventListener("click", () => {
+    playOrientalFanfare(); spawnConfetti(100, 0.25); showToast("🎶 Maqam Hijaz Oriental Fanfare!");
+  });
+  document.getElementById("btnRpg").addEventListener("click", () => {
+    playRpgFanfare(); spawnConfetti(85, 0.25); showToast("🎺 Classic RPG Victory Fanfare!");
+  });
+  document.getElementById("btnLevelUp").addEventListener("click", () => {
+    playLevelUp(); spawnConfetti(60, 0.3); showToast("⚡ Level-Up Arpeggio!");
+  });
+  document.getElementById("btnConfetti").addEventListener("click", () => {
+    spawnConfetti(120, 0.28); showToast("🎉 Full Dopamine Burst!");
+  });
 })();
 </script>
 </body>
