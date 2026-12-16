@@ -1345,6 +1345,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_html(PORTAL_ECOSYSTEM_HTML)
         elif path == "/portal/ci":
             self._send_html(PORTAL_CI_HTML)
+        elif path == "/assets/xeno_icons_sheet.png":
+            asset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "xeno_icons_sheet.png")
+            if os.path.isfile(asset_path):
+                with open(asset_path, "rb") as fh:
+                    blob = fh.read()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(blob)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(blob)
+            else:
+                self._send_json({"error": "Spritesheet not found"}, status=HTTPStatus.NOT_FOUND)
         elif path == "/api/snapshot":
             self._send_json(state.get_snapshot())
         elif path == "/api/telemetry":
@@ -1413,7 +1426,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Documents Live Observatory — Real-Time Telemetry</title>
+<title>XENO-2765 // Obsidian Telemetry &amp; Dimension Portal</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
 <style>
   :root {
     --bg: #060a13;
@@ -2468,6 +2484,221 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   @media (max-width: 1080px) {
     .portal-grid { grid-template-columns: 1fr; }
   }
+  /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --panel-2: #12151d;
+    --text: #f3efe6;
+    --muted: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --amber: #e0b05c;
+    --violet: #38bdf8;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.16);
+    --border-hi: rgba(224, 176, 92, 0.42);
+  }
+
+  body {
+    background-color: var(--bg) !important;
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px) !important;
+    background-size: 36px 36px !important;
+    color: var(--text) !important;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 65% 42% at 50% 0%, rgba(224, 176, 92, 0.09), transparent 70%),
+      radial-gradient(ellipse 40% 35% at 92% 90%, rgba(56, 189, 248, 0.07), transparent 70%) !important;
+    filter: none !important;
+    animation: none !important;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  h1, .portal-section-title, .portal-card-title {
+    font-family: "Syne", sans-serif !important;
+    letter-spacing: -0.015em;
+  }
+
+  /* === SSS 4x2 SPRITESHEET ENGINE === */
+  .x-sprite {
+    display: inline-block;
+    width: var(--sz, 28px);
+    height: var(--sz, 28px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%;
+    background-repeat: no-repeat;
+    flex-shrink: 0;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
+    vertical-align: middle;
+  }
+  .x-sprite.i-reactor  { background-position: 0% 0%; }
+  .x-sprite.i-xvm      { background-position: 33.333% 0%; }
+  .x-sprite.i-vault    { background-position: 66.666% 0%; }
+  .x-sprite.i-radar    { background-position: 100% 0%; }
+  .x-sprite.i-ci       { background-position: 0% 100%; }
+  .x-sprite.i-oriental { background-position: 33.333% 100%; }
+  .x-sprite.i-pulse    { background-position: 66.666% 100%; }
+  .x-sprite.i-prism    { background-position: 100% 100%; }
+
+  .logo {
+    background: #0a0c11 !important;
+    border: 1px solid rgba(224, 176, 92, 0.45) !important;
+    box-shadow: 0 0 22px rgba(224, 176, 92, 0.18), inset 0 1px 0 rgba(255,255,255,0.08) !important;
+    width: 52px !important;
+    height: 52px !important;
+    border-radius: 12px !important;
+    display: grid !important;
+    place-items: center !important;
+  }
+
+  .dopamine-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #10131a, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.34) !important;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(242, 201, 125, 0.14) !important;
+  }
+
+  .lvl-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    padding: 5px 11px;
+    border-radius: 4px !important;
+    background: #171a22 !important;
+    border: 1px solid rgba(224, 176, 92, 0.65) !important;
+    color: #f2c97d !important;
+    box-shadow: inset 0 0 12px rgba(224, 176, 92, 0.12) !important;
+    white-space: nowrap;
+  }
+
+  .xp-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 2px !important;
+    background: #06070a !important;
+    border: 1px solid rgba(224, 176, 92, 0.22) !important;
+    overflow: hidden;
+  }
+
+  .xp-fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 2px !important;
+    background: linear-gradient(90deg, #b88635, #e0b05c, #38bdf8) !important;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .combo-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 5px 10px;
+    border-radius: 4px !important;
+    background: rgba(56, 189, 248, 0.1) !important;
+    border: 1px solid rgba(56, 189, 248, 0.42) !important;
+    color: #7dd3fc !important;
+  }
+
+  /* Teenage Engineering-inspired tactile hardware switches */
+  .sbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-bottom: 2px solid rgba(0, 0, 0, 0.8) !important;
+    background: linear-gradient(180deg, #1a1e28, #11141c) !important;
+    color: #e6e1d6 !important;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 5px 11px;
+    border-radius: 6px !important;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .sbtn:hover {
+    transform: translateY(-1px);
+    border-color: rgba(224, 176, 92, 0.65) !important;
+    box-shadow: 0 0 14px rgba(224, 176, 92, 0.22) !important;
+  }
+
+  .sbtn:active {
+    transform: translateY(1px);
+  }
+
+  .sbtn.oriental {
+    background: linear-gradient(180deg, #271f13, #17120b) !important;
+    border-color: rgba(224, 176, 92, 0.68) !important;
+    color: #f5d38e !important;
+  }
+
+  .sbtn.active {
+    border-color: rgba(16, 185, 129, 0.55) !important;
+    color: #6ee7b7 !important;
+  }
+
+  .kpi-card, .portal-card {
+    background: linear-gradient(180deg, #0f1219, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.2) !important;
+    border-radius: 10px !important;
+    position: relative;
+  }
+
+  .kpi-card::after, .portal-card::after {
+    content: "";
+    position: absolute;
+    top: -1px; right: -1px;
+    width: 12px; height: 12px;
+    border-top: 2px solid var(--brass);
+    border-right: 2px solid var(--brass);
+    border-top-right-radius: 10px;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-family: "JetBrains Mono", monospace !important;
+  }
+
+  .portal-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px !important;
+    color: var(--text) !important;
+  }
+
+  .dopamine-toast {
+    background: linear-gradient(135deg, #161922, #0d1016) !important;
+    border: 1px solid rgba(224, 176, 92, 0.7) !important;
+    color: #f5d38e !important;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.7), 0 0 24px rgba(224, 176, 92, 0.25) !important;
+    font-family: "JetBrains Mono", monospace;
+  }
 </style>
 </head>
 <body>
@@ -2477,13 +2708,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <header class="topbar">
     <div class="brand">
       <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 12h4l3-9 4 18 3-9h4"></path>
-        </svg>
+        <span class="x-sprite i-reactor" style="--sz:42px;"></span>
       </div>
       <div class="brand-text">
         <h1>
-          Documents Live Observatory
+          XENO-2765 // Telemetry Observatory
           <span id="connStatus" class="status-pill live"><span class="pulse-dot"></span><span id="connText">Connecting</span></span>
         </h1>
         <div class="root-pill">
@@ -2509,11 +2738,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <span id="comboPill" class="combo-pill">COMBO x0</span>
     </div>
     <div class="soundboard">
-      <button id="audioToggleBtn" class="sbtn active" title="Toggle live event sounds and fanfares">🔊 Audio: ON</button>
-      <button id="btnOriental" class="sbtn oriental" title="Play Maqam Hijaz Ney + Darbouka victory fanfare">🎶 Oriental</button>
-      <button id="btnRpg" class="sbtn" title="Play classic RPG brass fanfare">🎺 RPG</button>
-      <button id="btnLevelUp" class="sbtn" title="Play Level-Up arpeggio">⚡ Level-Up</button>
-      <button id="btnConfetti" class="sbtn" title="Launch neon confetti burst">🎉 Burst</button>
+      <button id="audioToggleBtn" class="sbtn active" title="Toggle live event sounds and fanfares">AUDIO: ON</button>
+      <button id="btnOriental" class="sbtn oriental" title="Play Maqam Hijaz Ney + Darbouka victory fanfare"><span class="x-sprite i-oriental" style="--sz:20px;"></span> Oriental</button>
+      <button id="btnRpg" class="sbtn" title="Play classic RPG brass fanfare"><span class="x-sprite i-vault" style="--sz:20px;"></span> RPG</button>
+      <button id="btnLevelUp" class="sbtn" title="Play Level-Up arpeggio"><span class="x-sprite i-ci" style="--sz:20px;"></span> Level-Up</button>
+      <button id="btnConfetti" class="sbtn" title="Launch confetti burst"><span class="x-sprite i-prism" style="--sz:20px;"></span> Burst</button>
     </div>
   </section>
 
@@ -2550,18 +2779,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <!-- XENO Dimension Access Portal -->
   <section class="portal-section" aria-label="XENO Dimension Access Portal">
     <div class="portal-section-head">
-      <div class="portal-section-title">
-        <span>🌀 Dimension Access Portal</span>
+      <div class="portal-section-title" style="display:flex;align-items:center;gap:10px;">
+        <span class="x-sprite i-xvm" style="--sz:28px;"></span>
+        <span>Dimension Access Portal</span>
         <span class="portal-badge">4 LIVE MINI-PORTALS</span>
       </div>
       <div class="portal-section-sub">Embedded XENO dimensions · postMessage fanfare bridge active</div>
     </div>
 
     <div class="portal-grid">
-      <article class="portal-card" style="--portal-accent: var(--cyan);">
+      <article class="portal-card" style="--portal-accent: var(--brass);">
         <div class="portal-card-head">
           <div class="portal-card-meta">
-            <div class="portal-card-title">⚡ XVM Arena &amp; Compressed Pager</div>
+            <div class="portal-card-title"><span class="x-sprite i-xvm" style="--sz:26px;"></span> XVM Arena &amp; Compressed Pager</div>
             <div class="portal-card-route">/portal/xvm · 2 MiB window ⇄ 36 MiB .xnt arena</div>
           </div>
           <div class="portal-controls">
@@ -2574,10 +2804,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
       </article>
 
-      <article class="portal-card" style="--portal-accent: var(--emerald);">
+      <article class="portal-card" style="--portal-accent: var(--cyan);">
         <div class="portal-card-head">
           <div class="portal-card-meta">
-            <div class="portal-card-title">🚀 Live Showcase Sandbox</div>
+            <div class="portal-card-title"><span class="x-sprite i-prism" style="--sz:26px;"></span> Live Showcase Sandbox</div>
             <div class="portal-card-route">/portal/showcases · Whitelisted 01 / 02 / 03 runner</div>
           </div>
           <div class="portal-controls">
@@ -2590,10 +2820,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
       </article>
 
-      <article class="portal-card" style="--portal-accent: var(--violet);">
+      <article class="portal-card" style="--portal-accent: var(--brass);">
         <div class="portal-card-head">
           <div class="portal-card-meta">
-            <div class="portal-card-title">🌌 Ecosystem Constellation Radar</div>
+            <div class="portal-card-title"><span class="x-sprite i-radar" style="--sz:26px;"></span> Ecosystem Constellation Radar</div>
             <div class="portal-card-route">/portal/ecosystem · bahira public XENO constellation</div>
           </div>
           <div class="portal-controls">
@@ -2606,10 +2836,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
       </article>
 
-      <article class="portal-card" style="--portal-accent: var(--amber);">
+      <article class="portal-card" style="--portal-accent: var(--cyan);">
         <div class="portal-card-head">
           <div class="portal-card-meta">
-            <div class="portal-card-title">📡 GitHub CI &amp; PyPI Live Pulse</div>
+            <div class="portal-card-title"><span class="x-sprite i-ci" style="--sz:26px;"></span> GitHub CI &amp; PyPI Live Pulse</div>
             <div class="portal-card-route">/portal/ci · bahira/xeno workflow &amp; release pulse</div>
           </div>
           <div class="portal-controls">
@@ -3612,6 +3842,221 @@ PORTAL_XVM_HTML = r"""<!DOCTYPE html>
     font-family: var(--mono); font-size: 10.5px; line-height: 1.4; color: #cbd5e1;
     max-height: 98px; overflow: auto; white-space: pre-wrap; word-break: break-word;
   }
+  /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --panel-2: #12151d;
+    --text: #f3efe6;
+    --muted: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --amber: #e0b05c;
+    --violet: #38bdf8;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.16);
+    --border-hi: rgba(224, 176, 92, 0.42);
+  }
+
+  body {
+    background-color: var(--bg) !important;
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px) !important;
+    background-size: 36px 36px !important;
+    color: var(--text) !important;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 65% 42% at 50% 0%, rgba(224, 176, 92, 0.09), transparent 70%),
+      radial-gradient(ellipse 40% 35% at 92% 90%, rgba(56, 189, 248, 0.07), transparent 70%) !important;
+    filter: none !important;
+    animation: none !important;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  h1, .portal-section-title, .portal-card-title {
+    font-family: "Syne", sans-serif !important;
+    letter-spacing: -0.015em;
+  }
+
+  /* === SSS 4x2 SPRITESHEET ENGINE === */
+  .x-sprite {
+    display: inline-block;
+    width: var(--sz, 28px);
+    height: var(--sz, 28px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%;
+    background-repeat: no-repeat;
+    flex-shrink: 0;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
+    vertical-align: middle;
+  }
+  .x-sprite.i-reactor  { background-position: 0% 0%; }
+  .x-sprite.i-xvm      { background-position: 33.333% 0%; }
+  .x-sprite.i-vault    { background-position: 66.666% 0%; }
+  .x-sprite.i-radar    { background-position: 100% 0%; }
+  .x-sprite.i-ci       { background-position: 0% 100%; }
+  .x-sprite.i-oriental { background-position: 33.333% 100%; }
+  .x-sprite.i-pulse    { background-position: 66.666% 100%; }
+  .x-sprite.i-prism    { background-position: 100% 100%; }
+
+  .logo {
+    background: #0a0c11 !important;
+    border: 1px solid rgba(224, 176, 92, 0.45) !important;
+    box-shadow: 0 0 22px rgba(224, 176, 92, 0.18), inset 0 1px 0 rgba(255,255,255,0.08) !important;
+    width: 52px !important;
+    height: 52px !important;
+    border-radius: 12px !important;
+    display: grid !important;
+    place-items: center !important;
+  }
+
+  .dopamine-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #10131a, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.34) !important;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(242, 201, 125, 0.14) !important;
+  }
+
+  .lvl-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    padding: 5px 11px;
+    border-radius: 4px !important;
+    background: #171a22 !important;
+    border: 1px solid rgba(224, 176, 92, 0.65) !important;
+    color: #f2c97d !important;
+    box-shadow: inset 0 0 12px rgba(224, 176, 92, 0.12) !important;
+    white-space: nowrap;
+  }
+
+  .xp-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 2px !important;
+    background: #06070a !important;
+    border: 1px solid rgba(224, 176, 92, 0.22) !important;
+    overflow: hidden;
+  }
+
+  .xp-fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 2px !important;
+    background: linear-gradient(90deg, #b88635, #e0b05c, #38bdf8) !important;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .combo-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 5px 10px;
+    border-radius: 4px !important;
+    background: rgba(56, 189, 248, 0.1) !important;
+    border: 1px solid rgba(56, 189, 248, 0.42) !important;
+    color: #7dd3fc !important;
+  }
+
+  /* Teenage Engineering-inspired tactile hardware switches */
+  .sbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-bottom: 2px solid rgba(0, 0, 0, 0.8) !important;
+    background: linear-gradient(180deg, #1a1e28, #11141c) !important;
+    color: #e6e1d6 !important;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 5px 11px;
+    border-radius: 6px !important;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .sbtn:hover {
+    transform: translateY(-1px);
+    border-color: rgba(224, 176, 92, 0.65) !important;
+    box-shadow: 0 0 14px rgba(224, 176, 92, 0.22) !important;
+  }
+
+  .sbtn:active {
+    transform: translateY(1px);
+  }
+
+  .sbtn.oriental {
+    background: linear-gradient(180deg, #271f13, #17120b) !important;
+    border-color: rgba(224, 176, 92, 0.68) !important;
+    color: #f5d38e !important;
+  }
+
+  .sbtn.active {
+    border-color: rgba(16, 185, 129, 0.55) !important;
+    color: #6ee7b7 !important;
+  }
+
+  .kpi-card, .portal-card {
+    background: linear-gradient(180deg, #0f1219, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.2) !important;
+    border-radius: 10px !important;
+    position: relative;
+  }
+
+  .kpi-card::after, .portal-card::after {
+    content: "";
+    position: absolute;
+    top: -1px; right: -1px;
+    width: 12px; height: 12px;
+    border-top: 2px solid var(--brass);
+    border-right: 2px solid var(--brass);
+    border-top-right-radius: 10px;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-family: "JetBrains Mono", monospace !important;
+  }
+
+  .portal-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px !important;
+    color: var(--text) !important;
+  }
+
+  .dopamine-toast {
+    background: linear-gradient(135deg, #161922, #0d1016) !important;
+    border: 1px solid rgba(224, 176, 92, 0.7) !important;
+    color: #f5d38e !important;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.7), 0 0 24px rgba(224, 176, 92, 0.25) !important;
+    font-family: "JetBrains Mono", monospace;
+  }
 </style>
 </head>
 <body>
@@ -3805,6 +4250,221 @@ PORTAL_SHOWCASES_HTML = r"""<!DOCTYPE html>
     overflow: auto; white-space: pre-wrap; word-break: break-word; min-height: 185px;
   }
   @media (max-width: 520px) { .btn-grid { grid-template-columns: 1fr; } }
+  /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --panel-2: #12151d;
+    --text: #f3efe6;
+    --muted: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --amber: #e0b05c;
+    --violet: #38bdf8;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.16);
+    --border-hi: rgba(224, 176, 92, 0.42);
+  }
+
+  body {
+    background-color: var(--bg) !important;
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px) !important;
+    background-size: 36px 36px !important;
+    color: var(--text) !important;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 65% 42% at 50% 0%, rgba(224, 176, 92, 0.09), transparent 70%),
+      radial-gradient(ellipse 40% 35% at 92% 90%, rgba(56, 189, 248, 0.07), transparent 70%) !important;
+    filter: none !important;
+    animation: none !important;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  h1, .portal-section-title, .portal-card-title {
+    font-family: "Syne", sans-serif !important;
+    letter-spacing: -0.015em;
+  }
+
+  /* === SSS 4x2 SPRITESHEET ENGINE === */
+  .x-sprite {
+    display: inline-block;
+    width: var(--sz, 28px);
+    height: var(--sz, 28px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%;
+    background-repeat: no-repeat;
+    flex-shrink: 0;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
+    vertical-align: middle;
+  }
+  .x-sprite.i-reactor  { background-position: 0% 0%; }
+  .x-sprite.i-xvm      { background-position: 33.333% 0%; }
+  .x-sprite.i-vault    { background-position: 66.666% 0%; }
+  .x-sprite.i-radar    { background-position: 100% 0%; }
+  .x-sprite.i-ci       { background-position: 0% 100%; }
+  .x-sprite.i-oriental { background-position: 33.333% 100%; }
+  .x-sprite.i-pulse    { background-position: 66.666% 100%; }
+  .x-sprite.i-prism    { background-position: 100% 100%; }
+
+  .logo {
+    background: #0a0c11 !important;
+    border: 1px solid rgba(224, 176, 92, 0.45) !important;
+    box-shadow: 0 0 22px rgba(224, 176, 92, 0.18), inset 0 1px 0 rgba(255,255,255,0.08) !important;
+    width: 52px !important;
+    height: 52px !important;
+    border-radius: 12px !important;
+    display: grid !important;
+    place-items: center !important;
+  }
+
+  .dopamine-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #10131a, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.34) !important;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(242, 201, 125, 0.14) !important;
+  }
+
+  .lvl-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    padding: 5px 11px;
+    border-radius: 4px !important;
+    background: #171a22 !important;
+    border: 1px solid rgba(224, 176, 92, 0.65) !important;
+    color: #f2c97d !important;
+    box-shadow: inset 0 0 12px rgba(224, 176, 92, 0.12) !important;
+    white-space: nowrap;
+  }
+
+  .xp-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 2px !important;
+    background: #06070a !important;
+    border: 1px solid rgba(224, 176, 92, 0.22) !important;
+    overflow: hidden;
+  }
+
+  .xp-fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 2px !important;
+    background: linear-gradient(90deg, #b88635, #e0b05c, #38bdf8) !important;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .combo-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 5px 10px;
+    border-radius: 4px !important;
+    background: rgba(56, 189, 248, 0.1) !important;
+    border: 1px solid rgba(56, 189, 248, 0.42) !important;
+    color: #7dd3fc !important;
+  }
+
+  /* Teenage Engineering-inspired tactile hardware switches */
+  .sbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-bottom: 2px solid rgba(0, 0, 0, 0.8) !important;
+    background: linear-gradient(180deg, #1a1e28, #11141c) !important;
+    color: #e6e1d6 !important;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 5px 11px;
+    border-radius: 6px !important;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .sbtn:hover {
+    transform: translateY(-1px);
+    border-color: rgba(224, 176, 92, 0.65) !important;
+    box-shadow: 0 0 14px rgba(224, 176, 92, 0.22) !important;
+  }
+
+  .sbtn:active {
+    transform: translateY(1px);
+  }
+
+  .sbtn.oriental {
+    background: linear-gradient(180deg, #271f13, #17120b) !important;
+    border-color: rgba(224, 176, 92, 0.68) !important;
+    color: #f5d38e !important;
+  }
+
+  .sbtn.active {
+    border-color: rgba(16, 185, 129, 0.55) !important;
+    color: #6ee7b7 !important;
+  }
+
+  .kpi-card, .portal-card {
+    background: linear-gradient(180deg, #0f1219, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.2) !important;
+    border-radius: 10px !important;
+    position: relative;
+  }
+
+  .kpi-card::after, .portal-card::after {
+    content: "";
+    position: absolute;
+    top: -1px; right: -1px;
+    width: 12px; height: 12px;
+    border-top: 2px solid var(--brass);
+    border-right: 2px solid var(--brass);
+    border-top-right-radius: 10px;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-family: "JetBrains Mono", monospace !important;
+  }
+
+  .portal-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px !important;
+    color: var(--text) !important;
+  }
+
+  .dopamine-toast {
+    background: linear-gradient(135deg, #161922, #0d1016) !important;
+    border: 1px solid rgba(224, 176, 92, 0.7) !important;
+    color: #f5d38e !important;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.7), 0 0 24px rgba(224, 176, 92, 0.25) !important;
+    font-family: "JetBrains Mono", monospace;
+  }
 </style>
 </head>
 <body>
@@ -3967,6 +4627,221 @@ PORTAL_ECOSYSTEM_HTML = r"""<!DOCTYPE html>
   }
   .foot { font-family: var(--mono); font-size: 10px; color: #64748b; display: flex; justify-content: space-between; }
   @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
+  /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --panel-2: #12151d;
+    --text: #f3efe6;
+    --muted: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --amber: #e0b05c;
+    --violet: #38bdf8;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.16);
+    --border-hi: rgba(224, 176, 92, 0.42);
+  }
+
+  body {
+    background-color: var(--bg) !important;
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px) !important;
+    background-size: 36px 36px !important;
+    color: var(--text) !important;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 65% 42% at 50% 0%, rgba(224, 176, 92, 0.09), transparent 70%),
+      radial-gradient(ellipse 40% 35% at 92% 90%, rgba(56, 189, 248, 0.07), transparent 70%) !important;
+    filter: none !important;
+    animation: none !important;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  h1, .portal-section-title, .portal-card-title {
+    font-family: "Syne", sans-serif !important;
+    letter-spacing: -0.015em;
+  }
+
+  /* === SSS 4x2 SPRITESHEET ENGINE === */
+  .x-sprite {
+    display: inline-block;
+    width: var(--sz, 28px);
+    height: var(--sz, 28px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%;
+    background-repeat: no-repeat;
+    flex-shrink: 0;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
+    vertical-align: middle;
+  }
+  .x-sprite.i-reactor  { background-position: 0% 0%; }
+  .x-sprite.i-xvm      { background-position: 33.333% 0%; }
+  .x-sprite.i-vault    { background-position: 66.666% 0%; }
+  .x-sprite.i-radar    { background-position: 100% 0%; }
+  .x-sprite.i-ci       { background-position: 0% 100%; }
+  .x-sprite.i-oriental { background-position: 33.333% 100%; }
+  .x-sprite.i-pulse    { background-position: 66.666% 100%; }
+  .x-sprite.i-prism    { background-position: 100% 100%; }
+
+  .logo {
+    background: #0a0c11 !important;
+    border: 1px solid rgba(224, 176, 92, 0.45) !important;
+    box-shadow: 0 0 22px rgba(224, 176, 92, 0.18), inset 0 1px 0 rgba(255,255,255,0.08) !important;
+    width: 52px !important;
+    height: 52px !important;
+    border-radius: 12px !important;
+    display: grid !important;
+    place-items: center !important;
+  }
+
+  .dopamine-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #10131a, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.34) !important;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(242, 201, 125, 0.14) !important;
+  }
+
+  .lvl-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    padding: 5px 11px;
+    border-radius: 4px !important;
+    background: #171a22 !important;
+    border: 1px solid rgba(224, 176, 92, 0.65) !important;
+    color: #f2c97d !important;
+    box-shadow: inset 0 0 12px rgba(224, 176, 92, 0.12) !important;
+    white-space: nowrap;
+  }
+
+  .xp-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 2px !important;
+    background: #06070a !important;
+    border: 1px solid rgba(224, 176, 92, 0.22) !important;
+    overflow: hidden;
+  }
+
+  .xp-fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 2px !important;
+    background: linear-gradient(90deg, #b88635, #e0b05c, #38bdf8) !important;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .combo-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 5px 10px;
+    border-radius: 4px !important;
+    background: rgba(56, 189, 248, 0.1) !important;
+    border: 1px solid rgba(56, 189, 248, 0.42) !important;
+    color: #7dd3fc !important;
+  }
+
+  /* Teenage Engineering-inspired tactile hardware switches */
+  .sbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-bottom: 2px solid rgba(0, 0, 0, 0.8) !important;
+    background: linear-gradient(180deg, #1a1e28, #11141c) !important;
+    color: #e6e1d6 !important;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 5px 11px;
+    border-radius: 6px !important;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .sbtn:hover {
+    transform: translateY(-1px);
+    border-color: rgba(224, 176, 92, 0.65) !important;
+    box-shadow: 0 0 14px rgba(224, 176, 92, 0.22) !important;
+  }
+
+  .sbtn:active {
+    transform: translateY(1px);
+  }
+
+  .sbtn.oriental {
+    background: linear-gradient(180deg, #271f13, #17120b) !important;
+    border-color: rgba(224, 176, 92, 0.68) !important;
+    color: #f5d38e !important;
+  }
+
+  .sbtn.active {
+    border-color: rgba(16, 185, 129, 0.55) !important;
+    color: #6ee7b7 !important;
+  }
+
+  .kpi-card, .portal-card {
+    background: linear-gradient(180deg, #0f1219, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.2) !important;
+    border-radius: 10px !important;
+    position: relative;
+  }
+
+  .kpi-card::after, .portal-card::after {
+    content: "";
+    position: absolute;
+    top: -1px; right: -1px;
+    width: 12px; height: 12px;
+    border-top: 2px solid var(--brass);
+    border-right: 2px solid var(--brass);
+    border-top-right-radius: 10px;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-family: "JetBrains Mono", monospace !important;
+  }
+
+  .portal-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px !important;
+    color: var(--text) !important;
+  }
+
+  .dopamine-toast {
+    background: linear-gradient(135deg, #161922, #0d1016) !important;
+    border: 1px solid rgba(224, 176, 92, 0.7) !important;
+    color: #f5d38e !important;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.7), 0 0 24px rgba(224, 176, 92, 0.25) !important;
+    font-family: "JetBrains Mono", monospace;
+  }
 </style>
 </head>
 <body>
@@ -4081,6 +4956,221 @@ PORTAL_CI_HTML = r"""<!DOCTYPE html>
   .note {
     padding: 12px; border-radius: 9px; border: 1px dashed rgba(148,163,184,0.28);
     color: var(--dim); font-family: var(--mono); font-size: 11px;
+  }
+  /* === NO-SLOP SWISS AEROSPACE x MACHINED OBSIDIAN & WARM BRASS THEME === */
+  :root {
+    --bg: #06070a;
+    --panel: #0c0e13;
+    --panel-2: #12151d;
+    --text: #f3efe6;
+    --muted: #8b93a7;
+    --brass: #e0b05c;
+    --brass-hi: #f2c97d;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --amber: #e0b05c;
+    --violet: #38bdf8;
+    --rose: #f43f5e;
+    --border: rgba(224, 176, 92, 0.16);
+    --border-hi: rgba(224, 176, 92, 0.42);
+  }
+
+  body {
+    background-color: var(--bg) !important;
+    background-image:
+      linear-gradient(rgba(224, 176, 92, 0.032) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224, 176, 92, 0.032) 1px, transparent 1px) !important;
+    background-size: 36px 36px !important;
+    color: var(--text) !important;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 65% 42% at 50% 0%, rgba(224, 176, 92, 0.09), transparent 70%),
+      radial-gradient(ellipse 40% 35% at 92% 90%, rgba(56, 189, 248, 0.07), transparent 70%) !important;
+    filter: none !important;
+    animation: none !important;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  h1, .portal-section-title, .portal-card-title {
+    font-family: "Syne", sans-serif !important;
+    letter-spacing: -0.015em;
+  }
+
+  /* === SSS 4x2 SPRITESHEET ENGINE === */
+  .x-sprite {
+    display: inline-block;
+    width: var(--sz, 28px);
+    height: var(--sz, 28px);
+    background-image: url("/assets/xeno_icons_sheet.png");
+    background-size: 400% 200%;
+    background-repeat: no-repeat;
+    flex-shrink: 0;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
+    vertical-align: middle;
+  }
+  .x-sprite.i-reactor  { background-position: 0% 0%; }
+  .x-sprite.i-xvm      { background-position: 33.333% 0%; }
+  .x-sprite.i-vault    { background-position: 66.666% 0%; }
+  .x-sprite.i-radar    { background-position: 100% 0%; }
+  .x-sprite.i-ci       { background-position: 0% 100%; }
+  .x-sprite.i-oriental { background-position: 33.333% 100%; }
+  .x-sprite.i-pulse    { background-position: 66.666% 100%; }
+  .x-sprite.i-prism    { background-position: 100% 100%; }
+
+  .logo {
+    background: #0a0c11 !important;
+    border: 1px solid rgba(224, 176, 92, 0.45) !important;
+    box-shadow: 0 0 22px rgba(224, 176, 92, 0.18), inset 0 1px 0 rgba(255,255,255,0.08) !important;
+    width: 52px !important;
+    height: 52px !important;
+    border-radius: 12px !important;
+    display: grid !important;
+    place-items: center !important;
+  }
+
+  .dopamine-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #10131a, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.34) !important;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(242, 201, 125, 0.14) !important;
+  }
+
+  .lvl-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    padding: 5px 11px;
+    border-radius: 4px !important;
+    background: #171a22 !important;
+    border: 1px solid rgba(224, 176, 92, 0.65) !important;
+    color: #f2c97d !important;
+    box-shadow: inset 0 0 12px rgba(224, 176, 92, 0.12) !important;
+    white-space: nowrap;
+  }
+
+  .xp-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 2px !important;
+    background: #06070a !important;
+    border: 1px solid rgba(224, 176, 92, 0.22) !important;
+    overflow: hidden;
+  }
+
+  .xp-fill {
+    height: 100%;
+    width: 12%;
+    border-radius: 2px !important;
+    background: linear-gradient(90deg, #b88635, #e0b05c, #38bdf8) !important;
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .combo-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 5px 10px;
+    border-radius: 4px !important;
+    background: rgba(56, 189, 248, 0.1) !important;
+    border: 1px solid rgba(56, 189, 248, 0.42) !important;
+    color: #7dd3fc !important;
+  }
+
+  /* Teenage Engineering-inspired tactile hardware switches */
+  .sbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    border-bottom: 2px solid rgba(0, 0, 0, 0.8) !important;
+    background: linear-gradient(180deg, #1a1e28, #11141c) !important;
+    color: #e6e1d6 !important;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 5px 11px;
+    border-radius: 6px !important;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .sbtn:hover {
+    transform: translateY(-1px);
+    border-color: rgba(224, 176, 92, 0.65) !important;
+    box-shadow: 0 0 14px rgba(224, 176, 92, 0.22) !important;
+  }
+
+  .sbtn:active {
+    transform: translateY(1px);
+  }
+
+  .sbtn.oriental {
+    background: linear-gradient(180deg, #271f13, #17120b) !important;
+    border-color: rgba(224, 176, 92, 0.68) !important;
+    color: #f5d38e !important;
+  }
+
+  .sbtn.active {
+    border-color: rgba(16, 185, 129, 0.55) !important;
+    color: #6ee7b7 !important;
+  }
+
+  .kpi-card, .portal-card {
+    background: linear-gradient(180deg, #0f1219, #0a0c10) !important;
+    border: 1px solid rgba(224, 176, 92, 0.2) !important;
+    border-radius: 10px !important;
+    position: relative;
+  }
+
+  .kpi-card::after, .portal-card::after {
+    content: "";
+    position: absolute;
+    top: -1px; right: -1px;
+    width: 12px; height: 12px;
+    border-top: 2px solid var(--brass);
+    border-right: 2px solid var(--brass);
+    border-top-right-radius: 10px;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-family: "JetBrains Mono", monospace !important;
+  }
+
+  .portal-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px !important;
+    color: var(--text) !important;
+  }
+
+  .dopamine-toast {
+    background: linear-gradient(135deg, #161922, #0d1016) !important;
+    border: 1px solid rgba(224, 176, 92, 0.7) !important;
+    color: #f5d38e !important;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.7), 0 0 24px rgba(224, 176, 92, 0.25) !important;
+    font-family: "JetBrains Mono", monospace;
   }
 </style>
 </head>
