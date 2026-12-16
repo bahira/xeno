@@ -1,0 +1,168 @@
+// dashboard_xl.xl - Genuine native XL kernels for the Live Documents Observatory
+// and XVM 2 MiB fixed-RAM event arena.
+// Syntax matches xeno-lang / osfs/xl_bridge/xl_bf16_kernel.xl.
+
+const XL_SCOPE_LEN: usize = 128
+const XL_HEATMAP_MAX: usize = 256
+const XL_CULL_MAX: usize = 4096
+const XL_XVM_MAX_PAGES: usize = 2048
+const XL_XVM_BUDGET_BYTES: usize = 2097152
+const XL_HEATMAP_KB_WEIGHT: f32 = 0.125
+
+// 1. Oscilloscope DSP: rolling exponential moving average (EMA) + peak |velocity|
+// over oscilloscope sample frames (default f32[128]).
+@export
+fn xl_scope_dsp(
+  samples: f32[XL_SCOPE_LEN],
+  n: usize,
+  alpha: f32,
+  ema_out: f32[XL_SCOPE_LEN],
+  vel_out: f32[XL_SCOPE_LEN]
+) -> f32 {
+  if n == 0 {
+    return 0.0
+  }
+  let one_minus: f32 = 1.0 - alpha
+  let prev_ema: f32 = samples[0]
+  let prev_s: f32 = samples[0]
+  let peak_vel: f32 = 0.0
+  ema_out[0] = prev_ema
+  vel_out[0] = 0.0
+  for i in 1..n {
+    let s: f32 = samples[i]
+    let ema: f32 = alpha * s + one_minus * prev_ema
+    let dv: f32 = s - prev_s
+    let abs_dv: f32 = dv
+    if abs_dv < 0.0 {
+      abs_dv = -abs_dv
+    }
+    ema_out[i] = ema
+    vel_out[i] = dv
+    if abs_dv > peak_vel {
+      peak_vel = abs_dv
+    }
+    prev_ema = ema
+    prev_s = s
+  }
+  return peak_vel
+}
+
+// 2. Folder Activity Heatmap Ranker: combines event counts and touched KiB into
+// normalized [0.0, 1.0] bar weights and flags positive statistical anomalies
+// via squared z-score (diff^2 > sigma^2 * variance, pure IEEE-754 f32).
+@export
+fn xl_heatmap_rank(
+  counts: u32[XL_HEATMAP_MAX],
+  bytes_kb: f32[XL_HEATMAP_MAX],
+  n: usize,
+  anomaly_sigma: f32,
+  scores_out: f32[XL_HEATMAP_MAX],
+  weights_out: f32[XL_HEATMAP_MAX],
+  anomaly_flags_out: u8[XL_HEATMAP_MAX]
+) -> u32 {
+  if n == 0 {
+    return 0
+  }
+  let max_score: f32 = 0.0
+  let sum_score: f32 = 0.0
+  for i in 0..n {
+    let s: f32 = f32(counts[i]) + bytes_kb[i] * XL_HEATMAP_KB_WEIGHT
+    scores_out[i] = s
+    if s > max_score {
+      max_score = s
+    }
+    sum_score += s
+  }
+
+  let mean: f32 = sum_score / f32(n)
+  let var_sum: f32 = 0.0
+  for i in 0..n {
+    let s: f32 = scores_out[i]
+    if max_score > 0.0 {
+      weights_out[i] = s / max_score
+    } else {
+      weights_out[i] = 0.0
+    }
+    let diff: f32 = s - mean
+    var_sum += diff * diff
+  }
+
+  let variance: f32 = var_sum / f32(n)
+  let thresh_sq: f32 = anomaly_sigma * anomaly_sigma * variance
+  let anomaly_count: u32 = 0
+  for i in 0..n {
+    let diff: f32 = scores_out[i] - mean
+    if variance > 0.0 && diff > 0.0 && (diff * diff) > thresh_sq {
+      anomaly_flags_out[i] = 1
+      anomaly_count += 1
+    } else {
+      anomaly_flags_out[i] = 0
+    }
+  }
+  return anomaly_count
+}
+
+// 3. Exact 1D AABB Viewport Culling (closed-interval overlap, strictly 0 false negatives).
+@export
+fn xl_layout_cull(
+  item_starts: f32[XL_CULL_MAX],
+  item_ends: f32[XL_CULL_MAX],
+  n: usize,
+  view_start: f32,
+  view_end: f32,
+  visible_out: u8[XL_CULL_MAX],
+  visible_indices_out: u32[XL_CULL_MAX]
+) -> u32 {
+  let vlo: f32 = view_start
+  let vhi: f32 = view_end
+  if vhi < vlo {
+    vlo = view_end
+    vhi = view_start
+  }
+  let vis_count: u32 = 0
+  for i in 0..n {
+    let lo: f32 = item_starts[i]
+    let hi: f32 = item_ends[i]
+    if hi < lo {
+      let tmp: f32 = lo
+      lo = hi
+      hi = tmp
+    }
+    if hi >= vlo && lo <= vhi {
+      visible_out[i] = 1
+      visible_indices_out[usize(vis_count)] = u32(i)
+      vis_count += 1
+    } else {
+      visible_out[i] = 0
+    }
+  }
+  return vis_count
+}
+
+// 4. XVM 2 MiB Sliding-Window Eviction Scorer:
+// score(i) = (age[i] * raw_kb[i]) / (hits[i] + 1)
+// Returns index of highest-scoring unpinned page, or -1 if none evictable.
+@export
+fn xl_xvm_pick_victim(
+  ages: f32[XL_XVM_MAX_PAGES],
+  raw_kb: f32[XL_XVM_MAX_PAGES],
+  hits: u32[XL_XVM_MAX_PAGES],
+  pinned: u8[XL_XVM_MAX_PAGES],
+  n: usize,
+  scores_out: f32[XL_XVM_MAX_PAGES]
+) -> i32 {
+  let best_idx: i32 = -1
+  let best_score: f32 = -1.0
+  for i in 0..n {
+    let denom: f32 = f32(hits[i] + 1)
+    let score: f32 = (ages[i] * raw_kb[i]) / denom
+    scores_out[i] = score
+    if pinned[i] == 0 {
+      if best_idx < 0 || score > best_score {
+        best_score = score
+        best_idx = i32(i)
+      }
+    }
+  }
+  return best_idx
+}
