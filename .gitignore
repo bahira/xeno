@@ -48,6 +48,7 @@ gemv-work/
 qwen4-work/
 qwen4-teaser.png
 gamified-research-presentation-project*.zip
+*.zip
 
 # benchmark build outputs (sources live in benchmarks/)
 benchmarks/*.exe
