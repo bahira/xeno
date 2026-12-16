@@ -56,6 +56,13 @@ def softmax_weights(k, q, scale):
     return w / w.sum()
 
 
+def _gate(attn, hidden_states):
+    """Sigmoid per-head output gate; the attribute is `gate_proj` in some
+    transformers versions and `g_proj` in others."""
+    proj = getattr(attn, "gate_proj", None) or attn.g_proj
+    return torch.sigmoid(proj(hidden_states)).unsqueeze(-1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=MODEL)
@@ -118,7 +125,7 @@ def main():
                 self.config._attn_implementation, m.eager_attention_forward)
             attn_output = interface(self, q, k, v, attention_mask, dropout=0.0,
                                     scaling=self.scaling, sliding_window=self.sliding_window)[0]
-            gate = torch.sigmoid(self.gate_proj(hidden_states)).unsqueeze(-1)
+            gate = _gate(self, hidden_states)
             attn_output = (attn_output * gate).reshape(*input_shape, -1).contiguous()
             return self.o_proj(attn_output), None
         group = q.shape[1] // k.shape[1]
@@ -144,7 +151,7 @@ def main():
                 s["dense"] += int(st.get("vecs_evaluated") or 0)
         out_t = np.transpose(out, (1, 0, 2))  # [T, H, D] like eager attention output
         attn_output = torch.from_numpy(out_t).unsqueeze(0).to(hidden_states.dtype)
-        gate = torch.sigmoid(self.gate_proj(hidden_states)).unsqueeze(-1)  # [B, T, H, 1]
+        gate = _gate(self, hidden_states)  # [B, T, H, 1]
         attn_output = (attn_output * gate).reshape(*input_shape, -1).contiguous()
         return self.o_proj(attn_output), None
 
