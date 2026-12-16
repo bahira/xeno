@@ -37,12 +37,149 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), "Documents")
 DEFAULT_GIT_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_GH_REPO = "bahira/xeno"
+DEFAULT_ECOSYSTEM_OWNER = "bahira"
+ECOSYSTEM_CACHE_TTL = 60.0
 DEFAULT_PORT = 8765
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_TELEMETRY_INTERVAL = 12.0
 MAX_EVENTS = 1000
 MAX_CLIENT_QUEUE = 256
+
+# Strict whitelist for POST /api/run-showcase — NO arbitrary commands allowed.
+SHOWCASE_WHITELIST: Dict[str, Dict[str, str]] = {
+    "01": {
+        "name": "01",
+        "label": "01 Private RAG",
+        "rel_path": os.path.join("examples", "showcase", "01_zero_rebuild_private_rag.py"),
+        "description": "Zero-rebuild private RAG + key rotation + cross-model upgrade",
+    },
+    "02": {
+        "name": "02",
+        "label": "02 TFQ+Freivalds Vault",
+        "rel_path": os.path.join("examples", "showcase", "02_tamperproof_checkpoint_vault.py"),
+        "description": "Bit-exact BF16 checkpoint vault + Freivalds tamper detection",
+    },
+    "03": {
+        "name": "03",
+        "label": "03 MoE Pager + KV Bridge",
+        "rel_path": os.path.join("examples", "showcase", "03_fixed_ram_moe_and_kv_bridge.py"),
+        "description": "Fixed-RAM XVM MoE pager (2 MiB window over 36 MiB .xnt) + KV bridge",
+    },
+}
+
+XENO_CONSTELLATION_ORDER: Tuple[str, ...] = (
+    "xeno",
+    "xeno-osfs",
+    "xeno-lang",
+    "kernel-forge",
+    "superspear",
+    "SpearVM",
+    "omega-inference",
+    "xeno-u",
+)
+
+XENO_CONSTELLATION_META: Dict[str, Dict[str, str]] = {
+    "xeno": {
+        "synergy": "Core Engine · XPv4 + BF16 + CUDA",
+        "role": "Flagship Hub",
+        "accent": "#38bdf8",
+    },
+    "xeno-osfs": {
+        "synergy": "Transparent VFS · Linux/Win32 + XL",
+        "role": "OS Filesystem",
+        "accent": "#34d399",
+    },
+    "xeno-lang": {
+        "synergy": "XL Compiler · 4.91x vs C -O2",
+        "role": "AI-Native Lang",
+        "accent": "#a78bfa",
+    },
+    "kernel-forge": {
+        "synergy": "Certified Minimax · Bytecode VM",
+        "role": "Math Certs",
+        "accent": "#fbbf24",
+    },
+    "superspear": {
+        "synergy": "Symbolic Kernels · WASM/C99/Torch",
+        "role": "Kernel Discovery",
+        "accent": "#f472b6",
+    },
+    "SpearVM": {
+        "synergy": "CPU SIMD · Zero-Dep Neural Math",
+        "role": "SIMD Runtime",
+        "accent": "#22d3ee",
+    },
+    "omega-inference": {
+        "synergy": "Exact Decision Certs · Early Stop",
+        "role": "Verified Inference",
+        "accent": "#fb923c",
+    },
+    "xeno-u": {
+        "synergy": "C99 Core · FOULEK + Freivalds",
+        "role": "C99 Foundation",
+        "accent": "#818cf8",
+    },
+}
+
+STATIC_ECOSYSTEM_FALLBACK: List[Dict[str, Any]] = [
+    {
+        "name": "xeno",
+        "description": "Bit-exact lossless BF16 compression, XPv4 out-of-core mmap retrieval, XENO-OS transparent VFS, CUDA sm_75 kernels & Lean 4 proofs.",
+        "primaryLanguage": {"name": "C"},
+        "updatedAt": "2026-12-15T14:51:35Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "xeno-osfs",
+        "description": "Transparent compressed VFS for Linux and Windows: any app reads, stats, and mmaps .xeno files unchanged.",
+        "primaryLanguage": {"name": "C"},
+        "updatedAt": "2026-12-15T14:51:17Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "xeno-lang",
+        "description": "XL — statically shaped, AI-native language compiling to C99 with SIMD/AVX2 + CUDA/WGSL codegen (4.91x faster than C -O2).",
+        "primaryLanguage": {"name": "Python"},
+        "updatedAt": "2026-12-15T17:16:28Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "kernel-forge",
+        "description": "Certified minimax kernels in a bytecode VM with Chebyshev proposals and exact Bernstein-hull certificates.",
+        "primaryLanguage": {"name": "Python"},
+        "updatedAt": "2026-12-15T21:49:27Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "superspear",
+        "description": "Symbolic regression engine discovering closed-form math kernels exported as WebAssembly, C99 and PyTorch.",
+        "primaryLanguage": {"name": "TypeScript"},
+        "updatedAt": "2026-12-15T22:15:31Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "SpearVM",
+        "description": "CPU SIMD math and neural-network kernels in C and Python. No GPU, no framework dependency.",
+        "primaryLanguage": {"name": "C"},
+        "updatedAt": "2026-12-13T18:16:53Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "omega-inference",
+        "description": "Exact integer decision certificates, bounded ensemble early stopping & adaptive categorical sampling.",
+        "primaryLanguage": {"name": "Python"},
+        "updatedAt": "2026-12-12T16:56:12Z",
+        "isPrivate": False,
+    },
+    {
+        "name": "xeno-u",
+        "description": "XENO in C99: certified exact pruning, lossless BF16 codecs (FOULEK), Freivalds F(2^61-1) verification.",
+        "primaryLanguage": {"name": "C"},
+        "updatedAt": "2026-12-13T11:14:34Z",
+        "isPrivate": False,
+    },
+]
 
 IGNORED_DIR_NAMES: Set[str] = {
     "__pycache__",
@@ -432,6 +569,11 @@ class DashboardState:
 
         self._watcher_thread: Optional[threading.Thread] = None
         self._telemetry_thread: Optional[threading.Thread] = None
+
+        # Ecosystem Constellation cache (60s TTL)
+        self._ecosystem_lock = threading.Lock()
+        self._ecosystem_cache: Optional[Dict[str, Any]] = None
+        self._ecosystem_cached_at: float = 0.0
 
     def start(self) -> None:
         self._watcher_thread = threading.Thread(
@@ -838,6 +980,220 @@ class DashboardState:
         snap["projects"] = self._build_projects_summary()
         return snap
 
+    def _enrich_ecosystem_repos(
+        self, raw_repos: List[Dict[str, Any]], owner: str
+    ) -> List[Dict[str, Any]]:
+        order_idx = {name: i for i, name in enumerate(XENO_CONSTELLATION_ORDER)}
+        enriched: List[Dict[str, Any]] = []
+        for repo in raw_repos:
+            if not isinstance(repo, dict):
+                continue
+            if repo.get("isPrivate", False):
+                continue
+            name = str(repo.get("name") or "").strip()
+            if not name:
+                continue
+            lang_obj = repo.get("primaryLanguage")
+            lang = (
+                lang_obj.get("name")
+                if isinstance(lang_obj, dict) and lang_obj.get("name")
+                else "Multi"
+            )
+            meta = XENO_CONSTELLATION_META.get(name)
+            enriched.append(
+                {
+                    "name": name,
+                    "owner": owner,
+                    "url": f"https://github.com/{owner}/{name}",
+                    "description": str(repo.get("description") or "").strip(),
+                    "language": lang,
+                    "updatedAt": str(repo.get("updatedAt") or ""),
+                    "constellation": meta is not None,
+                    "synergy": meta["synergy"] if meta else "Public Ecosystem Repo",
+                    "role": meta["role"] if meta else "Companion",
+                    "accent": meta["accent"] if meta else "#94a3b8",
+                }
+            )
+        enriched.sort(
+            key=lambda r: (
+                0 if r["constellation"] else 1,
+                order_idx.get(r["name"], 999),
+                r["name"].lower(),
+            )
+        )
+        return enriched
+
+    def get_ecosystem(self, force_refresh: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._ecosystem_lock:
+            if (
+                not force_refresh
+                and self._ecosystem_cache is not None
+                and (now - self._ecosystem_cached_at) < ECOSYSTEM_CACHE_TTL
+            ):
+                return dict(self._ecosystem_cache)
+
+        owner = (
+            self.gh_repo.split("/", 1)[0]
+            if "/" in self.gh_repo
+            else DEFAULT_ECOSYSTEM_OWNER
+        )
+        source = "gh-cli"
+        error_msg: Optional[str] = None
+        raw_repos: List[Dict[str, Any]] = []
+
+        try:
+            proc = subprocess.run(
+                [
+                    "gh",
+                    "repo",
+                    "list",
+                    owner,
+                    "--limit",
+                    "15",
+                    "--json",
+                    "name,description,updatedAt,primaryLanguage,isPrivate",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, list) and parsed:
+                    raw_repos = parsed
+                else:
+                    source = "static-fallback"
+                    error_msg = "gh returned empty repository list"
+            else:
+                source = "static-fallback"
+                error_msg = (proc.stderr or proc.stdout or "gh repo list failed").strip()[:180]
+        except FileNotFoundError:
+            source = "static-fallback"
+            error_msg = "GitHub CLI (gh) not installed — showing curated XENO constellation"
+        except subprocess.TimeoutExpired:
+            source = "static-fallback"
+            error_msg = "gh repo list timed out — showing curated XENO constellation"
+        except Exception as exc:
+            source = "static-fallback"
+            error_msg = f"{str(exc)[:140]} — showing curated XENO constellation"
+
+        if not raw_repos:
+            raw_repos = list(STATIC_ECOSYSTEM_FALLBACK)
+
+        repos = self._enrich_ecosystem_repos(raw_repos, owner)
+        constellation_count = sum(1 for r in repos if r["constellation"])
+        payload: Dict[str, Any] = {
+            "owner": owner,
+            "source": source,
+            "error": error_msg,
+            "cached_at": utc_now_iso(),
+            "cached_local": local_now_str(),
+            "ttl_seconds": int(ECOSYSTEM_CACHE_TTL),
+            "constellation_count": constellation_count,
+            "total_public": len(repos),
+            "repos": repos,
+        }
+
+        with self._ecosystem_lock:
+            self._ecosystem_cache = payload
+            self._ecosystem_cached_at = time.monotonic()
+
+        return dict(payload)
+
+    def run_showcase(self, name: str) -> Tuple[int, Dict[str, Any]]:
+        key = str(name or "").strip()
+        spec = SHOWCASE_WHITELIST.get(key)
+        if spec is None:
+            return (
+                int(HTTPStatus.BAD_REQUEST),
+                {
+                    "error": "Showcase not in whitelist",
+                    "allowed": list(SHOWCASE_WHITELIST.keys()),
+                    "rc": -1,
+                },
+            )
+
+        script_path = os.path.abspath(os.path.join(self.git_repo, spec["rel_path"]))
+        allowed_dir = os.path.abspath(os.path.join(self.git_repo, "examples", "showcase"))
+        # Strict containment check — never allow path traversal outside examples/showcase
+        if os.path.commonpath([allowed_dir, script_path]) != allowed_dir or not os.path.isfile(script_path):
+            return (
+                int(HTTPStatus.NOT_FOUND),
+                {
+                    "name": key,
+                    "label": spec["label"],
+                    "error": f"Showcase script not found: {spec['rel_path']}",
+                    "rc": -1,
+                },
+            )
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{self.git_repo}{os.pathsep}{existing_py}" if existing_py else self.git_repo
+        )
+
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                [sys.executable, script_path],
+                cwd=self.git_repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                check=False,
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return (
+                int(HTTPStatus.OK),
+                {
+                    "name": key,
+                    "label": spec["label"],
+                    "script": spec["rel_path"].replace("\\", "/"),
+                    "rc": int(proc.returncode),
+                    "elapsed_ms": elapsed_ms,
+                    "stdout": proc.stdout or "",
+                    "stderr": proc.stderr or "",
+                    "timestamp": utc_now_iso(),
+                },
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return (
+                int(HTTPStatus.OK),
+                {
+                    "name": key,
+                    "label": spec["label"],
+                    "script": spec["rel_path"].replace("\\", "/"),
+                    "rc": -1,
+                    "elapsed_ms": elapsed_ms,
+                    "stdout": "",
+                    "stderr": "Showcase execution timed out after 120s.",
+                    "timestamp": utc_now_iso(),
+                },
+            )
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return (
+                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                {
+                    "name": key,
+                    "label": spec["label"],
+                    "script": spec["rel_path"].replace("\\", "/"),
+                    "rc": -1,
+                    "elapsed_ms": elapsed_ms,
+                    "stdout": "",
+                    "stderr": str(exc)[:300],
+                    "timestamp": utc_now_iso(),
+                },
+            )
+
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             events_list = list(self._events)
@@ -981,10 +1337,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/" or path == "/index.html":
             self._send_html(DASHBOARD_HTML)
+        elif path == "/portal/xvm":
+            self._send_html(PORTAL_XVM_HTML)
+        elif path == "/portal/showcases":
+            self._send_html(PORTAL_SHOWCASES_HTML)
+        elif path == "/portal/ecosystem":
+            self._send_html(PORTAL_ECOSYSTEM_HTML)
+        elif path == "/portal/ci":
+            self._send_html(PORTAL_CI_HTML)
         elif path == "/api/snapshot":
             self._send_json(state.get_snapshot())
         elif path == "/api/telemetry":
             self._send_json(state.get_telemetry())
+        elif path == "/api/ecosystem":
+            qs = urllib.parse.parse_qs(parsed.query)
+            force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(state.get_ecosystem(force_refresh=force))
         elif path == "/api/health":
             self._send_json({"status": "ok", "time": utc_now_iso()})
         elif path == "/events":
@@ -997,10 +1365,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         state: DashboardState = self.server.state  # type: ignore[attr-defined]
 
-        # Drain any request body cleanly for HTTP/1.1 keep-alive compliance.
+        # Read request body cleanly (capped at 64 KiB) for HTTP/1.1 compliance.
         length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_body = b""
         if length > 0:
-            self.rfile.read(length)
+            to_read = min(length, 65536)
+            raw_body = self.rfile.read(to_read)
+            if length > to_read:
+                self.rfile.read(length - to_read)
 
         if path == "/api/telemetry/refresh":
             state.trigger_telemetry_refresh()
@@ -1008,6 +1380,26 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/clear":
             state.clear_events()
             self._send_json({"status": "cleared"})
+        elif path == "/api/run-showcase":
+            name = ""
+            if raw_body:
+                ct = (self.headers.get("Content-Type") or "").lower()
+                text_body = raw_body.decode("utf-8", errors="replace").strip()
+                if "application/json" in ct or text_body.startswith("{"):
+                    try:
+                        data = json.loads(text_body)
+                        if isinstance(data, dict):
+                            name = str(data.get("name") or "")
+                    except json.JSONDecodeError:
+                        name = ""
+                else:
+                    form = urllib.parse.parse_qs(text_body)
+                    name = form.get("name", [""])[0]
+            if not name and parsed.query:
+                qs = urllib.parse.parse_qs(parsed.query)
+                name = qs.get("name", [""])[0]
+            status, payload = state.run_showcase(name)
+            self._send_json(payload, status=status)
         else:
             self._send_json({"error": "Not found", "path": path}, status=HTTPStatus.NOT_FOUND)
 
@@ -1911,6 +2303,171 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     transform: translateY(0);
     opacity: 1;
   }
+
+  /* === XENO DIMENSION ACCESS PORTAL === */
+  .portal-section {
+    margin-bottom: 18px;
+    padding: 16px 18px 18px;
+    border-radius: 16px;
+    background: linear-gradient(145deg, rgba(15, 23, 42, 0.86), rgba(17, 24, 52, 0.76));
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(16px);
+  }
+
+  .portal-section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .portal-section-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    color: #f8fafc;
+  }
+
+  .portal-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(56, 189, 248, 0.22), rgba(167, 139, 250, 0.24));
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #bae6fd;
+  }
+
+  .portal-section-sub {
+    font-size: 12px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+  }
+
+  .portal-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .portal-card {
+    display: flex;
+    flex-direction: column;
+    border-radius: 14px;
+    background: rgba(9, 14, 28, 0.84);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    overflow: hidden;
+    position: relative;
+    transition: transform 0.18s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .portal-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--portal-accent, var(--cyan)), transparent 85%);
+    opacity: 0.9;
+  }
+
+  .portal-card:hover {
+    transform: translateY(-2px);
+    border-color: rgba(56, 189, 248, 0.42);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 24px rgba(56, 189, 248, 0.12);
+  }
+
+  .portal-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 13px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    background: rgba(15, 23, 42, 0.72);
+  }
+
+  .portal-card-meta {
+    min-width: 0;
+  }
+
+  .portal-card-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .portal-card-route {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-top: 1px;
+  }
+
+  .portal-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .portal-btn {
+    appearance: none;
+    text-decoration: none;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(30, 41, 59, 0.72);
+    color: #cbd5e1;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: all 0.15s ease;
+  }
+
+  .portal-btn:hover {
+    color: #fff;
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.18);
+  }
+
+  .portal-frame-wrap {
+    position: relative;
+    height: 365px;
+    background: #050914;
+  }
+
+  .portal-iframe {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+    background: #050914;
+  }
+
+  @media (max-width: 1080px) {
+    .portal-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -1987,6 +2544,83 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="kpi-label"><span>CI Status</span><span id="kpiCiRepo">bahira/xeno</span></div>
       <div class="kpi-value" id="kpiCiHeadline" style="font-size:22px; margin-top:11px;">Loading...</div>
       <div class="kpi-sub"><span id="kpiCiSub">Fetching latest GitHub Actions runs</span></div>
+    </div>
+  </section>
+
+  <!-- XENO Dimension Access Portal -->
+  <section class="portal-section" aria-label="XENO Dimension Access Portal">
+    <div class="portal-section-head">
+      <div class="portal-section-title">
+        <span>🌀 Dimension Access Portal</span>
+        <span class="portal-badge">4 LIVE MINI-PORTALS</span>
+      </div>
+      <div class="portal-section-sub">Embedded XENO dimensions · postMessage fanfare bridge active</div>
+    </div>
+
+    <div class="portal-grid">
+      <article class="portal-card" style="--portal-accent: var(--cyan);">
+        <div class="portal-card-head">
+          <div class="portal-card-meta">
+            <div class="portal-card-title">⚡ XVM Arena &amp; Compressed Pager</div>
+            <div class="portal-card-route">/portal/xvm · 2 MiB window ⇄ 36 MiB .xnt arena</div>
+          </div>
+          <div class="portal-controls">
+            <button class="portal-btn" data-portal-refresh="portalXvm" title="Refresh XVM Portal">↻ Refresh</button>
+            <a class="portal-btn" href="/portal/xvm" target="_blank" rel="noopener" title="Open XVM Portal in new tab">↗ Pop-out</a>
+          </div>
+        </div>
+        <div class="portal-frame-wrap">
+          <iframe id="portalXvm" class="portal-iframe" src="/portal/xvm" data-src="/portal/xvm" title="XVM Arena and Compressed Pager" loading="lazy"></iframe>
+        </div>
+      </article>
+
+      <article class="portal-card" style="--portal-accent: var(--emerald);">
+        <div class="portal-card-head">
+          <div class="portal-card-meta">
+            <div class="portal-card-title">🚀 Live Showcase Sandbox</div>
+            <div class="portal-card-route">/portal/showcases · Whitelisted 01 / 02 / 03 runner</div>
+          </div>
+          <div class="portal-controls">
+            <button class="portal-btn" data-portal-refresh="portalShowcases" title="Refresh Showcase Sandbox">↻ Refresh</button>
+            <a class="portal-btn" href="/portal/showcases" target="_blank" rel="noopener" title="Open Showcase Sandbox in new tab">↗ Pop-out</a>
+          </div>
+        </div>
+        <div class="portal-frame-wrap">
+          <iframe id="portalShowcases" class="portal-iframe" src="/portal/showcases" data-src="/portal/showcases" title="Live Showcase Sandbox" loading="lazy"></iframe>
+        </div>
+      </article>
+
+      <article class="portal-card" style="--portal-accent: var(--violet);">
+        <div class="portal-card-head">
+          <div class="portal-card-meta">
+            <div class="portal-card-title">🌌 Ecosystem Constellation Radar</div>
+            <div class="portal-card-route">/portal/ecosystem · bahira public XENO constellation</div>
+          </div>
+          <div class="portal-controls">
+            <button class="portal-btn" data-portal-refresh="portalEcosystem" title="Refresh Ecosystem Radar">↻ Refresh</button>
+            <a class="portal-btn" href="/portal/ecosystem" target="_blank" rel="noopener" title="Open Ecosystem Radar in new tab">↗ Pop-out</a>
+          </div>
+        </div>
+        <div class="portal-frame-wrap">
+          <iframe id="portalEcosystem" class="portal-iframe" src="/portal/ecosystem" data-src="/portal/ecosystem" title="Ecosystem Constellation Radar" loading="lazy"></iframe>
+        </div>
+      </article>
+
+      <article class="portal-card" style="--portal-accent: var(--amber);">
+        <div class="portal-card-head">
+          <div class="portal-card-meta">
+            <div class="portal-card-title">📡 GitHub CI &amp; PyPI Live Pulse</div>
+            <div class="portal-card-route">/portal/ci · bahira/xeno workflow &amp; release pulse</div>
+          </div>
+          <div class="portal-controls">
+            <button class="portal-btn" data-portal-refresh="portalCi" title="Refresh CI Pulse">↻ Refresh</button>
+            <a class="portal-btn" href="/portal/ci" target="_blank" rel="noopener" title="Open CI Pulse in new tab">↗ Pop-out</a>
+          </div>
+        </div>
+        <div class="portal-frame-wrap">
+          <iframe id="portalCi" class="portal-iframe" src="/portal/ci" data-src="/portal/ci" title="GitHub CI and PyPI Live Pulse" loading="lazy"></iframe>
+        </div>
+      </article>
     </div>
   </section>
 
@@ -2847,6 +3481,691 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   document.getElementById("btnConfetti").addEventListener("click", () => {
     spawnConfetti(120, 0.28); showToast("🎉 Full Dopamine Burst!");
   });
+
+  // Dimension Access Portal iframe refresh buttons
+  document.querySelectorAll("[data-portal-refresh]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-portal-refresh");
+      const frame = document.getElementById(id);
+      if (frame) {
+        const base = frame.getAttribute("data-src") || frame.src.split("?")[0];
+        frame.src = `${base}?t=${Date.now()}`;
+      }
+    });
+  });
+
+  // Listen for cross-iframe Dimension Portal fanfare events (e.g. Showcase rc == 0)
+  window.addEventListener("message", (event) => {
+    if (event.origin && event.origin !== window.location.origin) return;
+    const data = event.data;
+    if (!data || data.type !== "xeno-fanfare") return;
+    const style = String(data.style || "oriental").toLowerCase();
+    const label = String(data.label || "Dimension Portal").slice(0, 80);
+    if (style === "rpg") {
+      playRpgFanfare();
+    } else if (style === "levelup") {
+      playLevelUp();
+    } else {
+      playOrientalFanfare();
+    }
+    spawnConfetti(110, 0.24);
+    addXp(50, label);
+    showToast(`🎶 ${label} PASSED! +50 XP`);
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# XENO Dimension Access Portal Mini-Pages (/portal/*)
+# ---------------------------------------------------------------------------
+
+PORTAL_XVM_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>XVM Arena &amp; Compressed Pager — XENO Dimension Portal</title>
+<style>
+  :root {
+    --bg: #050914;
+    --card: rgba(15, 23, 42, 0.86);
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --dim: #94a3b8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --sans: "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: radial-gradient(600px 300px at 15% 0%, rgba(56,189,248,0.12), transparent 60%), var(--bg);
+    color: var(--text); font-family: var(--sans); font-size: 12.5px;
+  }
+  .wrap { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    padding: 3px 8px; border-radius: 999px;
+    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.38); color: #bae6fd;
+  }
+  .pill.em { background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.4); color: var(--emerald); }
+  .arena-box {
+    background: var(--card); border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px;
+  }
+  .arena-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;
+    font-size: 11.5px; color: var(--dim); font-family: var(--mono);
+  }
+  .arena-head strong { color: var(--text); }
+  .pages-grid {
+    display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px;
+  }
+  .page-cell {
+    height: 22px; border-radius: 5px; display: grid; place-items: center;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700;
+    background: rgba(30, 41, 59, 0.72); border: 1px solid rgba(148,163,184,0.12); color: #64748b;
+    transition: all 0.22s ease;
+  }
+  .page-cell.active {
+    background: linear-gradient(135deg, rgba(56,189,248,0.42), rgba(167,139,250,0.46));
+    border-color: #38bdf8; color: #fff;
+    box-shadow: 0 0 12px rgba(56,189,248,0.55); transform: scale(1.06);
+  }
+  .page-cell.prefetch {
+    background: rgba(52,211,153,0.18); border-color: rgba(52,211,153,0.45); color: #6ee7b7;
+  }
+  .page-cell.evicted {
+    background: rgba(251,191,36,0.14); border-color: rgba(251,191,36,0.35); color: #fde68a;
+  }
+  .gauges { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .gcard {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  }
+  .ghead { display: flex; justify-content: space-between; font-size: 11px; color: var(--dim); margin-bottom: 5px; }
+  .ghead strong { font-family: var(--mono); color: var(--text); }
+  .gtrack { height: 7px; border-radius: 999px; background: rgba(30,41,59,0.9); overflow: hidden; }
+  .gfill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+  .gfill.cpu { background: linear-gradient(90deg, #0ea5e9, #38bdf8); }
+  .gfill.ram { background: linear-gradient(90deg, #8b5cf6, #c084fc); }
+  .run-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .run-btn {
+    border: 1px solid rgba(56,189,248,0.5);
+    background: linear-gradient(135deg, rgba(14,165,233,0.28), rgba(139,92,246,0.28));
+    color: #e0f2fe; font-family: var(--sans); font-size: 12px; font-weight: 700;
+    padding: 7px 12px; border-radius: 9px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .run-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 0 16px rgba(56,189,248,0.35); }
+  .run-btn:disabled { opacity: 0.6; cursor: wait; }
+  .meta-txt { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  pre.out {
+    margin: 0; padding: 8px 10px; border-radius: 9px;
+    background: rgba(2, 6, 23, 0.92); border: 1px solid rgba(148,163,184,0.16);
+    font-family: var(--mono); font-size: 10.5px; line-height: 1.4; color: #cbd5e1;
+    max-height: 98px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top-row">
+    <span class="pill">XVM WINDOW: 2 MiB ACTIVE ⇄ 36 MiB .xnt</span>
+    <span class="pill em" id="pageStat">PAGE 00–01 RESIDENT · 18x RATIO</span>
+  </div>
+
+  <div class="arena-box">
+    <div class="arena-head">
+      <span>Compressed Arena (36 × 1 MiB pages)</span>
+      <strong id="xvmOps">faults: 0 · hits: 0</strong>
+    </div>
+    <div id="pagesGrid" class="pages-grid"></div>
+  </div>
+
+  <div class="gauges">
+    <div class="gcard">
+      <div class="ghead"><span>Host CPU</span><strong id="cpuTxt">—</strong></div>
+      <div class="gtrack"><div id="cpuFill" class="gfill cpu" style="width:0%"></div></div>
+    </div>
+    <div class="gcard">
+      <div class="ghead"><span>Host RAM</span><strong id="ramTxt">—</strong></div>
+      <div class="gtrack"><div id="ramFill" class="gfill ram" style="width:0%"></div></div>
+    </div>
+  </div>
+
+  <div class="run-row">
+    <button id="runMoeBtn" class="run-btn">▶ Run Showcase 03 MoE Pager Live</button>
+    <span id="runMeta" class="meta-txt">Ready · strict whitelist (03)</span>
+  </div>
+  <pre id="runOut" class="out">Click "Run Showcase 03 MoE Pager Live" to execute fixed-RAM MoE paging + KV bridge...</pre>
+</div>
+<script>
+(() => {
+  const TOTAL_PAGES = 36;
+  const grid = document.getElementById("pagesGrid");
+  const cells = [];
+  for (let i = 0; i < TOTAL_PAGES; i++) {
+    const el = document.createElement("div");
+    el.className = "page-cell";
+    el.textContent = String(i).padStart(2, "0");
+    grid.appendChild(el);
+    cells.push(el);
+  }
+
+  let winStart = 0;
+  let faults = 0;
+  let hits = 0;
+
+  function stepWindow() {
+    const prev = (winStart - 1 + TOTAL_PAGES) % TOTAL_PAGES;
+    const p1 = winStart % TOTAL_PAGES;
+    const p2 = (winStart + 1) % TOTAL_PAGES;
+    const pref = (winStart + 2) % TOTAL_PAGES;
+    cells.forEach((c, idx) => {
+      c.classList.remove("active", "prefetch", "evicted");
+      if (idx === p1 || idx === p2) c.classList.add("active");
+      else if (idx === pref) c.classList.add("prefetch");
+      else if (idx === prev) c.classList.add("evicted");
+    });
+    faults += 1;
+    hits += 7;
+    document.getElementById("pageStat").textContent =
+      `PAGE ${String(p1).padStart(2,"0")}–${String(p2).padStart(2,"0")} RESIDENT · 18x RATIO`;
+    document.getElementById("xvmOps").textContent = `faults: ${faults} · hits: ${hits}`;
+    winStart = (winStart + 1) % TOTAL_PAGES;
+  }
+  stepWindow();
+  setInterval(stepWindow, 850);
+
+  async function pollTelemetry() {
+    try {
+      const res = await fetch("/api/telemetry");
+      if (!res.ok) return;
+      const tel = await res.json();
+      const sys = tel.system || {};
+      const cpu = Number(sys.cpu_percent || 0);
+      const mem = sys.memory || {};
+      const ramPct = Number(mem.percent || 0);
+      document.getElementById("cpuTxt").textContent = `${cpu.toFixed(1)}%`;
+      document.getElementById("cpuFill").style.width = `${Math.min(100, Math.max(0, cpu))}%`;
+      document.getElementById("ramTxt").textContent = `${mem.used_gb || 0}/${mem.total_gb || 0} GB (${ramPct.toFixed(0)}%)`;
+      document.getElementById("ramFill").style.width = `${Math.min(100, Math.max(0, ramPct))}%`;
+    } catch {}
+  }
+  pollTelemetry();
+  setInterval(pollTelemetry, 4500);
+
+  const btn = document.getElementById("runMoeBtn");
+  const out = document.getElementById("runOut");
+  const meta = document.getElementById("runMeta");
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    btn.textContent = "⏳ Running Showcase 03...";
+    meta.textContent = "Executing examples/showcase/03_fixed_ram_moe_and_kv_bridge.py...";
+    out.textContent = "Paging compressed .xnt MoE arena...";
+    try {
+      const res = await fetch("/api/run-showcase", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "03" }),
+      });
+      const data = await res.json();
+      const combined = [data.stdout || "", data.stderr ? `\n[stderr]\n${data.stderr}` : ""].join("").trim();
+      out.textContent = combined || "(no output)";
+      meta.textContent = `rc=${data.rc} · ${data.elapsed_ms || 0} ms`;
+      meta.style.color = data.rc === 0 ? "#34d399" : "#fb7185";
+      if (data.rc === 0 && window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "xeno-fanfare", style: "oriental", label: "03 MoE Pager + KV Bridge" },
+          "*"
+        );
+      }
+    } catch (err) {
+      out.textContent = `Request failed: ${err}`;
+      meta.textContent = "Error";
+      meta.style.color = "#fb7185";
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "▶ Run Showcase 03 MoE Pager Live";
+    }
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+PORTAL_SHOWCASES_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Live Showcase Sandbox — XENO Dimension Portal</title>
+<style>
+  :root {
+    --bg: #050914;
+    --card: rgba(15, 23, 42, 0.88);
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --dim: #94a3b8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --sans: "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: radial-gradient(600px 300px at 85% 0%, rgba(52,211,153,0.11), transparent 60%), var(--bg);
+    color: var(--text); font-family: var(--sans); font-size: 12.5px;
+  }
+  .wrap { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; height: 100vh; }
+  .btn-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .sc-btn {
+    border: 1px solid rgba(148,163,184,0.26);
+    background: rgba(15, 23, 42, 0.84);
+    color: #f8fafc; padding: 9px 10px; border-radius: 10px;
+    cursor: pointer; text-align: left; transition: all 0.16s ease;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .sc-btn:hover:not(:disabled) {
+    transform: translateY(-2px); border-color: rgba(52,211,153,0.6);
+    background: rgba(16, 185, 129, 0.14); box-shadow: 0 6px 20px rgba(16,185,129,0.16);
+  }
+  .sc-btn:disabled { opacity: 0.55; cursor: wait; }
+  .sc-btn .tag { font-family: var(--mono); font-size: 10px; color: var(--emerald); font-weight: 700; }
+  .sc-btn .lbl { font-size: 12px; font-weight: 700; line-height: 1.25; }
+  .status-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 11px; border-radius: 9px;
+    background: var(--card); border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+  .rc-pill {
+    padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 10.5px;
+    background: rgba(148,163,184,0.14); color: #cbd5e1;
+  }
+  .rc-pill.ok { background: rgba(52,211,153,0.18); color: var(--emerald); }
+  .rc-pill.err { background: rgba(251,113,133,0.18); color: var(--rose); }
+  .rc-pill.run { background: rgba(251,191,36,0.18); color: var(--amber); }
+  pre.term {
+    flex: 1 1 auto; margin: 0; padding: 10px 12px; border-radius: 10px;
+    background: rgba(2, 6, 23, 0.94); border: 1px solid rgba(56,189,248,0.18);
+    font-family: var(--mono); font-size: 11px; line-height: 1.45; color: #e2e8f0;
+    overflow: auto; white-space: pre-wrap; word-break: break-word; min-height: 185px;
+  }
+  @media (max-width: 520px) { .btn-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="btn-grid">
+    <button class="sc-btn" data-id="01" data-label="01 Private RAG">
+      <span class="tag">SHOWCASE 01</span>
+      <span class="lbl">01 Private RAG</span>
+    </button>
+    <button class="sc-btn" data-id="02" data-label="02 TFQ+Freivalds Vault">
+      <span class="tag">SHOWCASE 02</span>
+      <span class="lbl">02 TFQ+Freivalds Vault</span>
+    </button>
+    <button class="sc-btn" data-id="03" data-label="03 MoE Pager + KV Bridge">
+      <span class="tag">SHOWCASE 03</span>
+      <span class="lbl">03 MoE Pager + KV Bridge</span>
+    </button>
+  </div>
+
+  <div class="status-bar">
+    <span id="scScript">Whitelist sandbox · POST /api/run-showcase</span>
+    <span style="display:flex;align-items:center;gap:8px;">
+      <span id="scElapsed">— ms</span>
+      <span id="scRc" class="rc-pill">IDLE</span>
+    </span>
+  </div>
+
+  <pre id="scOut" class="term">Select any XENO Showcase above to run it live.
+Passing runs (rc == 0) trigger Oriental Fanfare + Confetti + +50 XP on the main observatory!</pre>
+</div>
+<script>
+(() => {
+  const buttons = Array.from(document.querySelectorAll(".sc-btn"));
+  const outEl = document.getElementById("scOut");
+  const scriptEl = document.getElementById("scScript");
+  const elapsedEl = document.getElementById("scElapsed");
+  const rcEl = document.getElementById("scRc");
+
+  async function runShowcase(id, label) {
+    buttons.forEach((b) => { b.disabled = true; });
+    rcEl.className = "rc-pill run";
+    rcEl.textContent = "RUNNING";
+    elapsedEl.textContent = "...";
+    scriptEl.textContent = `Running ${label}...`;
+    outEl.textContent = `$ python examples/showcase/${id}_*.py\nRunning...`;
+
+    try {
+      const res = await fetch("/api/run-showcase", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: id }),
+      });
+      const data = await res.json();
+      scriptEl.textContent = data.script || label;
+      elapsedEl.textContent = `${data.elapsed_ms != null ? data.elapsed_ms : 0} ms`;
+      const ok = data.rc === 0;
+      rcEl.className = `rc-pill ${ok ? "ok" : "err"}`;
+      rcEl.textContent = ok ? "RC 0 · PASS" : `RC ${data.rc}`;
+      const body = [data.stdout || "", data.stderr ? `\n--- stderr ---\n${data.stderr}` : ""].join("").trim();
+      outEl.textContent = body || data.error || "(empty output)";
+
+      if (ok && window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "xeno-fanfare", style: "oriental", label: label },
+          "*"
+        );
+      }
+    } catch (err) {
+      rcEl.className = "rc-pill err";
+      rcEl.textContent = "ERROR";
+      outEl.textContent = `Failed to reach /api/run-showcase: ${err}`;
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      runShowcase(btn.getAttribute("data-id"), btn.getAttribute("data-label"));
+    });
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+PORTAL_ECOSYSTEM_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ecosystem Constellation Radar — XENO Dimension Portal</title>
+<style>
+  :root {
+    --bg: #050914;
+    --card: rgba(15, 23, 42, 0.86);
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --dim: #94a3b8;
+    --violet: #a78bfa;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --sans: "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: radial-gradient(560px 280px at 20% 0%, rgba(167,139,250,0.14), transparent 60%), var(--bg);
+    color: var(--text); font-family: var(--sans); font-size: 12px;
+  }
+  .wrap { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .radar-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    padding: 3px 9px; border-radius: 999px;
+    background: rgba(167,139,250,0.16); border: 1px solid rgba(167,139,250,0.42); color: #ddd6fe;
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--emerald);
+    box-shadow: 0 0 10px var(--emerald); animation: blink 1.6s ease-in-out infinite;
+  }
+  @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .rbtn {
+    border: 1px solid rgba(148,163,184,0.26); background: rgba(30,41,59,0.72);
+    color: #cbd5e1; font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    padding: 4px 9px; border-radius: 7px; cursor: pointer;
+  }
+  .rbtn:hover { border-color: var(--violet); color: #fff; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .repo {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 5px;
+    border-left: 3px solid var(--acc, var(--violet));
+    transition: transform 0.15s ease, border-color 0.15s ease;
+  }
+  .repo:hover { transform: translateY(-1px); border-color: rgba(167,139,250,0.5); }
+  .repo-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .repo-name {
+    font-family: var(--mono); font-size: 12px; font-weight: 700;
+    color: #f8fafc; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .repo-name:hover { color: var(--cyan); text-decoration: underline; }
+  .lang {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 6px; border-radius: 6px; background: rgba(30,41,59,0.9); color: #cbd5e1; flex-shrink: 0;
+  }
+  .syn {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 7px; border-radius: 6px; align-self: flex-start;
+    background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.28); color: #bae6fd;
+  }
+  .desc {
+    color: var(--dim); font-size: 11px; line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .foot { font-family: var(--mono); font-size: 10px; color: #64748b; display: flex; justify-content: space-between; }
+  @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <span class="radar-pill"><span class="dot"></span><span id="ecoMeta">Scanning bahira constellation...</span></span>
+    <button id="refreshBtn" class="rbtn">↻ Refresh</button>
+  </div>
+  <div id="ecoGrid" class="grid"></div>
+</div>
+<script>
+(() => {
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+  function shortDate(iso) {
+    if (!iso) return "";
+    return String(iso).slice(0, 10);
+  }
+  async function load(force = false) {
+    const meta = document.getElementById("ecoMeta");
+    const grid = document.getElementById("ecoGrid");
+    try {
+      const res = await fetch(force ? "/api/ecosystem?refresh=1" : "/api/ecosystem");
+      const data = await res.json();
+      const repos = (data.repos || []).filter((r) => r.constellation).concat(
+        (data.repos || []).filter((r) => !r.constellation).slice(0, 4)
+      );
+      meta.textContent = `${data.owner || "bahira"} · ${data.constellation_count || 0} core stars · ${data.source || "live"}`;
+      grid.innerHTML = repos.map((r) => `
+        <div class="repo" style="--acc:${esc(r.accent || "#a78bfa")}">
+          <div class="repo-top">
+            <a class="repo-name" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.name)}</a>
+            <span class="lang">${esc(r.language || "Multi")}</span>
+          </div>
+          <span class="syn">${esc(r.synergy || r.role || "Constellation")}</span>
+          <div class="desc" title="${esc(r.description)}">${esc(r.description || "Public XENO ecosystem repository.")}</div>
+          <div class="foot"><span>${esc(r.role || "Repo")}</span><span>upd ${esc(shortDate(r.updatedAt))}</span></div>
+        </div>
+      `).join("");
+    } catch (err) {
+      meta.textContent = "Failed to load /api/ecosystem";
+      grid.innerHTML = `<div style="color:#fb7185;font-family:var(--mono);">${esc(err)}</div>`;
+    }
+  }
+  document.getElementById("refreshBtn").addEventListener("click", () => load(true));
+  load(false);
+})();
+</script>
+</body>
+</html>
+"""
+
+PORTAL_CI_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GitHub CI &amp; PyPI Live Pulse — XENO Dimension Portal</title>
+<style>
+  :root {
+    --bg: #050914;
+    --card: rgba(15, 23, 42, 0.86);
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --dim: #94a3b8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --sans: "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: radial-gradient(560px 260px at 80% 0%, rgba(251,191,36,0.11), transparent 60%), var(--bg);
+    color: var(--text); font-family: var(--sans); font-size: 12px;
+  }
+  .wrap { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .pulse-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 10px;
+    background: var(--card); border: 1px solid var(--border);
+  }
+  .pulse-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    font-family: var(--mono); font-size: 10px; font-weight: 800; text-transform: uppercase;
+    padding: 3px 8px; border-radius: 999px;
+  }
+  .badge.success { background: rgba(52,211,153,0.18); color: var(--emerald); }
+  .badge.failure, .badge.cancelled, .badge.timed_out { background: rgba(251,113,133,0.18); color: var(--rose); }
+  .badge.queued, .badge.in_progress, .badge.pending { background: rgba(251,191,36,0.18); color: var(--amber); }
+  .badge.other { background: rgba(56,189,248,0.16); color: var(--cyan); }
+  .pypi-chip {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 8px; border-radius: 6px; text-decoration: none;
+    background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.3); color: #bae6fd;
+  }
+  .pypi-chip:hover { background: rgba(56,189,248,0.22); }
+  .meter-track { height: 6px; border-radius: 999px; background: rgba(30,41,59,0.9); overflow: hidden; }
+  .meter-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #10b981, #38bdf8); transition: width 0.4s ease; }
+  .runs { display: flex; flex-direction: column; gap: 7px; }
+  .run {
+    background: var(--card); border: 1px solid var(--border); border-radius: 9px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .run-title { font-size: 12px; font-weight: 700; color: #f8fafc; text-decoration: none; }
+  .run-title:hover { color: var(--cyan); text-decoration: underline; }
+  .run-meta { font-family: var(--mono); font-size: 10.5px; color: var(--dim); display: flex; justify-content: space-between; gap: 8px; }
+  .note {
+    padding: 12px; border-radius: 9px; border: 1px dashed rgba(148,163,184,0.28);
+    color: var(--dim); font-family: var(--mono); font-size: 11px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="pulse-bar">
+    <div class="pulse-left">
+      <span id="ciStatusBadge" class="badge other">SYNCING</span>
+      <strong id="ciRepo" style="font-family:var(--mono);font-size:11.5px;">bahira/xeno</strong>
+      <span id="ciRate" style="font-family:var(--mono);font-size:10.5px;color:var(--dim);">—</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <a class="pypi-chip" href="https://pypi.org/project/xl-lang/" target="_blank" rel="noopener">PyPI: xl-lang</a>
+      <span id="ciTime" style="font-family:var(--mono);font-size:10px;color:#64748b;">auto 10s</span>
+    </div>
+  </div>
+  <div class="meter-track"><div id="ciMeter" class="meter-fill" style="width:0%"></div></div>
+  <div id="ciList" class="runs"><div class="note">Loading GitHub Actions workflow runs...</div></div>
+</div>
+<script>
+(() => {
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+  async function poll() {
+    try {
+      const res = await fetch("/api/telemetry");
+      if (!res.ok) return;
+      const tel = await res.json();
+      const ci = tel.ci || {};
+      document.getElementById("ciRepo").textContent = ci.repo || "bahira/xeno";
+      document.getElementById("ciTime").textContent = tel.refreshed_local ? `@ ${tel.refreshed_local}` : "live";
+      const list = document.getElementById("ciList");
+      const badge = document.getElementById("ciStatusBadge");
+      const meter = document.getElementById("ciMeter");
+      const rateEl = document.getElementById("ciRate");
+
+      if (!ci.available) {
+        badge.className = "badge other";
+        badge.textContent = "OFFLINE";
+        rateEl.textContent = "gh unavailable";
+        meter.style.width = "0%";
+        list.innerHTML = `<div class="note">${esc(ci.error || "GitHub CLI telemetry unavailable")}</div>`;
+        return;
+      }
+      const runs = ci.runs || [];
+      if (!runs.length) {
+        badge.className = "badge other";
+        badge.textContent = "NO RUNS";
+        rateEl.textContent = "0 recent";
+        meter.style.width = "0%";
+        list.innerHTML = `<div class="note">No recent workflow runs found.</div>`;
+        return;
+      }
+      const latest = runs[0];
+      const st = String(latest.conclusion || latest.status || "other").toLowerCase();
+      const cls = ["success","failure","cancelled","timed_out","queued","in_progress","pending"].includes(st) ? st : "other";
+      badge.className = `badge ${cls}`;
+      badge.textContent = st.toUpperCase();
+      const okCount = runs.filter((r) => r.conclusion === "success").length;
+      const pct = Math.round((okCount / runs.length) * 100);
+      rateEl.textContent = `${okCount}/${runs.length} green (${pct}%)`;
+      meter.style.width = `${pct}%`;
+
+      list.innerHTML = runs.map((r) => {
+        const bst = String(r.conclusion || r.status || "other").toLowerCase();
+        const bcls = ["success","failure","cancelled","timed_out","queued","in_progress","pending"].includes(bst) ? bst : "other";
+        const title = r.displayTitle || r.name || "Workflow run";
+        return `
+          <div class="run">
+            <div class="run-top">
+              <span class="badge ${bcls}">${esc(bst)}</span>
+              <span style="font-family:var(--mono);font-size:10px;color:var(--dim);">${esc(r.headBranch || "")} · ${esc(r.event || "")}</span>
+            </div>
+            ${r.url ? `<a class="run-title" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.name || title)}</a>` : `<div class="run-title">${esc(r.name || title)}</div>`}
+            <div class="run-meta">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(title)}</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+    } catch {}
+  }
+  poll();
+  setInterval(poll, 10000);
 })();
 </script>
 </body>
