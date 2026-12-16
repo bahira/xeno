@@ -85,7 +85,7 @@ def main():
     conv_states, handles = {}, []
     for mod in model.modules():
         if isinstance(mod, m.Lfm3ShortConv):
-            def hook(mod_, args_, out_, L=mod_.conv_kernel_size, layer=mod_.layer_idx):
+            def hook(mod_, args_, out_, L=mod.conv_kernel_size, layer=mod.layer_idx):
                 conv_states[layer] = args_[0][0].detach()[:, -L:].contiguous()
             handles.append(mod.register_forward_hook(hook))
     with torch.no_grad():
