@@ -1,32 +1,35 @@
 # Top 10 de ce qui nous manque (incontournable) - tok/s
 
-Établi le 17/12/2026 à partir des audits tok/s (Top 10/25), du run champion et des
-notebooks déjà exécutés. Classé par ce qui débloque le plus de chiffres à la fois.
+Mis à jour le 17/12/2026 (v2) à partir des audits tok/s, du run champion, du balayage
+`experiments`/`cortex`/`xeno-lang` et de l'essai à blanc D10.
 Statut : FAIT (exécuté ici), NOTEBOOK (prêt à lancer sur T4), BLOQUÉ (ressource externe).
 
 | # | Manque | Pourquoi c'est incontournable | Ce qui le tranche | Statut |
 |---|---|---|---|---|
-| 1 | Un run comparatif unique des kernels | Trois contradictions vivent dans nos docs : lm_head 1.11x vs 0.66x, cuBLAS 1.26x vs 0.54x, Top7 CPU 15.34 vs 1.09-1.84 GB/s. Tant qu'elles sont ouvertes, chaque chiffre cité est contestable. | Un seul processus, mêmes données, même kernel, compteurs VRAM et octets de sortie affichés séparément. | BLOQUÉ par le harnais C (les kernels n'ont pas tous un `main`) - à écrire |
-| 2 | SDPA vs eager tranché | C'est le défaut de l'inférence : 1.24x (run du matin) vs 0.49x (run champion), même modèle, même T4. | Même processus, alternance des deux implémentations, 5 repeats, médiane. | NOTEBOOK (`xeno_t4_gaps`) |
-| 3 | Graph + boucle maison combinés | On a mesuré le graph (5.28x) et la boucle HF (38 % du temps) séparément, jamais ensemble. C'est la configuration "max tok/s à B=1". | 4 variantes : generate, manuelle sync, manuelle async, graph ; même step_fn. | NOTEBOOK (`xeno_t4_gaps`) |
-| 4 | XPv4 sur la sortie attention complète à long contexte | Le repo experiments mesure le probe d'argmax : 30.5x à T=8960 avec rerank FP32. Notre XenoExactKVHead mesure la sortie : 1.0x à 24K, 0.3x à 196K. Les deux sont vrais mais portent sur des choses différentes. | XenoExactKVHead sur vrai KV Qwen à T=2K/4K/8K : temps XPv4 vs dense, cos, survivants. | NOTEBOOK (`xeno_t4_gaps`) |
-| 5 | Mode-3 `.xnt` sur T4 | Prédiction falsifiable : ~5 blocks/SM au lieu de 2 => ~2.5x. Jamais mesuré ; l'index est validé en Python. | Run du notebook T4_verify avec un tenseur mode 3 (cellule 5c). | À FAIRE (nécessite un shard .xnt mode 3) |
-| 6 | Qwen4 IQ1_S sans High-RAM | Le plus petit quant fait 21.27 GB pour 12.7 GB de RAM : ça tourne en paging, mais le tok/s réel n'est pas mesuré. | Champion avec `QUANT="UD-IQ1_S"` sur T4 standard, sweep n-cpu-moe. | NOTEBOOK (champion mis à jour) |
-| 7 | VocabHorizon : substitut ou vérificateur ? | Le fait est mesuré (exact 8/8 pour sa tête INT8, 0/8 vs la tête BF16, 48.36x sur le kernel, 0.33-0.46x sur la vraie tête) mais aucune décision n'est écrite. | Décision documentée. | FAIT ICI : **vérificateur uniquement**, jamais substitut de la lm_head BF16 |
-| 8 | Self-speculation en conditions réelles | On a 1.32x à 20 % d'acceptance sur un prompt court. Sur du texte répétitif (code, JSON) l'acceptance peut monter beaucoup. | Gamma 2/4/8 x prompt prose vs répétitif, acceptance et tok/s. | NOTEBOOK (`xeno_t4_gaps`) |
-| 9 | Le token HF | Bloque l'essai à blanc D10 et la resynchronisation du dataset `ichibanm/xeno-u-proof-ledger`. | Un `HF_TOKEN` fourni. | BLOQUÉ (secret) |
-| 10 | Publication PyPI du CLI | Action publique. | Accord explicite de l'utilisateur. | BLOQUÉ (accord) |
+| 1 | Un run comparatif unique des kernels | Trois contradictions vivent encore : lm_head 1.11x vs 0.66x, cuBLAS 1.26x vs 0.54x, Top7 CPU 15.34 vs 1.09-1.84 GB/s. Chaque chiffre cité reste contestable. | Un seul processus, mêmes données, même kernel, compteurs VRAM et octets de sortie séparés. | BLOQUÉ : le harnais `gemv_bench.c` segfault sous MinGW (même -O0, mono-thread, worker OpenMP de `raw_gemv_blk`) - pas tranché localement |
+| 2 | SDPA vs eager tranché | 1.24x (run du matin) vs 0.49x (run champion), même modèle, même T4. | Alternance contrôlée dans un processus, 5 rounds. | NOTEBOOK (`xeno_t4_gaps` A) |
+| 3 | Graph + boucle maison combinés | Graph 5.28x et boucle HF ~38 % du temps mesurés séparément, jamais ensemble. | 4 variantes, même step_fn (le champion corrigé le fait déjà). | NOTEBOOK (`xeno_t4_gaps` B) |
+| 4 | XPv4 sur la sortie attention complète à long contexte | Probe d'argmax 30.5x (experiments, T=8960, rerank FP32) vs sortie complète 1.0x à 24K / 0.3x à 196K (XenoExactKVHead). Les deux mesures ne portent pas sur la même chose. | XenoExactKVHead sur vrai KV Qwen 1K/2K/4K : temps, cos, survivants. | NOTEBOOK (`xeno_t4_gaps` D) |
+| 5 | Mode-3 `.xnt` sur T4 | Prédiction falsifiable ~2.5x (occupancy 2 -> 5 blocks/SM), jamais mesurée. | Run du notebook T4_verify avec un tenseur mode 3 (cellule 5c). | À FAIRE (shard mode 3 requis) |
+| 6 | Qwen4 sans High-RAM | Le plus petit quant (IQ1_S) fait 21.27 GB pour 12.7 GB de RAM : paging possible, tok/s réel inconnu. | Champion `QUANT="UD-IQ1_S"`, sweep n-cpu-moe. | NOTEBOOK (champion v2 prêt) |
+| 7 | VocabHorizon : substitut ou vérificateur ? | Mesuré : exact 8/8 pour sa tête INT8, 0/8 vs la tête BF16, 48.36x kernel, 0.33-0.46x sur la vraie tête. Aucune décision écrite. | Décision documentée. | FAIT : **vérificateur uniquement**, jamais substitut |
+| 8 | Self-speculation en conditions réelles | 1.32x à 20 % d'acceptance, une seule config. Le sweep gamma sur texte répétitif peut doubler l'acceptance. | Gamma 2/4/8 x prose vs répétitif. | NOTEBOOK (`xeno_t4_gaps` C) |
+| 9 | Resynchronisation du ledger HF | Le token est maintenant validé (compte `ichibanm`, accès lecture OK, dry run : 49 ajouts + 3 fichiers modifiés + 21 distants seuls). | Accord explicite pour l'upload (écriture publique). | BLOQUÉ : accord |
+| 10 | Publication PyPI du CLI | Action publique. | Accord explicite. | BLOQUÉ : accord |
 
-## Ce que le run champion a déjà fermé
+## Fermé depuis la v1
 
-- Self-speculation exacte sur GPU : **1.32x** (46.16 vs 27.36 tok/s), exact=True, acceptance 0.2
-  (U11 : le vérificateur batché paie).
-- Batch : 551.29 tok/s à B=16 = **15.67x** (meilleur débit enregistré).
-- Hölder KV 19.25x, VocabHorizon 48.36x, Top7 1.95x, pinned 2.85x, KV exact PASS.
-- XenoInfLinear au batch : perd sur 2 vCPU à tous les batchs (0.31-0.50x) - fermé pour la vitesse CPU.
-
-## Notes
-
-- Le manque #1 est le seul qui demande d'écrire du harnais C : c'est le prix pour sortir
-  définitivement des contradictions.
-- Les manques #2-#4 et #8 sont couverts par `notebooks/xeno_t4_gaps.ipynb`.
+- Token HF fourni : whoami OK (`ichibanm`), dataset `ichibanm/xeno-u-proof-ledger` lisible,
+  dry run D10 exécuté. La cellule D10 lit le secret Colab `HF_TOKEN`, jamais `getpass`.
+- `experiments` auditée : XPv4 vrai Qwen T=8960 = 30.5x exact avec rerank FP32 (probe),
+  kernels T4 exacts (tree 25.9x, minp 10.27x, scan 2500x), twin-selectivity x10.6 à 0 ulp,
+  XENO decompress compute-bound ~0.4 GB/s ; pièges : dual-bound 6.8-16.6x plus lent,
+  int8-seul jamais exact, 42/233 claims pleine échelle.
+- `cortex-artificial-cognition` auditée : seul `gguf_xray.py` est réutilisable (testé :
+  6.1628 bpw sur un vrai GGUF sans chargement) ; rien pour le tok/s.
+- `xeno-lang` : question tranchée - pas "tout plus rapide" (0.66-0.74x in-model en torch),
+  mais une brique de kernels exacts pour une boucle C maison (DLL C : 1.70x gén à top-1 0.612).
+- Qwen4 : tailles des quants documentées (IQ1_S 21.27 GB le plus petit, shard 2 partagé),
+  champion paramétrable et gate assoupli.
+- Le run champion : batch 15.67x à B=16 (551.29 tok/s), self-spec 1.32x exacte sur GPU,
+  Hölder 19.25x, VocabHorizon 48.36x, pinned 2.85x, KV exact PASS.
