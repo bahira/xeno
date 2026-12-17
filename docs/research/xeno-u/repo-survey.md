@@ -161,6 +161,23 @@ OpenBLAS. Sur une T4 il ne tourne pas (CPU only), donc il ne peut pas bouger les
 décodage GPU. Verdict : aucun levier pour le décodage, ni GPU ni même CPU (il lui manque
 les primitives).
 
+**Re-check 18/12** (`6a5f573`, aucun nouveau commit ; CHANGELOG "Unreleased" lu en entier et mesuré ici) :
+le CHANGELOG détaille des idées adaptables - `PackedNT` (poids pré-packés une fois, comme des poids de
+décodage qui ne changent jamais), fusion épilogue biais+GELU exacte dans `matmul_nt_gelu`, et un runtime
+de graphe avec passe de fusion `matmul_nt -> gelu` seulement si un seul consommateur (exactement le
+concept de notre levier n°1 : moins de lancements à B=1). AVX-512 documenté : GEMM f32 ~146 GFLOPS vs ~85
+AVX2, f64 97 vs 41, `matmul_nt_gelu` f32 42.9 vs 178.6 ms AVX2 (4.2x) sur 1024x768x3072. Mesuré ici en
+AVX2 seulement, après reconstruction de la DLL (celle du Makefile dépend de `libgomp` MinGW et ne se
+charge pas dans Python ; recompilée sans `-fopenmp`, l'import passe) : à M=1024 la fusion **perd**
+(1139.46 vs 699.27 ms = 0.61x) et PackedNT davantage (2550.07 ms, 0.45x, identique au fusionné à 0.0) ;
+à M=1 (forme décodage) elle gagne **18.05x** (18.35 vs 331.13 ms) parce que le chemin séparé a un passage
+pathologique à M=1 - ce n'est pas une preuve de vitesse T4. Les gains du CHANGELOG sont AVX-512 et ne se
+reproduisent pas en AVX2. Son propre benchmark d'encodeur le dit aussi : 0.56-0.89x de PyTorch, GEMM
+20-25 % plus lent que MKL/oneDNN, seul le batch gagne (1024 : 2.8M vs 2.3M échantillons/s). Et son
+CHANGELOG confirme notre verdict sur les fast slots : les slots approximés sont 5-50x moins précis et ne
+remplacent aucun noyau. Pour les tok/s on adapte les *idées* (pré-packing, fusion épilogue, passe de
+fusion), pas le code.
+
 ### Déjà mesurés ailleurs, pas par nous
 
 `xeno-unified4k` (routeur par tuile, ratios reproduits en WSL par l'auteur, Top7/v7 jamais
