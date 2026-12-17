@@ -22,8 +22,8 @@ jobs:
       - name: Real Qwen2.5-0.5B fp32
         run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 1,8,32,64 --max-new 24 --reps 2 --threads 4
       - name: Real Qwen2.5-0.5B int8-dynamic
-        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 8,32,64 --max-new 24 --reps 2 --threads 4 --quantize
-      - name: Real Qwen2.5-0.5B torch.compile
-        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 8,32,64 --max-new 24 --reps 2 --threads 4 --compile
-      - name: Real Qwen2.5-0.5B int8 + torch.compile
-        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 8,32,64 --max-new 24 --reps 2 --threads 4 --quantize --compile
+        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 64,128,256 --max-new 24 --reps 2 --threads 4 --quantize
+      - name: Real SmolLM2-135M int8-dynamic
+        run: python benchmarks/bench_batch_toks.py --model-id HuggingFaceTB/SmolLM2-135M --batch 1,32,64,128,256 --max-new 24 --reps 2 --threads 4 --quantize
+      - name: Real SmolLM2-135M int8 + torch.compile
+        run: python benchmarks/bench_batch_toks.py --model-id HuggingFaceTB/SmolLM2-135M --batch 64,128,256 --max-new 24 --reps 2 --threads 4 --quantize --compile
