@@ -210,18 +210,35 @@ def main(argv=None):
                     help="interleaved repetitions (best time kept): the host is noisy")
     ap.add_argument("--draft-layers", type=str, default="",
                     help="layer indices kept for the layer-skip control, e.g. 0,1,5")
+    ap.add_argument("--model-id", default="",
+                    help="HF model id: real weights + tokenizer instead of the synthetic model")
+    ap.add_argument("--quantize", action="store_true", help="dynamic int8 on all Linear layers")
     a = ap.parse_args(argv)
+    torch.set_num_threads(a.threads)
 
     torch.manual_seed(1)
-    model = build_model(a.layers, a.hidden, a.threads)
-    n_params = sum(p.numel() for p in model.parameters())
-    if a.prompt == "repeat":
-        base = torch.randint(10, 400, (1, 12))
-        prompt = base.repeat(1, 4)            # repeated pattern -> lookups hit
+    if a.model_id:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        model = AutoModelForCausalLM.from_pretrained(a.model_id, dtype=torch.float32).eval()
+        tok = AutoTokenizer.from_pretrained(a.model_id)
+        # repeated real text: the n-gram lookup hits, like --prompt repeat
+        prompt = tok("The quick brown fox jumps over the lazy dog. " * 8,
+                     return_tensors="pt").input_ids
+        if a.quantize:
+            model = torch.ao.quantization.quantize_dynamic(
+                model, {torch.nn.Linear}, dtype=torch.qint8)
+        tag = a.model_id + (" int8" if a.quantize else " fp32")
     else:
-        prompt = torch.randint(10, 400, (1, 48))
-    print(f"model: Qwen2 {a.layers} layers, hidden {a.hidden}, {n_params/1e6:.2f}M params, "
-          f"fp32 CPU, {a.threads} threads | prompt {prompt.shape[1]} tokens ({a.prompt})")
+        model = build_model(a.layers, a.hidden, a.threads)
+        if a.prompt == "repeat":
+            base = torch.randint(10, 400, (1, 12))
+            prompt = base.repeat(1, 4)            # repeated pattern -> lookups hit
+        else:
+            prompt = torch.randint(10, 400, (1, 48))
+        tag = f"Qwen2 {a.layers}x{a.hidden} synthetic"
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"model: {tag}, {n_params/1e6:.2f}M params, CPU, {a.threads} threads | "
+          f"prompt {prompt.shape[1]} tokens")
 
     strategies = [("AR greedy", "ar"), ("prompt-lookup", "pl")]
     keep = [int(x) for x in a.draft_layers.split(",")] if a.draft_layers else []
