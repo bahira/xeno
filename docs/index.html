@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XENO × SuperSpear — Bit-Exact Lossless BF16, XPv4 Pruning &amp; Out-of-Core Mmap</title>
+<title>XENO v1.0.1 — Bit-Exact Lossless BF16, XPv4Mmap &amp; Exact Retrieval</title>
 <style>
   :root {
     --bg: #080c16;
@@ -180,25 +180,27 @@
 
 <main>
   <section class="hero">
-    <h1>Bit-Exact Lossless BF16 &amp; Compressed-Domain Compute</h1>
+    <img src="assets/xeno_x_article_banner_5x2.png" alt="XENO v1.0.1 — Bit-Exact Lossless BF16 Compression & Exact Out-of-Core Retrieval" style="width:100%;border-radius:14px;border:1px solid var(--border);margin-bottom:22px;display:block;">
+    <h1>XENO v1.0.1 &mdash; Bit-Exact Lossless BF16 &amp; Exact Retrieval</h1>
     <p class="lead">
-      C99 + AVX2/AVX-512 + CUDA (<code>sm_75+</code>) infrastructure for lossless AI weights (<code>memcmp == 0</code>),
-      zero-disk <code>mmap</code> streaming, <code>XPv4</code> exact dual-bound retrieval with INT8 pre-filtering,
-      and Lean&nbsp;4 verified invariants.
+      Zero-dependency C99 + AVX2/AVX-512/ARM64 NEON + CUDA (<code>sm_75+</code>) toolkit for lossless AI checkpoints (<code>memcmp == 0</code>),
+      drop-in <code>.safetensors</code> &amp; PyTorch compression with Freivalds <code>F<sub>2<sup>61</sup>&minus;1</sub></code> vault,
+      out-of-core exact Top-K (<code>XPv4Mmap</code>), 5-line C99 MCP server, and Lean&nbsp;4 formal proofs.
     </p>
     <div class="badges">
       <span class="pill ok">memcmp == 0 everywhere</span>
-      <span class="pill cy">v0.9.1 &middot; xenocodec (PyPI)</span>
+      <span class="pill cy">v1.0.1 &middot; pip install xenocodec (Py 3.10&ndash;3.13)</span>
+      <span class="pill ok">Freivalds F<sub>2<sup>61</sup>&minus;1</sub> Vault + Safetensors</span>
       <span class="pill">Lean v4.36.0 Type-Checked</span>
-      <span class="pill">ASAN / UBSAN Clean</span>
-      <span class="pill">XPv4 INT8 + Out-of-Core Mmap</span>
-      <span class="pill">CUDA sm_75 (Tesla T4)</span>
+      <span class="pill">XPv4Mmap 314&times; RAM Cut</span>
+      <span class="pill">ARM64 NEON + AVX-512 + CUDA sm_75</span>
     </div>
     <div class="cta-row">
-      <a class="btn primary" href="https://github.com/bahira/xeno">Explore bahira/xeno</a>
+      <a class="btn primary" href="https://github.com/bahira/xeno/releases/tag/v1.0.1">Release v1.0.1</a>
+      <a class="btn" href="https://pypi.org/project/xenocodec/">PyPI xenocodec</a>
       <a class="btn" href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">Qwen4-35B-A3B-XENO (HF)</a>
-      <a class="btn" href="https://github.com/bahira/xeno/blob/main/papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb">T4 Colab Repro</a>
-      <a class="btn" href="https://github.com/bahira/xeno/blob/main/ROADMAP.md">Ecosystem Roadmap</a>
+      <a class="btn" href="https://github.com/bahira/xeno/tree/main/papers/notebooks">Colab T4 Notebooks</a>
+      <a class="btn" href="https://github.com/bahira/xeno/blob/main/docs/MCP_DIRECTORY.md">MCP Server (5-Line JSON)</a>
     </div>
   </section>
 
@@ -212,24 +214,24 @@
         <div class="desc"><code>113.65 GB &rarr; 75.38 GB</code> on Hugging Face. Bit-exact SHA-256 across every shard with zero-copy <code>mmap</code> streaming (<code>qwen4_xnt.py</code>).</div>
       </div>
       <div class="card">
-        <div class="num c-cy">PPL = fp16 (0 drift)</div>
-        <div class="title">Equal-Quality vs llama.cpp GGUF</div>
-        <div class="desc"><code>Qwen2.5-0.5B-Instruct</code> on wikitext-2 (CI): XENO sidecar <b>663 MB</b> restores exact <code>fp16</code> PPL <code>14.4849</code> vs <code>q4_k_m</code> <code>14.9989</code> (491 MB) &amp; <code>q2_k</code> <code>16.5222</code>.</div>
+        <div class="num c-cy">11.12 bpw &middot; &Delta;PPL = 0</div>
+        <div class="title">XENO Lossless &amp; +XENO-Head Hybrid</div>
+        <div class="desc"><code>Qwen2.5-0.5B-Instruct</code> on T4 + AVX-512 (2026-12-17): <b>69.47%</b> size, exact <code>PPL 8.9855</code>, Freivalds vault PASS. Keeping head/embed lossless cuts 4-bit PPL error <b>&minus;27%</b> &amp; 3-bit <b>&minus;39.5%</b>.</div>
       </div>
       <div class="card">
-        <div class="num c-vi">285.6&times; / 4.34&times;</div>
-        <div class="title">XPv4 Exact + INT8 Pre-Filter</div>
-        <div class="desc">Clustered 262K&times;64D: <code>0.827 ms</code> locally (<code>0.19 ms/q</code> / <code>107.6&times;</code> on CI AVX-512, <code>99.61%</code> pruned). Diffuse 1M&times;64D INT8: <code>2.09&times;</code> (x86) &amp; <code>4.34&times;</code> (AppleClang scalar), <b>0 misses</b>.</div>
+        <div class="num c-vi">58.57&times; / 51.20&times;</div>
+        <div class="title">2-Stage CUDA VocabHorizon &amp; Post-RoPE KV</div>
+        <div class="desc">Tesla T4 (<code>#68</code>): <code>0.099 ms</code> (<code>D=896</code>) &amp; <code>0.208 ms</code> (<code>D=2048</code>) clustered, <code>26/26</code> exact. Clustered post-RoPE KV (<code>#69</code>): <b>51.0%</b> pruned vs <code>0.0%</code> chrono, <b>0 misses</b>.</div>
       </div>
       <div class="card">
         <div class="num c-am">314&times; RAM Cut</div>
-        <div class="title">Out-of-Core XPv4Mmap (1M / 2M)</div>
-        <div class="desc"><code>274.9 MiB</code> / <code>549.8 MiB</code> mapped disk vs <code>0.88 MiB</code> / <code>1.75 MiB</code> Super-Page RAM header; <code>1.17 ms</code> / <code>1.70 ms</code> warm, <code>99.95%</code> pages untouched.</div>
+        <div class="title">Out-of-Core XPv4Mmap &amp; C99 MCP</div>
+        <div class="desc"><code>274.9 MiB</code> / <code>549.8 MiB</code> mapped disk vs <code>0.88 MiB</code> / <code>1.75 MiB</code> Super-Page RAM header; <code>0</code> recall misses, private FWHT (<code>ortho_seed</code>), 5-line JSON <code>xeno-xpv4-mcp</code>.</div>
       </div>
       <div class="card">
-        <div class="num c-cy">71.71% Live RAM</div>
-        <div class="title">Multi-Shard XenoInfLinear</div>
-        <div class="desc"><code>attach_xnt_model</code> streams multi-shard <code>.xnt</code> models: cold Linears stay compressed in host RAM (Mode <code>0x07</code>), hot MoE experts stay dense.</div>
+        <div class="num c-cy">+4.96% PPL (0 Re-Prefill)</div>
+        <div class="title">Adjoint Plato KV Bridge (T4, #71)</div>
+        <div class="desc"><code>Qwen2.5-0.5B &rarr; 0.5B-Instruct</code> on WikiText-2 (2026-12-17): <code>22.96 &rarr; 24.10</code> PPL, <b>0.932</b> cosine, <code>198/256</code> argmax (vs <code>130,900</code> shuffled control).</div>
       </div>
       <div class="card">
         <div class="num c-em">Lean v4.36.0</div>
@@ -304,7 +306,7 @@
 
   <section id="ci-ledger">
     <h2>GitHub Actions CI Proof Ledger</h2>
-    <p class="subhead">Publicly auditable CI runs on <a href="https://github.com/bahira/xeno/actions">github.com/bahira/xeno/actions</a> (Ubuntu GCC/Clang, Windows MinGW64, ASAN/UBSAN, macOS scalar, Python 3.10–3.12, Lean 4).</p>
+    <p class="subhead">Publicly auditable CI runs on <a href="https://github.com/bahira/xeno/actions">github.com/bahira/xeno/actions</a> (Ubuntu GCC/Clang, ARM64 NEON, Windows MinGW64, ASAN/UBSAN, macOS arm64, Python 3.10&ndash;3.13, Lean 4).</p>
     <table>
       <thead>
         <tr>
@@ -348,10 +350,17 @@
       </tbody>
     </table>
 
-    <h3 style="margin-top:26px;">Quickstart</h3>
+    <h3 style="margin-top:26px;">Quickstart (<code>xenocodec v1.0.1</code>)</h3>
     <pre><code>pip install xenocodec
-git clone https://github.com/bahira/xeno.git &amp;&amp; cd xeno
-python benchmarks/bench_xpv4_int8_mmap_repro.py</code></pre>
+
+python -c "
+import torch, xenocodec
+w = torch.randn(256, 256, dtype=torch.bfloat16)
+packed = xenocodec.pack_bf16_storage(w)
+restored = xenocodec.unpack_bf16_storage(packed, w.shape)
+assert torch.equal(w.view(torch.uint16), restored.view(torch.uint16))
+print(f'Bit-exact BF16: {len(packed)} B vs {w.numel()*2} B ({100*len(packed)/(w.numel()*2):.2f}%)')
+"</code></pre>
   </section>
 
   <section id="limits">
@@ -360,20 +369,20 @@ python benchmarks/bench_xpv4_int8_mmap_repro.py</code></pre>
       <div class="card">
         <h3 style="margin-top:0;">Verified Boundaries &amp; Negative Controls</h3>
         <ul class="clean">
-          <li><span class="tag-limit">Negative</span> <code>lm_head</code> spectral pruning measured <code>0.91&times;</code> (slower than dense baseline) and is kept out of inference claims.</li>
-          <li><span class="tag-limit">Blocked</span> Lossy <code>GGML_TYPE_XENO_Q6/Q8</code> in <code>xeno-llamacpp</code> regresses PPL <code>14.9&times;–22.5&times;</code>; only the lossless GGUF sidecar (<code>xeno_gguf.py</code>, exact SHA-256) is recommended.</li>
-          <li><span class="tag-limit">Hardware</span> <code>x86_64</code> AVX2/AVX-512 is the optimized CPU target; Arm64 uses a bit-exact C99 scalar fallback (NEON pending). CUDA kernels are tested on Tesla T4 (<code>sm_75</code>) only.</li>
-          <li><span class="tag-limit">Scope</span> XENO preserves BF16 weights bit-for-bit (<code>memcmp == 0</code>); it is not a 2/4-bit lossy quantizer.</li>
+          <li><span class="tag-limit">Negative</span> Real dense <code>lm_head</code> weights (<code>D=896/2048</code>) are near-isotropic: 2-stage CUDA VocabHorizon (<code>#68</code>) achieves <code>100%</code> exactness but only <code>7.67%</code> tail pruning (<code>0.39&times;</code> vs cuBLAS FP16). Use geometric pruning for clustered RAG &amp; long-context KV.</li>
+          <li><span class="tag-limit">Negative</span> Cross-capacity linear Procrustes KV Bridge (<code>0.5B 24L/64D &rarr; 1.5B 28L/128D</code>, <code>#71</code>) does not preserve end-to-end PPL (<code>12.32 &rarr; 14,024</code>) despite <code>42.86%</code> KV memory; viable for same-architecture siblings (<code>+4.96%</code> PPL).</li>
+          <li><span class="tag-limit">Blocked</span> Lossy <code>GGML_TYPE_XENO_Q6/Q8</code> in <code>xeno-llamacpp</code> regresses PPL; only the lossless GGUF sidecar (<code>xeno_gguf.py</code>, exact SHA-256) is recommended.</li>
+          <li><span class="tag-limit">Hardware</span> <code>x86_64</code> (AVX2/AVX-512) and <code>ARM64 NEON</code> are verified bit-exact in CI (<code>ubuntu-24.04-arm</code> + <code>macos-latest</code> wheels). CUDA kernels are validated on Tesla T4 (<code>sm_75</code>); <code>sm_121</code> (DGX Spark) pending.</li>
         </ul>
       </div>
       <div class="card">
-        <h3 style="margin-top:0;">Evidence Docs &amp; Ecosystem Repositories</h3>
+        <h3 style="margin-top:0;">Archived T4 Data &amp; Core Ecosystem</h3>
         <ul class="clean">
-          <li><a href="https://github.com/bahira/xeno/blob/main/benchmarks/RESULTS_XPV4_INT8_MMAP.md">RESULTS_XPV4_INT8_MMAP.md</a> &mdash; INT8 pre-filter, XPv4Mmap &amp; <code>attach_xnt_model</code> numbers</li>
-          <li><a href="https://github.com/bahira/xeno/blob/main/benchmarks/RESULTS_LLAMACPP_VS_XENO.md">RESULTS_LLAMACPP_VS_XENO.md</a> &mdash; GGUF PPL-vs-size &amp; ARC-Easy CI audit</li>
-          <li><a href="t4_v5_showcase.html">Tesla T4 Showcase</a> &middot; <a href="ROADMAP.md">Docs Roadmap</a> &middot; <a href="sponsor_landing.html">Sponsor Console</a></li>
-          <li><a href="https://github.com/bahira/xeno-lang">xeno-lang</a> (XL compiler) &middot; <a href="https://github.com/bahira/xeno-jepa">xeno-jepa</a> &middot; <a href="https://github.com/bahira/xnt-gpu">xnt-gpu</a> &middot; <a href="https://github.com/bahira/xpv4-moe-d128">xpv4-moe-d128</a></li>
-          <li><a href="https://github.com/bahira/xeno-llamacpp">xeno-llamacpp</a> &middot; <a href="https://github.com/bahira/omega-inference">omega-inference</a> &middot; <a href="https://github.com/bahira/experiments">experiments</a> &middot; <a href="https://github.com/bahira/superspear">superspear</a></li>
+          <li><a href="data/t4_v11_kv_bridge_ppl_2026-12-17.json">t4_v11_kv_bridge_ppl_2026-12-17.json</a> &mdash; Fixed <code>vb_inverse</code> KV Bridge PPL (<code>+4.96%</code> sibling, cross-size negative)</li>
+          <li><a href="data/t4_v11_vh2stage_2026-12-17.json">t4_v11_vh2stage_2026-12-17.json</a> &mdash; 2-Stage CUDA VocabHorizon (<code>58.57&times;</code> clustered, real <code>lm_head</code> limit)</li>
+          <li><a href="data/t4_ftq_vs_xeno_pareto_2026-12-17.json">t4_ftq_vs_xeno_pareto_2026-12-17.json</a> &mdash; XENO lossless (<code>11.12 bpw</code>, <code>&Delta;PPL=0</code>) &amp; <code>+XENO-Head</code> hybrid</li>
+          <li><strong>Core Repos:</strong> <a href="https://github.com/bahira/xeno">xeno</a> &middot; <a href="https://github.com/bahira/xeno-lang">xeno-lang</a> &middot; <a href="https://github.com/bahira/omega-inference">omega-inference</a> &middot; <a href="https://github.com/bahira/experiments">experiments</a></li>
+          <li><strong>Integrations:</strong> <a href="https://github.com/bahira/xeno-osfs">xeno-osfs</a> &middot; <a href="https://github.com/bahira/xeno-llamacpp">xeno-llamacpp</a> &middot; <a href="t4_v5_showcase.html">T4 Showcase</a> &middot; <a href="sponsor_landing.html">Sponsor</a></li>
         </ul>
       </div>
     </div>
