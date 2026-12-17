@@ -1,0 +1,72 @@
+name: Bench GEMV (compressed-domain GEMV + advisory CPU benches)
+
+# The local Windows/MinGW run of gemv_bench segfaults before its first printf, so the
+# compressed-domain GEMV numbers (and the Top7-CPU contradiction) can only be settled
+# on a clean Linux runner. Inputs are generated deterministically by benchmarks/gemv_gen.c
+# (no torch, no model download).
+on:
+  workflow_dispatch:
+
+jobs:
+  gemv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Machine fingerprint
+        run: |
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "nproc: $(nproc)"
+            lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-200
+            gcc --version | head -1
+          } | tee machine.txt
+
+      - name: Build the GEMV bench and its input generator
+        run: |
+          set -euxo pipefail
+          gcc -O3 -mavx2 -mfma -mbmi2 -fopenmp benchmarks/gemv_gen.c -I core -o gemv_gen -lm
+          gcc -O3 -mavx2 -mfma -mbmi2 -fopenmp benchmarks/gemv_bench.c -I core -o gemv_bench -lm
+
+      - name: Run (512 blocks x 512 cols = 8.4M weights, 30 iterations)
+        run: |
+          set -o pipefail
+          mkdir -p out
+          ./gemv_gen 512 512 out | tee out/gen.txt
+          OMP_NUM_THREADS="$(nproc)" ./gemv_bench out/raw.bin out/payload.bin out/offs.bin 512 30 \
+            2>&1 | tee out/gemv.txt
+
+      - name: Advisory benches (each one may fail without failing the job)
+        run: |
+          mkdir -p out/extra
+          for b in bench_vocab_horizon kv_attention_prune xeno_paeth_rope bench_swiglu_fusion \
+                   bench_silu_kernel xeno_dual_bounds; do
+            echo "=== $b ==="
+            if gcc -O3 -march=native -fopenmp "benchmarks/$b.c" -I core -o "/tmp/$b" -lm \
+                 > "out/extra/$b.build.txt" 2>&1; then
+              timeout 600 "/tmp/$b" > "out/extra/$b.txt" 2>&1 || echo "run failed (rc=$?)" >> "out/extra/$b.txt"
+            else
+              echo "build failed" >> "out/extra/$b.build.txt"
+            fi
+            tail -n 4 "out/extra/$b.txt" 2>/dev/null || tail -n 4 "out/extra/$b.build.txt"
+          done
+
+      - name: Job summary
+        run: |
+          {
+            echo "## GEMV bench ${{ github.run_id }}"
+            echo '```'
+            cat machine.txt | grep -E 'commit|date|nproc|Model name'
+            cat out/gen.txt
+            cat out/gemv.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemv-bench-${{ github.run_id }}
+          path: out
+          retention-days: 90
