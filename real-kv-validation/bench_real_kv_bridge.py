@@ -17,6 +17,7 @@ import argparse
 import gc
 import json
 import sys
+import time
 
 sys.path.insert(0, "xeno_py")
 
@@ -62,20 +63,33 @@ def prefill(model, ids):
     return cache, out.logits[0].float()
 
 
+def map_index(idx_b: int, count_b: int, count_a: int) -> int:
+    """Monotone linear index map from target model B [0..count_b-1] to source model A [0..count_a-1]."""
+    if count_b <= 1 or count_a <= 1:
+        return 0
+    return int(round(idx_b * (count_a - 1) / (count_b - 1)))
+
+
 def fit_bridges(cache_a, cache_b, shuffle=False):
     rng = np.random.default_rng(0)
-    key_b, val_b = {}, {}
-    for layer in cache_a:
-        ka, va = cache_a[layer]
-        kb, vb = cache_b[layer]
-        key_b[layer], val_b[layer] = [], []
-        for h in range(ka.shape[0]):
-            anc_b = kb[h]
+    n_layers_a = len(cache_a)
+    n_layers_b = len(cache_b)
+    key_b, val_b, layer_map = {}, {}, {}
+    for lb in range(n_layers_b):
+        la = map_index(lb, n_layers_b, n_layers_a)
+        layer_map[lb] = la
+        ka, va = cache_a[la]
+        kb, vb = cache_b[lb]
+        n_kv_a, n_kv_b = ka.shape[0], kb.shape[0]
+        key_b[lb], val_b[lb] = [], []
+        for hb in range(n_kv_b):
+            ha = map_index(hb, n_kv_b, n_kv_a)
+            anc_b = kb[hb]
             if shuffle:
                 anc_b = anc_b[rng.permutation(anc_b.shape[0])]
-            key_b[layer].append(fit_kv_bridge(ka[h], anc_b))
-            val_b[layer].append(fit_kv_bridge(va[h], vb[h]))
-    return key_b, val_b
+            key_b[lb].append((ha, fit_kv_bridge(ka[ha], anc_b)))
+            val_b[lb].append((ha, fit_kv_bridge(va[ha], vb[hb])))
+    return key_b, val_b, layer_map
 
 
 def _masked_softmax(scores):
@@ -85,14 +99,15 @@ def _masked_softmax(scores):
     return w
 
 
-def make_bridged_forward(cache_a, key_bridges, val_bridges):
-    """Patch Qwen2Attention.forward to attend over A's frozen cache."""
+def make_bridged_forward(cache_a, key_bridges, val_bridges, layer_map):
+    """Patch Qwen2Attention.forward to attend over A's frozen cache (same-size or cross-size)."""
 
     def forward(self, hidden_states, position_embeddings, attention_mask,
                 past_key_values=None, **kwargs):
         if past_key_values is not None:
             raise RuntimeError("bridged run expects use_cache=False")
         layer = self.layer_idx
+        la = layer_map[layer]
         cfg = self.config
         n_heads = cfg.num_attention_heads
         n_kv = cfg.num_key_value_heads
@@ -103,25 +118,25 @@ def make_bridged_forward(cache_a, key_bridges, val_bridges):
         k = self.k_proj(hidden_states).view(shape).transpose(1, 2)
         cos, sin = position_embeddings
         q, _ = apply_rotary_pos_emb(q, k, cos, sin)
-        q = q[0].float().numpy()  # [n_heads, T, head_dim]
+        q = q[0].float().numpy()  # [n_heads, T, head_dim_b]
         T = q.shape[1]
 
         mask = np.tril(np.ones((T, T), dtype=bool))
         outs = np.empty((T, n_heads, self.head_dim), dtype=np.float32)
+        k_a_layer, v_a_layer = cache_a[la]
         for h_kv in range(n_kv):
-            k_a, v_a = cache_a[layer]
-            k_a = k_a[h_kv]
-            v_a = v_a[h_kv]
-            kb = key_bridges[layer][h_kv]
-            vb = val_bridges[layer][h_kv]
+            ha, kb = key_bridges[layer][h_kv]
+            _, vb = val_bridges[layer][h_kv]
+            k_a = k_a_layer[ha]
+            v_a = v_a_layer[ha]
             for g in range(group):
                 h_q = h_kv * group + g
-                q_a = kb.adjoint_query(q[h_q])          # [T, d]
+                q_a = kb.adjoint_query(q[h_q])          # [T, head_dim_a]
                 scores = q_a @ k_a.T * self.scaling      # [T, T]
                 scores = np.where(mask, scores, -np.inf)
                 w = _masked_softmax(scores)
-                out_a = w @ v_a                          # [T, d] in A value space
-                outs[:, h_q] = vb_inverse(vb, out_a)
+                out_a = w @ v_a                          # [T, head_dim_a] in A value space
+                outs[:, h_q] = vb_inverse(vb, out_a)     # [T, head_dim_b] in B value space
         attn_output = torch.from_numpy(outs).reshape(1, T, -1)
         return self.o_proj(attn_output.to(hidden_states.dtype)), None
 
@@ -129,9 +144,8 @@ def make_bridged_forward(cache_a, key_bridges, val_bridges):
 
 
 def vb_inverse(bridge, out_a):
-    """Map an A-space vector back to B space (inverse of the fitted adjoint)."""
-    inv_s = 1.0 / bridge.s if bridge.s > 0.0 else 1.0
-    return ((out_a - bridge.mu_a) @ bridge.R) * inv_s + bridge.mu_b
+    """Map an A-space vector back to B space: mu_B + s * (out_a - mu_A) @ R^T."""
+    return ((out_a - bridge.mu_a) @ bridge.R.T) * bridge.s + bridge.mu_b
 
 
 def capture_attn_outputs(model, ids):
@@ -185,33 +199,41 @@ def main():
     print("prefill A (calibration + eval)...", flush=True)
     a = load(args.model_a)
     cal_a, _ = prefill(a, cal_ids)
+    t0 = time.perf_counter()
     eval_a, _ = prefill(a, eval_ids)
+    prefill_a_ms = (time.perf_counter() - t0) * 1000.0
+    kv_a_bytes = sum(k.nbytes + v.nbytes for k, v in eval_a.values())
     del a
     gc.collect()
 
     print("prefill B (calibration)...", flush=True)
     b = load(args.model_b)
     cal_b, _ = prefill(b, cal_ids)
+    kv_b_bytes = sum(k.nbytes + v.nbytes for k, v in cal_b.values())
     del b
     gc.collect()
 
     print("fitting bridges...", flush=True)
-    key_b, val_b = fit_bridges(cal_a, cal_b)
-    key_bs, val_bs = fit_bridges(cal_a, cal_b, shuffle=True)
+    key_b, val_b, layer_map = fit_bridges(cal_a, cal_b)
+    key_bs, val_bs, _ = fit_bridges(cal_a, cal_b, shuffle=True)
 
     b = load(args.model_b)
     print("baseline forward...", flush=True)
+    t0 = time.perf_counter()
     base_logits, base_attn = capture_attn_outputs(b, eval_ids)
+    base_ms = (time.perf_counter() - t0) * 1000.0
     base_loss, base_ppl = loss_ppl(base_logits, eval_ids)
 
     orig_forward = Qwen2Attention.forward
-    Qwen2Attention.forward = make_bridged_forward(eval_a, key_b, val_b)
+    Qwen2Attention.forward = make_bridged_forward(eval_a, key_b, val_b, layer_map)
     try:
         print("bridged forward...", flush=True)
+        t0 = time.perf_counter()
         bridged_logits, bridged_attn = capture_attn_outputs(b, eval_ids)
+        bridged_ms = (time.perf_counter() - t0) * 1000.0
         br_loss, br_ppl = loss_ppl(bridged_logits, eval_ids)
 
-        Qwen2Attention.forward = make_bridged_forward(eval_a, key_bs, val_bs)
+        Qwen2Attention.forward = make_bridged_forward(eval_a, key_bs, val_bs, layer_map)
         print("negative control forward...", flush=True)
         neg_logits, _ = capture_attn_outputs(b, eval_ids)
         neg_loss, neg_ppl = loss_ppl(neg_logits, eval_ids)
@@ -229,7 +251,15 @@ def main():
     result = {
         "model_a": args.model_a,
         "model_b": args.model_b,
+        "layers_a": len(cal_a),
+        "layers_b": len(cal_b),
         "tokens": int(eval_ids.shape[1]),
+        "kv_cache_a_bytes": int(kv_a_bytes),
+        "kv_cache_b_bytes": int(kv_b_bytes),
+        "kv_memory_ratio_a_over_b": round(float(kv_a_bytes) / max(float(kv_b_bytes), 1.0), 4),
+        "prefill_a_ms": round(prefill_a_ms, 2),
+        "baseline_b_ms": round(base_ms, 2),
+        "bridged_b_ms": round(bridged_ms, 2),
         "baseline_loss": base_loss,
         "baseline_ppl": base_ppl,
         "bridged_loss": br_loss,
