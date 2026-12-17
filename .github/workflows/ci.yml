@@ -48,6 +48,24 @@ jobs:
           f.close()"
           ./xeno p t.bf16 t.xv7 && ./xeno u t.xv7 t2.bf16 && cmp t.bf16 t2.bf16
           python3 benchmarks/gen_u4k_modes.py t_modes.bf16 && ./xeno r t_modes.bf16 && ./xeno r t.bf16
+      - name: Lossless audio codec (xeno_audio) build + roundtrips
+        run: |
+          gcc -O3 -mavx2 -mbmi2 -mfma -fopenmp tools/xeno_audio.c -I core -o xeno_audio -lm -Wall
+          ./xeno_audio t vendor/llama.cpp/ui/apps/chat/tests/stories/fixtures/assets/tone.wav
+          python3 - <<'PY'
+          import math, struct, wave
+          for ch, width in ((1, 2), (2, 3)):
+              w = wave.open(f'/tmp/t{ch}_{width}.wav', 'wb')
+              w.setnchannels(ch); w.setsampwidth(width); w.setframerate(44100)
+              frames = bytearray()
+              for i in range(8192):
+                  for c in range(ch):
+                      v = int(12000 * math.sin(i * (0.05 + 0.02 * c)))
+                      frames += struct.pack('<i', v)[:width]
+              w.writeframes(bytes(frames)); w.close()
+          PY
+          ./xeno_audio t /tmp/t1_2.wav
+          ./xeno_audio t /tmp/t2_3.wav
       - name: Core v7 demo (32 MiB bit-exact)
         run: ./xeno_lib
       - name: XENO-OS v2 (LD_PRELOAD VFS bit-exact, tous conteneurs)

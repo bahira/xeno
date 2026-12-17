@@ -1,15 +1,17 @@
-// xeno_audio.c - WAV-aware lossless audio codec on top of the XENO core.
+// xeno_audio.c - WAV-aware lossless audio codec: FLAC-style prediction with a
+// per-block choice between partitioned Rice and the XENO auto-router.
 //
 //   xeno_audio c in.wav out.xna    compress
 //   xeno_audio d in.xna out.wav    decompress (bit for bit)
 //   xeno_audio t in.wav           roundtrip proof + baseline XENO on the raw wav
 //   xeno_audio i in.xna           info
 //
-// Container XNA1 keeps the WAV header/trailer verbatim, so the decoded file is
-// byte-identical to the input. Per channel, per BLOCK frames: a predictor
-// (FLAC fixed order 0..4, or LPC via Levinson-Durbin up to order 12, whichever
-// has the smallest sum |residual|) and the int32 residual stream entropy-coded
-// with the XENO auto-router.
+// Container XNA2 keeps the WAV header/trailer verbatim, so the decoded file is
+// byte-identical to the input. Per channel, per BLOCK frames: wasted-bit shift,
+// a predictor (FLAC fixed order 0..4, or LPC via Levinson-Durbin up to order 32,
+// whichever has the smallest sum |residual|), then the int32 residual stream is
+// coded either with the XENO auto-router or with Rice (optimal k), whichever is
+// smaller.
 //
 // Build (from XENO-2765):
 //   gcc -O3 -mavx2 -mbmi2 -mfma -fopenmp tools/xeno_audio.c -I core -o xeno_audio -lm
@@ -21,7 +23,7 @@
 #include "xeno_core.h"
 
 #define BLOCK 4096
-static const char MAGIC[4] = {'X','N','A','1'};
+static const char MAGIC[4] = {'X','N','A','2'};
 
 static uint16_t rd16(const uint8_t *p){ return (uint16_t)(p[0] | p[1]<<8); }
 static uint32_t rd32(const uint8_t *p){ return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24; }
@@ -88,33 +90,48 @@ static void put_sample(uint8_t *p, int bits, int32_t v){
     }
 }
 
-// Fixed FLAC-style predictors (order 0..4) and LPC (Levinson-Durbin, order up to 12).
-#define MAX_LPC 12
-#define LPC_SHIFT 12
+static inline int32_t sub_wrap(int32_t a, int32_t b){ return (int32_t)((uint32_t)a - (uint32_t)b); }
+static inline int32_t add_wrap(int32_t a, int32_t b){ return (int32_t)((uint32_t)a + (uint32_t)b); }
+
+// Fixed FLAC-style predictors (order 0..4) and LPC (Levinson-Durbin, order <= 32).
+#define MAX_LPC 32
+#define LPC_SHIFT 15
 static int32_t pred(const int32_t *x, size_t i, int k){
+    int64_t v;
     switch(k){
         case 0: return 0;
         case 1: return x[i-1];
-        case 2: return 2*x[i-1] - x[i-2];
-        case 3: return 3*x[i-1] - 3*x[i-2] + x[i-3];
-        case 4: return 4*x[i-1] - 6*x[i-2] + 4*x[i-3] - x[i-4];
+        case 2: v = 2LL*x[i-1] - x[i-2]; break;
+        case 3: v = 3LL*x[i-1] - 3LL*x[i-2] + x[i-3]; break;
+        case 4: v = 4LL*x[i-1] - 6LL*x[i-2] + 4LL*x[i-3] - x[i-4]; break;
+        default: return 0;
     }
-    return 0;
+    return (int32_t)v;
 }
 static int32_t lpc_pred(const int32_t *x, size_t i, const int32_t *q, int k){
     int64_t acc = 0;
     for(int j = 1; j <= k; j++) acc += (int64_t)q[j-1] * x[i-j];
     return (int32_t)(acc >> LPC_SHIFT);
 }
-// Levinson-Durbin on the block; quantized Q12 coefficients. 0 on failure.
+// Levinson-Durbin on the block; quantized Q15 coefficients. 0 on failure.
 static int lpc_coeffs(const int32_t *x, size_t n, int order, int32_t *q){
     double ac[MAX_LPC+1] = {0}, a[MAX_LPC+1] = {0}, tmp[MAX_LPC+1], e;
     if(order > MAX_LPC || (size_t)order >= n) return 0;
+    // Tukey(0.5) window, as FLAC does: block edges must not skew the LPC fit.
+    double *wx = malloc(n * sizeof *wx);
+    if(!wx) return 0;
+    for(size_t i = 0; i < n; i++){
+        double t = (double)i / (double)(n - 1), wv = 1.0;
+        if(t < 0.25)      wv = 0.5 * (1.0 + cos(3.14159265358979323846 * (4.0 * t - 1.0)));
+        else if(t > 0.75) wv = 0.5 * (1.0 + cos(3.14159265358979323846 * (4.0 * t - 3.0)));
+        wx[i] = (double)x[i] * wv;
+    }
     for(int lag = 0; lag <= order; lag++){
         double s = 0;
-        for(size_t i = (size_t)lag; i < n; i++) s += (double)x[i] * x[i-lag];
+        for(size_t i = (size_t)lag; i < n; i++) s += wx[i] * wx[i-lag];
         ac[lag] = s;
     }
+    free(wx);
     if(ac[0] <= 0) return 0;
     e = ac[0]; a[0] = 1;
     for(int i = 1; i <= order; i++){
@@ -171,11 +188,103 @@ static int choose_predictor(const int32_t *x, size_t n, int32_t coef[MAX_LPC], i
 }
 static void predict_block(const int32_t *x, int32_t *r, size_t n, int k, int lpc, const int32_t *q){
     for(size_t i = 0; i < n; i++)
-        r[i] = x[i] - (i < (size_t)k ? 0 : (lpc ? lpc_pred(x, i, q, k) : pred(x, i, k)));
+        r[i] = i < (size_t)k ? x[i]
+             : sub_wrap(x[i], lpc ? lpc_pred(x, i, q, k) : pred(x, i, k));
 }
 static void restore_block(const int32_t *r, int32_t *x, size_t n, int k, int lpc, const int32_t *q){
     for(size_t i = 0; i < n; i++)
-        x[i] = r[i] + (i < (size_t)k ? 0 : (lpc ? lpc_pred(x, i, q, k) : pred(x, i, k)));
+        x[i] = i < (size_t)k ? r[i]
+             : add_wrap(r[i], lpc ? lpc_pred(x, i, q, k) : pred(x, i, k));
+}
+
+// Common trailing zero bits of a block (FLAC "wasted bits").
+static int wasted_bits(const int32_t *x, size_t n){
+    uint32_t acc = 0;
+    for(size_t i = 0; i < n; i++) acc |= (uint32_t)x[i];
+    return acc ? __builtin_ctz(acc) : 0;
+}
+
+static inline uint32_t zigzag(int32_t v){ return ((uint32_t)v << 1) ^ (0u - (uint32_t)(v < 0)); }
+static inline int32_t unzigzag(uint32_t u){ return (int32_t)((u >> 1) ^ (0u - (u & 1))); }
+
+typedef struct { uint8_t *b; size_t bitpos; } BitW;
+static inline void bw_bit(BitW *w, int bit){
+    if(bit) w->b[w->bitpos >> 3] |= (uint8_t)(1u << (7 - (w->bitpos & 7)));
+    w->bitpos++;
+}
+static void bw_bits(BitW *w, uint32_t v, int n){
+    for(int i = n - 1; i >= 0; i--) bw_bit(w, (int)((v >> i) & 1));
+}
+typedef struct { const uint8_t *b; size_t bitpos; } BitR;
+static inline int br_bit(BitR *r){
+    int bit = (r->b[r->bitpos >> 3] >> (7 - (r->bitpos & 7))) & 1;
+    r->bitpos++;
+    return bit;
+}
+static inline uint32_t br_bits(BitR *r, int n){
+    uint32_t v = 0;
+    while(n-- > 0) v = (v << 1) | (uint32_t)br_bit(r);
+    return v;
+}
+
+// Optimal Rice k for one block: cost(k) = n*(k+1) + sum(u >> k).
+static int rice_best_k(const uint32_t *u, size_t n){
+    int best = 0;
+    uint64_t best_cost = UINT64_MAX;
+    for(int k = 0; k <= 30; k++){
+        uint64_t c = (uint64_t)n * (uint64_t)(k + 1);
+        for(size_t i = 0; i < n; i++) c += (uint64_t)(u[i] >> k);
+        if(c < best_cost){ best_cost = c; best = k; }
+    }
+    return best;
+}
+static uint64_t rice_cost(const uint32_t *u, size_t n, int k){
+    uint64_t c = (uint64_t)n * (uint64_t)(k + 1);
+    for(size_t i = 0; i < n; i++) c += (uint64_t)(u[i] >> k);
+    return c;
+}
+// FLAC-style partitioned Rice: each part gets its own k.
+#define RMAX 8
+static size_t rice_parts(size_t n){ return n >= 64 ? RMAX : 1; }
+static void rice_split(size_t n, size_t p, size_t *off, size_t *sz){
+    size_t base = n / p, rem = n % p, o = 0;
+    for(size_t i = 0; i < p; i++){ off[i] = o; sz[i] = base + (i < rem); o += sz[i]; }
+}
+static uint64_t rice_choose(const uint32_t *u, size_t n, int *ks, size_t p){
+    size_t off[RMAX], sz[RMAX];
+    uint64_t c = 0;
+    rice_split(n, p, off, sz);
+    for(size_t i = 0; i < p; i++){
+        ks[i] = rice_best_k(u + off[i], sz[i]);
+        c += rice_cost(u + off[i], sz[i], ks[i]);
+    }
+    return c;
+}
+static void rice_encode(const uint32_t *u, size_t n, const int *ks, size_t p, uint8_t *out){
+    BitW w = { out, 0 };
+    size_t off[RMAX], sz[RMAX];
+    rice_split(n, p, off, sz);
+    for(size_t j = 0; j < p; j++){
+        int k = ks[j];
+        for(size_t i = off[j]; i < off[j] + sz[j]; i++){
+            uint32_t q = u[i] >> k;
+            while(q--) bw_bit(&w, 1);
+            bw_bit(&w, 0);
+            bw_bits(&w, u[i] & ((1u << k) - 1), k);
+        }
+    }
+}
+static void rice_decode(BitR *r, int32_t *out, size_t n, const int *ks, size_t p){
+    size_t off[RMAX], sz[RMAX];
+    rice_split(n, p, off, sz);
+    for(size_t j = 0; j < p; j++){
+        int k = ks[j];
+        for(size_t i = off[j]; i < off[j] + sz[j]; i++){
+            uint32_t q = 0;
+            while(br_bit(r)) q++;
+            out[i] = unzigzag((q << k) | br_bits(r, k));
+        }
+    }
 }
 
 typedef struct { uint8_t *b; size_t n, cap; } Buf;
@@ -187,7 +296,7 @@ static void buf_u8(Buf *o, uint8_t v){ buf_put(o, &v, 1); }
 static void buf_u16(Buf *o, uint16_t v){ uint8_t t[2]; wr16(t, v); buf_put(o, t, 2); }
 static void buf_u32(Buf *o, uint32_t v){ uint8_t t[4]; wr32(t, v); buf_put(o, t, 4); }
 
-// Compress one WAV into an XNA1 container.
+// Compress one WAV into an XNA2 container.
 static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
     Wav w = wav_parse(wav, n);
     if(!w.ok){ fprintf(stderr, "xeno_audio: not a PCM WAV\n"); exit(1); }
@@ -204,27 +313,54 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
     buf_u16(&o, BLOCK); buf_u16(&o, (uint16_t)ch); buf_u32(&o, (uint32_t)nf);
 
     int32_t *x = malloc((nf + 1) * sizeof *x), *r = malloc((nf + 1) * sizeof *r);
+    uint32_t *u = malloc((nf + 1) * sizeof *u);
     size_t cap = (nf + 1) * 4 * 2 + 65536;
     uint8_t *cb = malloc(cap);
+    uint64_t st_rice_bits = 0, st_xeno_bits = 0;
+    size_t st_rice = 0, st_xeno = 0;
     for(int c = 0; c < ch; c++){
         for(size_t b0 = 0; b0 < nf; b0 += BLOCK){
             size_t bn = nf - b0 < BLOCK ? nf - b0 : BLOCK;
             for(size_t i = 0; i < bn; i++)
                 x[i] = get_sample(wav + w.data_off + ((b0 + i) * ch + c) * bps, w.bits);
+            int t = wasted_bits(x, bn);
+            if(t) for(size_t i = 0; i < bn; i++) x[i] >>= t;
             int32_t coef[MAX_LPC];
             int lpc = 0;
             int k = choose_predictor(x, bn, coef, &lpc);
             predict_block(x, r, bn, k, lpc, coef);
+            for(size_t i = 0; i < bn; i++) u[i] = zigzag(r[i]);
+            int ks[RMAX];
+            size_t np = rice_parts(bn);
+            uint64_t rbits = rice_choose(u, bn, ks, np);
             uint8_t mode = 0;
             size_t cl = xeno_compress_auto((const uint8_t *)r, bn * 4, cb, &mode);
             buf_u8(&o, (uint8_t)(lpc ? (0x80 | k) : k));
+            buf_u8(&o, (uint8_t)t);
             if(lpc)
-                for(int j = 0; j < k; j++){ uint8_t t[4]; wr32(t, (uint32_t)coef[j]); buf_put(&o, t, 4); }
-            buf_u32(&o, (uint32_t)cl);
-            buf_put(&o, cb, cl);
+                for(int j = 0; j < k; j++){ uint8_t tt[4]; wr32(tt, (uint32_t)coef[j]); buf_put(&o, tt, 4); }
+            if(rbits < (uint64_t)cl * 8){                                  // Rice wins
+                st_rice++; st_rice_bits += rbits;
+                size_t rb = (size_t)((rbits + 7) / 8);
+                uint8_t *rp = malloc(rb + 8);
+                if(!rp){ fprintf(stderr, "OOM\n"); exit(1); }
+                memset(rp, 0, rb + 8);
+                rice_encode(u, bn, ks, np, rp);
+                buf_u8(&o, 1); buf_u8(&o, (uint8_t)np);
+                for(size_t j = 0; j < np; j++) buf_u8(&o, (uint8_t)ks[j]);
+                buf_u32(&o, (uint32_t)rb); buf_put(&o, rp, rb);
+                free(rp);
+            } else {                                                      // XENO wins
+                st_xeno++; st_xeno_bits += (uint64_t)cl * 8;
+                buf_u8(&o, 0);
+                buf_u32(&o, (uint32_t)cl); buf_put(&o, cb, cl);
+            }
         }
     }
-    free(x); free(r); free(cb);
+    if(getenv("XNA_STATS"))
+        fprintf(stderr, "  [stats] rice %zu blocs / %llu bits, xeno %zu blocs / %llu bits\n",
+                st_rice, (unsigned long long)st_rice_bits, st_xeno, (unsigned long long)st_xeno_bits);
+    free(x); free(r); free(u); free(cb);
 
     // Fallback: never lose to the raw codec on the whole file (e.g. synthetic tones).
     uint8_t *rb = malloc(n * 2 + 65536), rmode = 0;
@@ -241,7 +377,7 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
 }
 
 static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
-    if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "xeno_audio: not an XNA1 stream\n"); exit(1); }
+    if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "xeno_audio: not an XNA2 stream\n"); exit(1); }
     size_t off = 4;
     uint8_t kind = in[off++];
     if(kind == 1){                                                        // whole file, raw XENO
@@ -273,14 +409,28 @@ static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
         for(size_t b0 = 0; b0 < nf; b0 += block){
             size_t bn = nf - b0 < block ? nf - b0 : block;
             uint8_t code = in[off++];
+            int t = in[off++];
             int lpc = code >> 7, k = code & 0x7F;
             int32_t coef[MAX_LPC];
             if(lpc)
                 for(int j = 0; j < k; j++){ coef[j] = (int32_t)rd32(in + off); off += 4; }
-            uint32_t cl = rd32(in + off); off += 4;
-            memcpy(cb, in + off, cl); off += cl;
-            xeno_decompress_auto(cb, cl, (uint8_t *)r);
+            uint8_t method = in[off++];
+            if(method == 0){
+                uint32_t cl = rd32(in + off); off += 4;
+                memcpy(cb, in + off, cl); off += cl;
+                xeno_decompress_auto(cb, cl, (uint8_t *)r);
+            } else {
+                int np = in[off++];
+                int ks[RMAX];
+                if(np < 1 || np > RMAX){ fprintf(stderr, "xeno_audio: bad rice partition count\n"); exit(1); }
+                for(int j = 0; j < np; j++) ks[j] = in[off++];
+                uint32_t rb = rd32(in + off); off += 4;
+                BitR br = { in + off, 0 };
+                rice_decode(&br, r, bn, ks, (size_t)np);
+                off += rb;
+            }
             restore_block(r, x, bn, k, lpc, coef);
+            if(t) for(size_t i = 0; i < bn; i++) x[i] <<= t;
             for(size_t i = 0; i < bn; i++)
                 put_sample(p + ((b0 + i) * ch + c) * bps, w.bits, x[i]);
         }
@@ -333,10 +483,10 @@ int main(int argc, char **argv){
         printf("%s : %zu -> %zu o\n", argv[2], n, on);
         free(out);
     } else if(cmd == 'i'){
-        if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "not an XNA1 stream\n"); return 1; }
+        if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "not an XNA2 stream\n"); return 1; }
         uint8_t kind = in[4];
         if(kind == 1){
-            printf("XNA1 raw : %zu o, %u o originaux, %u o compresses\n",
+            printf("XNA2 raw : %zu o, %u o originaux, %u o compresses\n",
                    n, rd32(in + 5), rd32(in + 9));
         } else {
             uint32_t pre = rd32(in + 5);
@@ -345,7 +495,7 @@ int main(int argc, char **argv){
             uint16_t block = rd16(in + off); off += 2;
             uint16_t ch = rd16(in + off); off += 2;
             uint32_t nf = rd32(in + off);
-            printf("XNA1 audio : %zu o, header %u o, %u ch, %u frames, bloc %u\n", n, pre, ch, nf, block);
+            printf("XNA2 audio : %zu o, header %u o, %u ch, %u frames, bloc %u\n", n, pre, ch, nf, block);
         }
     } else {
         fprintf(stderr, "unknown command '%s'\n", argv[1]); return 1;
