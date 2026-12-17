@@ -1,5 +1,5 @@
 // Generates the inputs of benchmarks/gemv_bench.c: raw.bin (synthetic BF16 weights),
-// payload.bin (XENO v7, best-of-three) and offs.bin (one uint64 offset per block).
+// payload.bin (XENO v7, single mode: gemv_bench only decodes v7 blocks) and offs.bin (one uint64 offset per block).
 // Deterministic (fixed seed), so a CI run is comparable with a later one.
 // Build: gcc -O3 -mavx2 -mfma -mbmi2 -fopenmp gemv_gen.c -I core -o gemv_gen -lm
 #include <stdint.h>
@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
         uint16_t s = (uint16_t)((next() >> 32) & 1);
         w[i] = (uint16_t)((s << 15) | (e << 7) | m);
     }
-    size_t pn = xeno_compress_bf16_best(w, n, pay, off);
+    size_t pn = xeno_compress_bf16(w, n, pay, off);
 
     char p[1024];
     FILE *f;
