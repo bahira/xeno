@@ -76,8 +76,27 @@ RESULT: PASS
 ```
 
 arg 704246, 88/4096 pages, 759/65536 chunks et score 39.35788 : **identiques à l'oracle hôte**
-(`hostsim.c`, `RESULT: PASS`). Le port CUDA est donc correct sur ce cas, et il tourne en
-0.594 ms. Correctif poussé dans `bahira/xpv4-cuda-d128` (`2152867`), vérifié sur T4.
+(`hostsim.c`, `RESULT: PASS`). Le port CUDA est donc correct sur ce cas. Correctif poussé dans
+`bahira/xpv4-cuda-d128` (`2152867`), vérifié sur T4.
+
+### Quatrième run : la variante du README, et elle sert à quelque chose
+
+Le dépôt étant corrigé, le build initial passe directement (2.0 s) et les 18 cibles sont
+PASS. Les deux configs tournent :
+
+| config | temps | pages | chunks | score | verdict |
+|---|---:|---:|---:|---:|---|
+| défaut (SIGMA=0.1, DP=3, DC=1) | 0.315 ms | 88/4096 | 759/65536 (1.158 %) | 39.35788 | PASS, match=1 |
+| variante (SIGMA=0.3, DP=2, DC=1) | 4.240 ms | **2176/4096** | **23126/65536 (35.287 %)** | 44.99420 | PASS, match=1 |
+
+C'est l'intérêt de la variante : la porte plus serrée et les données plus larges ouvrent
+**25x plus de chunks** (35.3 % au lieu de 1.16 %) et 25x plus de pages, donc le chemin
+d'élagage est réellement exercé - et l'argmax reste exact dans les deux cas. Un défaut d'un
+cran dans la porte se serait vu ici bien plus sûrement qu'à 1.16 %.
+
+Le temps GPU absolu, lui, varie : 0.594 ms puis 0.315 ms pour le même kernel par défaut
+(1.9x). Les compteurs d'élagage sont stables, seul le temps bouge - même conclusion que sur
+le reste de la T4.
 
 ## Second run (même notebook, après le premier correctif `[1A]`)
 
@@ -99,5 +118,5 @@ l'a pas montrée.
 ## Verdicts
 
 - `core/cuda` de `xeno` : **PASS**, 8/8 compilent, 5/5 tournent, LM-head fusionné reproduit.
-- `xpv4-cuda-d128` (CUDA) : **PASS au troisième run** - ne compilait pas, corrigé en 4 lignes (qualificatifs + union), puis `0.594 ms, match=1`, argmax/pages/chunks/score identiques à l'oracle hôte. Correctif poussé en `2152867`.
+- `xpv4-cuda-d128` (CUDA) : **PASS** - ne compilait pas, corrigé en 4 lignes (qualificatifs + union, poussé en `2152867`), puis `match=1` sur la config par défaut **et** sur la variante `SIGMA=0.3 DP=2 DC=1` (35.3 % de chunks ouverts, 25x plus qu'à 1.16 %, argmax toujours exact).
 - `xeno-gpu/cuda` : **PASS** - 5/5 compilent, 3/3 exécutables tournent.
