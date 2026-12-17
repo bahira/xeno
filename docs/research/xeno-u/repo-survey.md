@@ -1,0 +1,184 @@
+# Inventaire des dépôts `bahira/*` : ce qui existe, ce qui a été utilisé, ce qui manque
+
+Question posée : « dans mes repos GitHub (surtout xeno, omega-inference, xeno-llamacpp),
+y a-t-il quelque chose d'utile qu'on n'a pas utilisé ? »
+
+Méthode : `gh repo list bahira` (258 dépôts), lecture des README et des arbres au HEAD
+distant (`git ls-tree origin/HEAD`, `gh api .../git/trees/HEAD?recursive=1`), puis
+recoupement avec les clones locaux. Les clones locaux de `xeno-2765` (54 commits de
+retard), `omega-inference` (103), `xeno-gpu` (1), `xeno-llamacpp` (2), `xeno-selfspec` (1)
+et `xpv4-d128` (1) n'étaient **pas** à jour : tout ce qui suit a été relu sur `origin/HEAD`,
+pas sur la copie locale.
+
+## Les trois trouvailles qui comptent
+
+### 1. `bahira/xeno` : le LM-head exact CUDA existe déjà, et il gagne (17.8x)
+
+Notre mesure du LM-head XPv4 sur T4 était **0.245x du dense** (8.76 ms vs 2.15 ms) :
+le branch-and-bound élimine 98.4 % du travail mais 2374 lancements de kernel le tuent.
+Le dépôt contient depuis le 16/12 un kernel **fusionné** qui fait exactement ce travail
+en un seul lancement par page : `core/cuda/xeno_vocab_horizon.cu`.
+
+Chiffres T4 consignés par l'auteur, source `docs/data/t4_repro_2026-12-16.json`
+(commit `375c553`, Tesla T4 sm_75, CUDA 13.0) :
+
+| kernel | mesure T4 | vitesse |
+|---|---|---:|
+| VocabHorizon fusionné, V=151936, D=896, 2374 pages de 64 | 0.126 ms, 99.79 % élagué (5/2374 pages ouvertes), argmax exact (Match=TRUE) | **50.17x** vs `vh_bf` (6.339 ms), **~17.8x** vs cuBLAS (2.244 ms) |
+| VocabHorizon 2 passes | - | **85.01x** vs `vh_bf` |
+| Hölder KV fusionné, 524288 tokens | 0.080 ms, 97.50 % élagué, recall 100 % | **19.60x** vs bruteforce (1.573 ms) |
+| WAVE 3D, 512^3 voxels, 12 pas | 1.48 ms, 98.61 % de tuiles élaguées, 0 diff | **61.86x**, VRAM 1536 -> 24.3 MiB |
+| Top7 GEMV 3-bit, 4096x8192 | 0.209 ms, 222.58 GB/s utiles (320.97 GB/s équivalent BF16) | **3.13x** vs BF16 brut, max\|dy\| 2.615e-05 |
+
+C'est la réponse directe au problème qu'on n'avait pas résolu : le même dépôt, sur le même
+GPU, avec une méthode 70x meilleure que notre mesure. Le build est un `Makefile` nvcc
+autonome (`nvcc -O3 -arch=sm_75`), **sans llama.cpp** : une T4 le construit et l'exécute en
+quelques minutes, contrairement au run #61 qui prend 78 minutes de build.
+
+À noter : le Top7 GEMV annonce 320.97 GB/s là où notre décodage Top7 GPU mesurait
+76.75 GB/s. Ce ne sont pas les mêmes noyaux (décodage pur chez nous, décodage + GEMV
+fusionné ici), donc les deux peuvent être vrais ; aucune des deux mesures n'a été refaite
+sur l'autre.
+
+### 2. Notre conclusion « `xeno_xpv4_cuda.cu` n'existe plus » était fausse
+
+Elle venait d'un clone local vieux de 54 commits. Le fichier existe à `origin/HEAD`
+(`integrations/llama.cpp/xeno_xpv4_cuda.cu`, 241 lignes, ré-ajouté en `55fb347`), et il
+existait déjà dans le clone `e816a2b` du run #2 - c'est pour ça que le patch CUDA a pu
+s'appliquer avant de segfaulter. Le segfault est donc **réparable** : le code qui a planté
+est toujours dans le dépôt, en version plus récente.
+
+Le notebook canonique `papers/notebooks/XENO_T4_61_LLAMACPP_XNT.ipynb` (amont) contient
+déjà le correctif d'import `REPO + "/xeno_py"` dans les cellules 6 et 8, mais **toujours**
+la mauvaise signature de hook (`h(mod, args, kwargs, out)`) que nous avons corrigée.
+Nos correctifs se recoupent partiellement avec ceux de l'amont, sans les couvrir.
+
+### 3. `omega-inference` : le notebook T4 complet n'a jamais tourné
+
+`notebooks/colab_t4_full.ipynb` exécute toute la suite sur T4 : tests unitaires, les cinq
+APIs, les kernels C sur des têtes entraînées, Qwen2.5-0.5B réel avec les bornes de pages,
+le k-d tree, le skip d'experts bornés, l'échantillonnage exact sur disque, et une section
+GPU. Notre `xeno_ecosystem_t4` n'en exécute que la partie certificats. La version locale
+est en retard de 103 commits (v0.3.3 publiée, DOI Zenodo `25283593`).
+
+## Par dépôt
+
+### `bahira/xeno` (ex-`xeno-2765`) - 54 commits de retard en local
+
+Utilisé : `xeno_py` (codec, `xeno_inf`, `exact_kv`), `core/xeno_xpv4_dll.c`, les notebooks
+#61, le sidecar `.xnt`.
+
+Pas encore utilisé :
+
+- `core/cuda/xeno_vocab_horizon.cu` et `_2stage.cu` - voir ci-dessus. Le plus gros gain.
+- `core/cuda/xeno_holder_kv.cu` - Hölder KV 19.60x sur T4 ; notre KV exact n'a jamais eu
+  de run valide, celui-ci en a un.
+- `core/cuda/xeno_wave3d.cu`, `xeno_top7_3bit_v2.cu`, `xeno_qwen_top15.cu`,
+  `xeno_dp4a_exact.cu`, `xeno_xpv4_dp4a.cu` - mêmes conditions, jamais mesurés par nous.
+- `xeno_py/xeno_py/clustered_kv_pages.py` - super-pages KV post-RoPE en k-means angulaire
+  (issue #69) : exactement la piste de compression du KV sur contexte long.
+- `real-kv-validation/bench_real_kv_bridge.py` + résultats - une vraie mesure de pont KV.
+- `examples/showcase/` (RAG privé, coffre de checkpoint, MoE RAM fixe + pont KV).
+- `tools/xlc.py` - le compilateur XL en une commande (`xlc.py` -> C99 + ctypes).
+- `xenocodec` v1.0.1 (roues Python 3.13 pour Colab) et le pont safetensors sans dépendance :
+  notre sidecar ne compresse que les charges BF16/F16, ce pont permet d'attaquer les
+  safetensors directement.
+
+### `bahira/omega-inference` - 103 commits de retard en local
+
+Utilisé : `AffineModel`, `acquire`, `expert_argmax` dans `xeno_ecosystem_t4`.
+
+Pas utilisé : `notebooks/colab_t4_full.ipynb` (voir ci-dessus), `certified_topk` /
+`certified_topk_dyadic` (tête OCH1), l'échantillonneur exact (`envelope_sample`,
+`EnvelopeSampler`), les kernels XL (`xeno-lang`), `freivalds_verify.py`, et les 25 assertions
+du manifeste de reproductibilité. La tête certifiée égale l'argmax dense en 22.4 ms/token
+contre 24.7 ms pour la tête float - c'est le seul chemin « exact » qui ne perd pas.
+
+### `bahira/xeno-llamacpp`
+
+Utilisé : `xeno_gguf.py` (corrigé ici : ZeroDivisionError sur un GGUF sans BF16).
+
+Pas utilisé :
+
+- `xeno_q6q8.h` + `test_xeno_types.c` - formats **Q6/Q8** avec dot AVX2. C'est la pièce qui
+  manque à notre sidecar : il ne compresse que BF16/F16, donc un GGUF quantifié tombe à
+  ~100 %. Q6/Q8, c'est exactement ce que llama.cpp produit.
+- `xeno_sidecar.c` - le conteneur XENOSC1 (round-trip bit-exact, payload corrompu rejeté).
+- `ppl_xeno_q6q8.c/.py` - la perplexité Q6/Q8, jamais exécutée.
+
+### `bahira/xpv4-cuda-d128`
+
+**COMPILE-UNVERIFIED** : le port CUDA des kernels XPv4 D=128 n'a jamais été compilé ni
+exécuté (pas de GPU chez l'auteur). Son `hostsim.c` valide l'algorithme sur l'hôte
+(argmax identique au bruteforce, 88/4096 pages, 759/65536 chunks). Une T4 peut enfin le
+compiler et le vérifier - c'est un cas parfait pour le CPU Colab.
+
+### `bahira/xeno-gpu`
+
+Les kernels CUDA extraits du notebook Codex v3.0 n'ont jamais été compilés ni exécutés.
+Seul le miroir CPU (72.46 %, memcmp=OK) et le décodeur JS ont été vérifiés. Même situation :
+vérifiables sur T4 maintenant.
+
+### `bahira/xeno-selfspec`
+
+`xeno_system.c` ré-exécuté localement (README : T0 68.8 %, T1/T2 100 % d'accord), et le
+spéculatif est 0.48-0.49x sur CPU. Le notebook spéculatif T4 (`xeno_t4_tokens_per_second`)
+n'a pas encore de run.
+
+### `bahira/xeno-papers`
+
+`XENO_T4_RERUN_2026-12-04.md` et `notebooks/XENOCLEAN_T4_2026-12-04.ipynb` (304 KB) :
+jamais ouverts ici. Ce sont des résultats T4 antérieurs qui pourraient recouper ou
+contredire nos mesures.
+
+### Déjà mesurés ailleurs, pas par nous
+
+`xeno-unified4k` (routeur par tuile, ratios reproduits en WSL par l'auteur, Top7/v7 jamais
+exercés), `xenocc` (pipeline complet, 75.14 % de taille, 2.64x vs `gcc -O3` mais 0.31x du
+AVX2 manuel), `xeno-exact-numerics` (huit prototypes, un vrai bug FMA trouvé), `xeno-gpu`,
+`xeno-bench`, `xeno-cli`, `xeno-audit-cli`, `xeno-jepa`, `xpv4-kv-router` (référence CPU,
+cos 0.9999 sur needle), `xpv4-d128` et ses variantes D=128.
+
+## Priorités proposées
+
+1. **VocabHorizon fusionné sur T4** (`core/cuda/Makefile`) : quelques minutes de build,
+   ~18x vs cuBLAS à reproduire. C'est le seul résultat qui transforme une mesure négative
+   en mesure positive.
+2. **Compiler `xpv4-cuda-d128` et `xeno-gpu/cuda` sur la même T4** : du code jamais
+   exécuté, avec un oracle hôte déjà validé.
+3. **Puller `bahira/xeno` et `omega-inference`** avant toute nouvelle mesure (le retard
+   local a déjà produit une conclusion fausse), puis exécuter `colab_t4_full.ipynb`.
+4. Hölder KV sur T4 : c'est la gate KV qui n'a jamais été verte chez nous.
+5. Q6/Q8 du sidecar : la seule pièce qui manque à la compression des GGUF quantifiés.
+
+## Vérifications lancées depuis cet inventaire
+
+- `xeno-llamacpp` (clone mis à jour `2c4cb31`) : `test_xeno_types.exe` et `xeno_sidecar.exe`
+  reproduisent **ligne pour ligne** `docs/VERIFIED.md` (exit 0, `ALL CHECKS PASS`, round-trip
+  bit-exact + payload corrompu rejeté). `ppl_xeno_q6q8.c` compile et tourne sur un tenseur
+  synthétique de 32 floats (q8 cos 0.999979, q6 cos 0.999717) ; sa version Python et
+  `xeno_llamacpp.py` demandent un GGUF local, donc CANNOT RUN HERE. Le kernel AVX2 Q6 n'est
+  pas dans les sources publiées (note de conception seulement).
+- `omega-inference` (clone mis à jour `341c052`) : **23/23 tests unitaires passent** (exit 0,
+  numpy 2.2.6 présent), le manifeste de reproductibilité re-vérifie **25/25** affirmations,
+  les kernels C sur têtes entraînées donnent **0 désaccord** d'argmax avec 97-99 % d'évaluations
+  en moins, et les expériences d'oracle **0 désaccord**. Ce qui reste hors de portée ici :
+  les cellules Qwen2.5-0.5B (téléchargement) et la section GPU du notebook T4 complet - la
+  T4 ne change que les temps, pas la justesse. Un écart noté : le gain de vitesse des kernels C
+  sur cette machine est < 1x (le CPU 2 cœurs), et l'appel documenté `... . 128` ne trouve pas
+  les données à la racine du dépôt (il faut `benchmarks/data`).
+- `xeno-papers` (anciens résultats T4) : comparé aux mesures récentes - contradictions
+  consignées dans `t4-contradictions.md` (Top7 222.2 vs 76.75 GB/s, lm_head 1.11x vs 0.66x,
+  cuBLAS 1.26x vs 0.54x/0.66x/0.48x, Top7 CPU 15.34 vs 1.09-1.84 GB/s), aucune tranchée.
+  Les mesures XPv4 LM-head, `decode_rows` et `.xnt` n'ont aucun équivalent ancien.
+- `notebooks/xeno_t4_unused_assets.ipynb` créé : une seule exécution T4 qui construit et
+  exécute `core/cuda` de `bahira/xeno`, le port CUDA de `xpv4-cuda-d128` (jamais compilé),
+  et les kernels de `xeno-gpu`, avec un manifeste JSON et un verdict PASS/FAIL par cible.
+  Il recoupe `XENO_T4_REPRODUCIBILITY.ipynb` de l'amont (qui couvre déjà `core/cuda` seul).
+
+## Ce qui n'est pas établi
+
+- Les chiffres T4 du dépôt `xeno` sont ceux de l'auteur, pas une reproduction : ils sont
+  plausibles (T4, sm_75, argmax exact affiché) mais pas re-mesurés ici.
+- Le parallèle entre 320.97 GB/s (Top7 GEMV) et 76.75 GB/s (notre décodage Top7) n'est
+  pas tranché : ce ne sont probablement pas les mêmes noyaux.
