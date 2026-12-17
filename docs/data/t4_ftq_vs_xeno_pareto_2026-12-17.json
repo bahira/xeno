@@ -1,0 +1,96 @@
+{
+  "experiment": "t4_ftq_vs_xeno_pareto",
+  "timestamp_utc": "2026-12-17T14:04:00Z",
+  "commit": "66de66c",
+  "gpu": "Tesla T4",
+  "cpu_isa": "AVX-512",
+  "python_version": "3.13",
+  "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+  "eval_tokens": 1024,
+  "ftq_commit": "9a719f8",
+  "ftq_native_used": false,
+  "ftq_note": "lifeiteng/FTQ has no root pyproject.toml/setup.py (bindings live under bindings/); evaluated with ref_qsym_g64 fallback.",
+  "pareto_points": [
+    {
+      "label": "BF16 Baseline",
+      "backend": "bf16_dense",
+      "bpw": 16.0,
+      "ppl": 8.9855,
+      "ppl_delta": 0.0,
+      "nmse": 0.0
+    },
+    {
+      "label": "XENO v1.0.0 Lossless (MIT)",
+      "backend": "xenocodec_1.0.0",
+      "bpw": 11.116,
+      "storage_pct": 69.47,
+      "ppl": 8.9855,
+      "ppl_delta": 0.0,
+      "nmse": 0.0,
+      "vault_freivalds_ok": true
+    },
+    {
+      "label": "ref_qsym_g64 2b (all)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": false,
+      "bpw": 2.25,
+      "ppl": 25121296.0,
+      "ppl_delta": 25121287.0145,
+      "nmse": 0.5266
+    },
+    {
+      "label": "ref_qsym_g64 2b + XENO-Head (BF16 lossless)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": true,
+      "bpw": 6.08,
+      "ppl": 2407383.0,
+      "ppl_delta": 2407374.0145,
+      "nmse": 0.52544
+    },
+    {
+      "label": "ref_qsym_g64 3b (all)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": false,
+      "bpw": 3.25,
+      "ppl": 131.0429,
+      "ppl_delta": 122.0575,
+      "nmse": 0.07108
+    },
+    {
+      "label": "ref_qsym_g64 3b + XENO-Head (BF16 lossless)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": true,
+      "bpw": 6.65,
+      "ppl": 79.2252,
+      "ppl_delta": 70.2397,
+      "nmse": 0.07187
+    },
+    {
+      "label": "ref_qsym_g64 4b (all)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": false,
+      "bpw": 4.25,
+      "ppl": 12.0888,
+      "ppl_delta": 3.1033,
+      "nmse": 0.01321
+    },
+    {
+      "label": "ref_qsym_g64 4b + XENO-Head (BF16 lossless)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": true,
+      "bpw": 7.22,
+      "ppl": 11.2534,
+      "ppl_delta": 2.2679,
+      "nmse": 0.01342
+    },
+    {
+      "label": "ref_qsym_g64 6b (all)",
+      "backend": "ref_qsym_g64",
+      "hybrid_xeno_head": false,
+      "bpw": 6.25,
+      "ppl": 9.0463,
+      "ppl_delta": 0.0608,
+      "nmse": 0.00068
+    }
+  ]
+}
