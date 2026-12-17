@@ -38,6 +38,42 @@ disque (ce qui a déjà été fait), lentement. Le gate du notebook est maintena
 (`QUANT`) et n'arrête plus sous 28 GB (avertissement + paging), avec un plancher dur à 10 GB.
 
 
+## Second run (18/12) - même notebook corrigé, T4 standard 12.7 GB sans High-RAM
+
+Source : `xeno_t4_champion (1).ipynb`, `bahira/xeno` à `c14c82a`.
+
+**Partie I** (les chiffres qui comptent, tous reproduits) :
+- SDPA **17.03** vs eager **13.82 tok/s = 1.23x** : la contradiction SDPA est tranchée
+  (1.23-1.24x sur 2 runs sur 3 ; le 0.49x était un accident).
+- Boucle manuelle (sync) : **33.06 tok/s = 1.94x** de `generate` - mais tokens != HF,
+  dû à un bug : après le prefill le premier token est déjà produit et la boucle le
+  re-engendrait en réinjectant le dernier token du prompt. Vérifié sur un petit Qwen2
+  local : la boucle corrigée reproduit `generate` exactement, et le premier token doit
+  être compté avant les pas. Corrigé dans les deux notebooks.
+- Le reste reproduit le premier run : batch 36.30 -> **543.18 tok/s à B=16 (14.96x)**,
+  selfspec **1.29x** exact, Hölder **19.27x**, Top7 2.01x, VocabHorizon **48.49x**,
+  pinned 2.54x, XenoInfLinear 0.27-0.47x (perd), KV exact PASS.
+- La cellule résumé plantait sur `RESULTS["sha256_match"]` (bool) - corrigé.
+
+**Partie II - Qwen4-35B-A3B UD-IQ2_XXS sur T4 standard, réussi :**
+- Build llama.cpp sm_75 : 4972 s (~83 min).
+- Téléchargement des 2 shards : sha256 conformes aux checksums communautaires.
+- Sanity run : génère (1.8 t/s prompt, 1.3 t/s génération) - lent, c'est le paging
+  depuis le disque avec 12.7 GB de RAM pour 23.4 GB de poids.
+- **Sweep `--n-cpu-moe` (llama-bench, p512/n128)** :
+
+| ncmoe | prefill tok/s | decode tok/s |
+|---:|---:|---:|
+| 41 | 29.07 | 3.50 |
+| 32 | 26.99 | 5.44 |
+| 24 | 43.03 | 6.96 |
+| 16 | 63.22 | 9.40 |
+| **8** | **84.17** | **15.87** |
+
+Verdict : le 35B tourne sur une T4 nue à **15.87 tok/s** au meilleur split (8 couches
+d'experts en RAM), 4.5x mieux que le split par défaut 41. Loin des 38.46 tok/s du run
+High-RAM tout-GPU, mais réel et sans High-RAM. Le prefill suit la même tendance (84.17).
+
 ## Notes de fiabilité
 
 - La contradiction SDPA/eager s'aggrave : 1.24x (run du 17/12 matin) -> **0.49x** (ce run).
