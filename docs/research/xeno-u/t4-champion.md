@@ -22,6 +22,22 @@ sortent des cellules.
 télécharger 23.4 GB avant d'avoir la RAM. Rien n'a été téléchargé ni exécuté.
 À relancer avec Runtime -> T4 GPU + High-RAM.
 
+### Quants disponibles (tailles de l'API HF, 17/12/2026)
+
+| quant | shard 1 | shard 2 | total |
+|---|---:|---:|---:|
+| UD-IQ1_S | 9.75 GB | 11.52 GB | **21.27 GB** |
+| UD-IQ1_M | 10.83 GB | 11.52 GB | 22.35 GB |
+| UD-IQ2_XXS | 11.88 GB | 11.52 GB | 23.40 GB |
+| UD-IQ2_XS | 12.95 GB | 11.52 GB | 24.47 GB |
+
+Le shard 2 est identique dans tous les quants (même oid LFS) : changer de quant ne
+re-télécharge que le shard 1. Même le plus petit (21.27 GB) dépasse les 12.7 GB de RAM
+d'une T4 standard : un run sans High-RAM tourne nécessairement en mmap/paging depuis le
+disque (ce qui a déjà été fait), lentement. Le gate du notebook est maintenant paramétrable
+(`QUANT`) et n'arrête plus sous 28 GB (avertissement + paging), avec un plancher dur à 10 GB.
+
+
 ## Notes de fiabilité
 
 - La contradiction SDPA/eager s'aggrave : 1.24x (run du 17/12 matin) -> **0.49x** (ce run).
