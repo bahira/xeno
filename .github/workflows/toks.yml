@@ -31,5 +31,7 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/bahira/xeno-lang /tmp/xeno-lang
           python benchmarks/xl_vs_c.py --xl-repo /tmp/xeno-lang --reps 7
+      - name: Self-spec on the real Qwen2.5-0.5B fp32 (B=1)
+        run: python benchmarks/bench_selfspec_cpu.py --model-id Qwen/Qwen2.5-0.5B --max-new 48 --reps 2 --threads 4
       - name: Self-spec on the real int8 Qwen2.5-0.5B (B=1)
         run: python benchmarks/bench_selfspec_cpu.py --model-id Qwen/Qwen2.5-0.5B --quantize --max-new 48 --reps 2 --threads 4
