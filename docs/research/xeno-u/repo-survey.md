@@ -132,6 +132,17 @@ n'a pas encore de run.
 jamais ouverts ici. Ce sont des résultats T4 antérieurs qui pourraient recouper ou
 contredire nos mesures.
 
+### `bahira/SpearVM` (question : accélérer le décodage en tok/s ?)
+
+Runtime numérique **CPU** (AVX2/FMA, AVX-512 quand présent) : matmul tiled, GELU/tanh
+vectorisés, une couche feed-forward fusionnée, une boucle d'entraînement MLP + Adam, un JIT
+x64. Il n'a **aucune primitive de décodage LLM** : pas de GEMV, de softmax, de RoPE,
+d'attention ni d'argmax dans son API. Et son propre README dit où il perd : encodeur
+transformer 45.9 ms contre 36.4 ms pour PyTorch, matmul 512² 1.8 ms contre 1.3 ms pour
+OpenBLAS. Sur une T4 il ne tourne pas (CPU only), donc il ne peut pas bouger les tok/s de
+décodage GPU. Verdict : aucun levier pour le décodage, ni GPU ni même CPU (il lui manque
+les primitives).
+
 ### Déjà mesurés ailleurs, pas par nous
 
 `xeno-unified4k` (routeur par tuile, ratios reproduits en WSL par l'auteur, Top7/v7 jamais
