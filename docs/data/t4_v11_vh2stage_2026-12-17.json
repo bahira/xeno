@@ -1,0 +1,74 @@
+{
+  "experiment": "v1.1_issue_68_vocab_horizon_2stage",
+  "timestamp_utc": "2026-12-17T12:59:46Z",
+  "commit": "33375a3",
+  "gpu": "Tesla T4",
+  "vram_gb": 15.64,
+  "cuda_version": "13.0",
+  "synthetic": {
+    "D896_M128": {
+      "kernel": "xeno_vocab_horizon_2stage",
+      "V": 151936,
+      "D": 896,
+      "M": 128,
+      "bf_id": 12688,
+      "vh_id": 12688,
+      "exact_match": true,
+      "active_pages": 5,
+      "total_pages": 2374,
+      "page_pruned_pct": 99.79,
+      "tail_eval_rows": 19,
+      "tail_pruned_pct": 99.99,
+      "bf_ms": 5.8198,
+      "vh2_ms": 0.0994,
+      "speedup": 58.57
+    },
+    "D2048_M256": {
+      "kernel": "xeno_vocab_horizon_2stage",
+      "V": 151936,
+      "D": 2048,
+      "M": 256,
+      "bf_id": 12735,
+      "vh_id": 12735,
+      "exact_match": true,
+      "active_pages": 5,
+      "total_pages": 2374,
+      "page_pruned_pct": 99.79,
+      "tail_eval_rows": 13,
+      "tail_pruned_pct": 99.99,
+      "bf_ms": 10.6523,
+      "vh2_ms": 0.208,
+      "speedup": 51.2
+    }
+  },
+  "real_models": {
+    "qwen2.5-0.5b": {
+      "model_id": "Qwen/Qwen2.5-0.5B",
+      "V": 151936,
+      "D": 896,
+      "cublas_fp16_ms": 2.007,
+      "cublas_fp32_ms": 2.1316,
+      "summary": {
+        "exact_match": "12/12",
+        "max_tail_pruned_pct": 7.67,
+        "best_vh2_ms": 5.0969,
+        "best_speedup_vs_bf": 1.19,
+        "best_speedup_vs_cublas_fp16": 0.394
+      }
+    },
+    "qwen2.5-3b": {
+      "model_id": "Qwen/Qwen2.5-3B",
+      "V": 151936,
+      "D": 2048,
+      "cublas_fp16_ms": 3.3641,
+      "cublas_fp32_ms": 4.8414,
+      "summary": {
+        "exact_match": "12/12",
+        "max_tail_pruned_pct": 7.24,
+        "best_vh2_ms": 10.0652,
+        "best_speedup_vs_bf": 1.06,
+        "best_speedup_vs_cublas_fp16": 0.334
+      }
+    }
+  }
+}
