@@ -27,3 +27,7 @@ jobs:
         run: python benchmarks/bench_batch_toks.py --model-id HuggingFaceTB/SmolLM2-135M --batch 1,32,64,128,256 --max-new 24 --reps 2 --threads 4 --quantize
       - name: Real SmolLM2-135M int8 + torch.compile
         run: python benchmarks/bench_batch_toks.py --model-id HuggingFaceTB/SmolLM2-135M --batch 64,128,256 --max-new 24 --reps 2 --threads 4 --quantize --compile
+      - name: XL vs C on the GEMV hot loop
+        run: |
+          git clone --depth 1 https://github.com/bahira/xeno-lang /tmp/xeno-lang
+          python benchmarks/xl_vs_c.py --xl-repo /tmp/xeno-lang --reps 7

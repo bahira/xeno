@@ -1,0 +1,28 @@
+// gemv.xl - hot loop from a Qwen2.5-0.5B projection: y += W @ x, R times.
+const M: usize = 896
+const K: usize = 896
+const R: usize = 2000
+
+@export
+fn run() -> void {
+  let x: f32[K]
+  let w: f32[M][K]
+  let y: f32[M]
+  for k in 0..K { x[k] = f32(k % 7) * 0.5 - 1.5 }
+  for m in 0..M {
+    for k in 0..K { w[m, k] = f32((m * K + k) % 13) * 0.25 - 1.5 }
+    y[m] = 0.0
+  }
+  for r in 0..R {
+    for m in 0..M {
+      let acc: f32 = 0.0
+      for k in 0..K { acc += x[k] * w[m, k] }
+      y[m] += acc
+    }
+  }
+  let s: f32 = 0.0
+  for m in 0..M { s += y[m] }
+  print(s)
+  newline()
+}
+
