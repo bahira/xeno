@@ -65,6 +65,20 @@ L'algorithme est donc validé ; il ne reste que la plomberie CUDA, qui ne compil
   partagée, comme le CPU. Les temps XENO absolus (0.122 / 0.187 / 0.209 / 0.079 / 1.45 /
   1.51 ms) sont plus stables que les ratios « vs raw ».
 
+### Résolu au troisième run : le kernel CUDA tourne et matche l'oracle
+
+Les quatre correctifs (deux qualificatifs + deux casts de bits par union) compilent enfin, et
+le kernel s'exécute :
+
+```
+CUDA XPv4 : 0.594 ms | arg=704246 match=1 | pages 88/4096 chunks 759/65536 (1.158%) | score=39.35788
+RESULT: PASS
+```
+
+arg 704246, 88/4096 pages, 759/65536 chunks et score 39.35788 : **identiques à l'oracle hôte**
+(`hostsim.c`, `RESULT: PASS`). Le port CUDA est donc correct sur ce cas, et il tourne en
+0.594 ms. Correctif poussé dans `bahira/xpv4-cuda-d128` (`2152867`), vérifié sur T4.
+
 ## Second run (même notebook, après le premier correctif `[1A]`)
 
 Le clone T4 est à `121480b` : le correctif `[1A]` y est bien arrivé. `core/cuda` : 8/8 compilent
@@ -85,5 +99,5 @@ l'a pas montrée.
 ## Verdicts
 
 - `core/cuda` de `xeno` : **PASS**, 8/8 compilent, 5/5 tournent, LM-head fusionné reproduit.
-- `xpv4-cuda-d128` (CUDA) : **FALSE** - ne compile pas ; l'oracle hôte **PASS**.
+- `xpv4-cuda-d128` (CUDA) : **PASS au troisième run** - ne compilait pas, corrigé en 4 lignes (qualificatifs + union), puis `0.594 ms, match=1`, argmax/pages/chunks/score identiques à l'oracle hôte. Correctif poussé en `2152867`.
 - `xeno-gpu/cuda` : **PASS** - 5/5 compilent, 3/3 exécutables tournent.
