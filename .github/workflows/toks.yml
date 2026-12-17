@@ -1,0 +1,25 @@
+name: toks
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/toks]
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install torch (CPU) + transformers
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install transformers
+      - name: Self-speculative decode (synthetic Qwen2 24x896)
+        run: python benchmarks/bench_selfspec_cpu.py --layers 24 --hidden 896 --max-new 32 --reps 2 --threads 4
+      - name: Batch aggregate throughput (real Qwen2.5-0.5B)
+        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 1,2,4,8,16,32 --max-new 24 --reps 1 --threads 4
+      - name: Batch aggregate throughput (synthetic 24x896)
+        run: python benchmarks/bench_batch_toks.py --layers 24 --hidden 896 --batch 1,4,8,16,32,64 --max-new 24 --reps 2 --threads 4
