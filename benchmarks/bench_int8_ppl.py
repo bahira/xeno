@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as Fn
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MID = "Qwen/Qwen2.5-0.5B-Instruct"
+MID = os.environ.get("XENO_PPL_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
 N_TOK = 512  # scored tokens; enough for a stable PPL, small enough for CPU
 
 lib = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeno_int8_gemv.dll"))
