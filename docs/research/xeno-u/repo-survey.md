@@ -161,7 +161,7 @@ OpenBLAS. Sur une T4 il ne tourne pas (CPU only), donc il ne peut pas bouger les
 décodage GPU. Verdict : aucun levier pour le décodage, ni GPU ni même CPU (il lui manque
 les primitives).
 
-**Re-check 18/12** (`6a5f573`, aucun nouveau commit ; CHANGELOG "Unreleased" lu en entier et mesuré ici) :
+**Re-check 18/12** (CHANGELOG lu en entier et mesuré ici ; **correction** : le premier check disait "aucun nouveau commit", c'était un remote-tracking local périmé - `git ls-remote` montre `master` à `c3c0279`, voir le second re-check plus bas) :
 le CHANGELOG détaille des idées adaptables - `PackedNT` (poids pré-packés une fois, comme des poids de
 décodage qui ne changent jamais), fusion épilogue biais+GELU exacte dans `matmul_nt_gelu`, et un runtime
 de graphe avec passe de fusion `matmul_nt -> gelu` seulement si un seul consommateur (exactement le
@@ -177,6 +177,34 @@ reproduisent pas en AVX2. Son propre benchmark d'encodeur le dit aussi : 0.56-0.
 CHANGELOG confirme notre verdict sur les fast slots : les slots approximés sont 5-50x moins précis et ne
 remplacent aucun noyau. Pour les tok/s on adapte les *idées* (pré-packing, fusion épilogue, passe de
 fusion), pas le code.
+
+**Second re-check 18/12 (`c3c0279`, l'utilisateur avait raison)** : `master` a avancé de `6a5f573` à
+`c3c0279` (+ des branches `audit/*`, `feat/mini-gpt`) : 102 fichiers, +13 124 lignes. Le repo est devenu
+un vrai moteur de décodage LLM CPU : MiniGPT avec cache KV, GQA/MQA, RoPE fenêtré, attention linéaire,
+cache latent MLA, hiérarchie PHOTON, kernel d'attention C fusionné, heap top-k, génération batchée +
+top-k/top-p, tokenizer ByteBPE, recette d'entraînement, checkpoints mmap CRC32, décodeurs GGUF
+(Q5_0, Q2_K/Q3_K/Q5_K/IQ4_NL/MXFP4...), interop `.xnt` avec le conteneur xeno, KV int8 (`kv8`) avec
+borne de score exacte et argmax certifié, `shortlist` (argmax exact sur shortlist int8 + rescore fp32
+avec K adaptatif certifié), certificats de support/CDF, acquisition adaptative, stats, audit spectral.
+Le verdict "aucune primitive de décodage" est donc **périmé**.
+
+Gains mesurés dans son README (CI-vérifiés) : kernel d'attention C fusionné - decode en cache
+**12.94x** à T_all=256 (0.02 vs 0.26 ms), 6.59x à B=4 T=128 ; cache KV + fenêtre glissante - decode
+**1.10x / 1.26x / 1.69x / 2.86x** à ctx 32/64/128/256 (bit-exact vs recompute) ; cache RoPE fenêtré
+**6.55x** à ctx 256 (2.90x vs le cache à positions apprises) ; attention linéaire **1432x** avec le
+scan C fusionné (1.14 ms) et 25.53x vs numpy à T=2048 ; KV int8 3.56x plus petit, argmax certifié
+75 % (0 désaccord). Pertes documentées : spec decoding **0.16-0.57x** (même conclusion que nos runs),
+MLA latent sans gain net, PHOTON complet plus lent en forward, GEMV bf16 0.53-0.96x numpy BLAS.
+Modèle réel : sidecar Qwen2.5-0.5B q4_k_m ratio 1.0001, texte identique re-généré par llama.cpp,
+28.61 vs 29.13 tok/s.
+
+Vérifié ici (AVX2, 2 cœurs) après reconstruction de la DLL native depuis les nouvelles sources
+(MinGW, sans `-fopenmp` car `libgomp` ne se charge pas dans Python) : **45 nouveaux tests passent**
+(26 sur spec_decode/shortlist/kv8/gqa/support_cert + 19 sur transformer, 75 s). Toujours CPU-only,
+donc pas un levier direct pour les tok/s T4 - mais maintenant un vrai moteur de référence dont les
+idées sont portables : attention fusionnée, fenêtre glissante avec cache RoPE, KV int8 avec borne
+exacte et argmax certifié avec fallback (exactement notre décision "vérificateur uniquement" pour
+VocabHorizon), shortlist à K adaptatif.
 
 ### Déjà mesurés ailleurs, pas par nous
 
