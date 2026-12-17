@@ -16,6 +16,7 @@ from .torch_v3 import (
 )
 
 from .checkpoint import load_xeno_checkpoint, save_xeno_checkpoint
+from .safetensors_bridge import compress_safetensors, decompress_safetensors
 from .vault import freivalds_fingerprint_f61, sign_file, verify_file
 
 __version__ = "1.0.1"
@@ -24,6 +25,8 @@ __all__ = [
     "__version__",
     "XenoV3Linear",
     "XenoV3SpearSwiGLUFFN",
+    "compress_safetensors",
+    "decompress_safetensors",
     "detect_isa",
     "freivalds_fingerprint_f61",
     "load_xeno_checkpoint",
