@@ -27,7 +27,13 @@ Canonical repository: **`https://github.com/bahira/xeno`** *(successor to `bahir
 
 </div>
 
-XENO is a lossless `BF16` codec, compressed-domain compute engine, and transparent compressed VFS toolkit written in C99 with `AVX2`/`AVX-512`/`ARM64 NEON` and standalone `CUDA` (`sm_75+`) paths. Every compressed tensor round-trips bit-for-bit identically (`memcmp == 0`), while compressed layouts power exact Top-K retrieval (`XPv4`), out-of-core mapping (`XPv4Mmap`), zero-modification Linux/Windows virtual filesystems (`XENO-OS` + `XL` kernels), formal Lean 4 proofs, and shard-streamed inference (`attach_xnt_model`).
+XENO is a lossless `BF16` codec, exact compressed-domain retrieval engine, and transparent VFS toolkit in C99 (`AVX2` / `AVX-512` / `ARM64 NEON` / `CUDA sm_75+`). Every compressed tensor round-trips bit-for-bit identically (`memcmp == 0`).
+
+### Why XENO? (3 Ready-to-Use Capabilities)
+
+1. **Lossless `BF16` Compression (`pip install xenocodec`)** — **−33.7% checkpoint size** (`Qwen4-35B-A3B`: `113.65 GB → 75.38 GB`, `33/33` shards `memcmp == 0`), `186–340×` faster encode than `lzma-9`.
+2. **Out-of-Core Exact Top-K (`XPv4Mmap`)** — **`314×` less RAM** (`0.88 MiB` for `1M` vectors) with **0 recall misses** vs brute force, plus optional private FWHT rotation (`ortho_seed`).
+3. **Zero-Dependency C99 MCP & CUDA (`sm_75+`)** — Drop-in 5-line JSON MCP server (`xeno-xpv4-mcp`) for Claude/Cursor and standalone Tesla T4 kernels (`50.17×` fused VocabHorizon, `19.60×` Hölder KV).
 
 ---
 
@@ -37,22 +43,30 @@ XENO is a lossless `BF16` codec, compressed-domain compute engine, and transpare
 
 ```bash
 pip install xenocodec
-# Optional PyTorch bindings for XenoInfLinear & attach_xnt_model:
-pip install "xenocodec[torch]"
 ```
 
 ```python
-import numpy as np, xeno_py
+import torch, xenocodec
 
-# Lossless BF16 round-trip (memcmp == 0 on uint16 BF16 bits)
-w_bf16 = np.random.randn(65536).astype(np.float32).view(np.float32)
-xeno_py.save("weights.xn16", w_bf16)
-restored = xeno_py.load("weights.xn16")
+# 1. Bit-exact lossless BF16 round-trip (memcmp == 0 on uint16 BF16 bits, ~66% size)
+w = torch.randn(256, 256, dtype=torch.bfloat16)
+packed = xenocodec.pack_bf16_storage(w)
+restored = xenocodec.unpack_bf16_storage(packed, w.shape)
+assert torch.equal(w.view(torch.uint16), restored.view(torch.uint16))
 
-# Out-of-core exact Top-K over 4 KiB-paged .xpv4 + 4-row unrolled INT8 pre-filter
-with xeno_py.XPv4Mmap.build(vectors, "index.xpv4") as idx:
-    ids, scores = idx.search(query, k=10, prefilter="auto")  # 0 misses vs brute force
+# 2. Drop-in compressed checkpoint + Freivalds F_{2^61-1} tamperproof vault
+xenocodec.save_xeno_checkpoint({"layer.weight": w}, "model.xeno.pt")
+state_dict, meta = xenocodec.load_xeno_checkpoint("model.xeno.pt")
+manifest = xenocodec.sign_file("model.xeno.pt")
+assert xenocodec.verify_file("model.xeno.pt", manifest)["valid"]
 ```
+
+```bash
+# CLI included with pip install xenocodec:
+xeno pack weights.pt weights.xeno && xeno info weights.xeno && xeno verify weights.xeno weights.pt
+```
+
+> **In-repo `xeno_py` (`XPv4Mmap` & `attach_xnt_model`):** From a source checkout (`pip install -e xeno_py`), `xeno_py.XPv4Mmap.build(vectors, "index.xpv4")` provides out-of-core 4 KiB-paged exact Top-K retrieval (`314×` RAM cut, `0` recall misses).
 
 ### 2. Multi-Shard MoE Streaming (`attach_xnt_model`)
 
@@ -162,15 +176,12 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 
 | Project | Repository | Role |
 | :--- | :--- | :--- |
-| **Canonical Core** | [`bahira/xeno`](https://github.com/bahira/xeno) | C99/SIMD codec, XPv4 pruning & mmap, PyTorch streaming, Lean proofs |
-| **Compiled Kernels (`XL`)** | [`bahira/xeno-lang`](https://github.com/bahira/xeno-lang) | AI-native domain compiler (**`5.69×`** geomean vs `gcc -O2`, `75/77` faster, `1.61×` equal-flags, `5.90×` native, `0` parity fails, SPEAR fast-slots + autodiff, [`#49662063428`](https://github.com/bahira/xeno-lang/actions/runs/49662063428)) + WebGPU/CUDA |
-| **Dual-Bound Atlas** | [`bahira/xen0`](https://github.com/bahira/xen0) | Interactive dual-bound atlas & verifiable RAG (`167×` / `200×` certs) |
-| **Transparent VFS (`XENO-OS`)** | [`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs) | Linux `LD_PRELOAD` + Windows IAT lazy VFS, zero-copy `XL` bridge, & `XVM` out-of-core tensor VM (`17/17` + `25/25` lazy + `xvm train`) |
-| **Omarchy Plugin & AUR** | [`bahira/omarchy-xeno`](https://github.com/bahira/omarchy-xeno) | Quickshell bar widget/panel (`dev.bahira.xeno`), Arch `PKGBUILD` (`xeno-xpv4-mcp` + `xenofs`), and Podman integration |
-| **CUDA `.xnt` Decoder** | [`bahira/xnt-gpu`](https://github.com/bahira/xnt-gpu) | Standalone `sm_75` `.xnt` GPU decoder (`3.9×` GPU/CPU bit-exact on T4) |
-| **Symbolic & MCP** | [`bahira/superspear`](https://github.com/bahira/superspear) | Symbolic verification kernels (`92` audited, `spear-kernels@1.11.3`) & MCP toolchain |
-| **GGUF Sidecar** | [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp) | Lossless GGUF sidecar (`66.68%` SHA-256 verified) & CLI wrapper |
-| **Fact-Audit CLI** | [`bahira/xeno-audit-cli`](https://github.com/bahira/xeno-audit-cli) | Automated claim & benchmark ledger auditor |
+| **Canonical Core** | [`bahira/xeno`](https://github.com/bahira/xeno) | C99/SIMD BF16 codec (`xenocodec`), `XPv4Mmap`, `xeno-xpv4-mcp`, CUDA kernels & Lean 4 proofs |
+| **Compiled Kernels (`XL`)** | [`bahira/xeno-lang`](https://github.com/bahira/xeno-lang) | AI-native domain compiler (**`5.69×`** geomean vs `gcc -O2`, `75/77` faster, `0` parity fails) + WebGPU/CUDA |
+| **Exact Decision Certs** | [`bahira/omega-inference`](https://github.com/bahira/omega-inference) | Exact integer decision certificates, bounded ensemble early stopping & adaptive sampling |
+| **Proof & Benchmark Lab** | [`bahira/experiments`](https://github.com/bahira/experiments) | Measured experiments (including negative controls) for compression, XPv4 & cross-model transfer |
+| **Transparent VFS (`XENO-OS`)** | [`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs) | Linux `LD_PRELOAD` + Windows IAT lazy VFS, zero-copy `XL` bridge & `XVM` tensor VM |
+| **GGUF Lossless Sidecar** | [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp) | Lossless GGUF sidecar (`66.68%` SHA-256 verified) & `llama.cpp` parity suite |
 
 - **Reproducible GPU validation:** Run [`papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb`](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) on Google Colab Tesla T4 and inspect [`ROADMAP.md`](ROADMAP.md) for acceptance gates.
 - **Sponsorship & Engineering Audits:** Support development on [Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira).

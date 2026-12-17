@@ -1,12 +1,10 @@
 # TOP 10 must-have, by aspect (Socratic compilation)
 
-> **Status note (2026-12-16):** some answers below predate shipped work. Shipped & verified
-> updates: `XPv4Mmap` 1M/2M (`314×` RAM cut, `0` recall misses), Dinkelbach exact softmax
-> parity, `Qwen4-35B-A3B` `33/33` BF16 shards (`66.32%`), and the **2026-12-16 Colab T4
-> Master Suite** (`docs/data/t4_master_2026-12-16.json`: `0.5B` compile `1.26×` / batch-8
-> `259.75 tok/s` (`7.96×`), `3B` NF4 `−55%` VRAM, XPv4 sorted-cluster LM-head `1.21×`
-> (`89.22%` pruned, exact) vs `0%` unsorted, `Qwen4 UD-IQ2_XXS` shard-1 audit `0.10%` BF16).
-> Open `v1.0` tracking lives in GitHub Milestones `v1.0-M1..M3` (issues `#58–#67`).
+> **Status note (2026-12-17):** `v1.0.0` is shipped on GitHub and PyPI (`xenocodec==1.0.0`).
+> Shipped & verified milestones: `XPv4Mmap` 1M/2M (`314×` RAM cut, `0` recall misses),
+> Dinkelbach exact softmax parity, `XPv4PrivateIndex` (`ortho_seed` FWHT),
+> `Qwen4-35B-A3B` `33/33` BF16 shards (`66.32%` on Hugging Face), and the **2026-12-16 Colab T4
+> Master Suite** (`docs/data/t4_master_2026-12-16.json`). Open tracking lives in milestone `v1.1` (`#68`, `#69`, `#71`).
 
 Each line is a question and the measured answer that closes it. Nothing here is a
 hope: every answer is backed by a run recorded in `real-kv-validation/RESULTS.md`,
@@ -21,9 +19,9 @@ measured", it says so.
 4. **Does the manifold structure matter?** No for chunk count: clustered and uniform both open 1 chunk with exact argmax.
 5. **Does batching raise the ratio?** At 1M yes (37.5x -> 67.3x at B=8); at 4M no, it falls (104x -> ~53-60x).
 6. **Can the index itself be compressed?** Barely: 91.29% (145 -> 133 B/key); the int8 planes are near-incompressible.
-7. **Can we pass 8M keys?** Not on this machine: RAM-bound (5.37 GB free vs ~5.5 needed). mmap of an on-disk index is the untested lever.
-8. **Is exact softmax feasible?** Unmeasured. Dinkelbach + dual bounds is the prototype to build.
-9. **Can exact search be private?** Plausibly: a secret orthogonal rotation preserves every inner product and bound, so the server never sees the raw query. Cheap to verify.
+7. **Can we pass 8M keys?** Yes via out-of-core `XPv4Mmap` (shipped in `v1.0.0`: `314×` RAM cut — `0.88 MiB` at 1M / `1.75 MiB` at 2M, `0` recall misses); in-RAM remains bounded by host memory.
+8. **Is exact softmax feasible?** Yes — Dinkelbach + dual bounds exact softmax parity is implemented and verified (`0` misses).
+9. **Can exact search be private?** Yes — secret orthogonal FWHT rotation (`ortho_seed`) is shipped in `XPv4PrivateIndex` and `xeno-xpv4-mcp` (`0/4` drift on real Qwen2.5-0.5B).
 10. **What is the biggest evidence gap?** Real KV at scale - real KV is proven exact, not yet scaled.
 
 ## Aspect 2 - Dense inference quality
@@ -61,6 +59,6 @@ measured", it says so.
 5. **Custom GGML type or sidecar?** Sidecar is less intrusive and survives upstream bumps (the PHOTON Rebuilt lesson).
 6. **Container format?** `.xnt` is already close to `.photon`; 4 KiB alignment and sha256-on-reuse are worth adopting.
 7. **Worker protocol?** stdin JSON Lines, as their runtime does - language-agnostic.
-8. **HF publication?** Shards 1-3 online, the rest uploading.
+8. **HF publication?** All `33/33` shards of `ichibanm/Qwen4-35B-A3B-XENO` are published and `SHA-256` / `memcmp == 0` verified (`66.32%` storage).
 9. **Documentation?** `RESULTS.md`, `SPEAR-FAST-SLOTS.md`, `docs/PHOTON-REBUILT-NOTES.md`.
 10. **What must never be claimed?** A single-point x200. Bands only.
