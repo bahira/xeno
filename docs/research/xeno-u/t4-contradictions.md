@@ -9,7 +9,7 @@ UNRESOLVED tant qu'un même kernel n'a pas tourné avec les mêmes compteurs.
 
 | # | mesure | ancien | récent | lecture |
 |---|---|---|---|---|
-| 1 | Top7-3Bit GPU | 0.209 ms, 222.2 GB/s VRAM, 320.4 GB/s eff | 76.75 GB/s total, 138.7 GB/s cœur (8M) ; 76.01 / 139.0 (32M) | ~3x d'écart. Kernels différents (v2.1 warp-coalesced superblock vs v2 uint4+SHF.R) et compteurs différents (octets VRAM vs octets de sortie). Non expliqué. |
+| 1 | Top7-3Bit GPU | 0.209 ms, 222.2 GB/s VRAM, 320.4 GB/s eff | 76.75 GB/s total, 138.7 GB/s cœur (8M) ; 76.01 / 139.0 (32M) | **TRANCHÉ le 17/12** : le kernel de `xeno-gpu` re-mesuré sur T4 donne 222.77 GB/s VRAM / 321.25 eff - l'ancien chiffre est reproduit. Les 76.75 GB/s venaient du décodage seul dans xeno-u, un autre chemin. Les deux sont vrais. |
 | 2 | lm_head 151936x896 vs cuBLAS | 1786.5 us vs 1979.8 us = **1.11x plus rapide** (Top15-4Bit) | 2.6433 ms vs 1.7532 ms = **0.66x** (v3 CSR fusionné) | Verdict opposé sur la même forme. Le XENO récent est aussi 48 % plus lent que l'ancien. |
 | 3 | cuBLAS en général | q_proj 1.26x plus rapide que cuBLAS (v3 §3.2) | 0.54x (4096²), 0.66x (lm_head), 0.48x vs BF16 brut | Même direction d'écart que #2. |
 | 4 | Top7 CPU AVX2 | 15.34 GB/s in-register (v2), 23.88 NT | 1.09-1.84 GB/s | ~10x. GEMV complet vs décodage seul : pas la même chose, mais à réconcilier. |

@@ -108,10 +108,11 @@ Pas utilisé :
 
 ### `bahira/xpv4-cuda-d128`
 
-**COMPILE-UNVERIFIED** : le port CUDA des kernels XPv4 D=128 n'a jamais été compilé ni
-exécuté (pas de GPU chez l'auteur). Son `hostsim.c` valide l'algorithme sur l'hôte
-(argmax identique au bruteforce, 88/4096 pages, 759/65536 chunks). Une T4 peut enfin le
-compiler et le vérifier - c'est un cas parfait pour le CPU Colab.
+Le port CUDA des kernels XPv4 D=128 n'a jamais été compilé ni exécuté (pas de GPU chez
+l'auteur). Son `hostsim.c` valide l'algorithme sur l'hôte (argmax identique au bruteforce,
+88/4096 pages, 759/65536 chunks, 0 violation de borne). Première compilation réelle sur T4
+le 17/12 : **elle échoue** (`__device__` `f2key`/`key2f` appelées depuis le `main` hôte) -
+détail et correctif attendu dans `t4-unused-assets.md`.
 
 ### `bahira/xeno-gpu`
 
@@ -167,6 +168,17 @@ cos 0.9999 sur needle), `xpv4-d128` et ses variantes D=128.
   T4 ne change que les temps, pas la justesse. Un écart noté : le gain de vitesse des kernels C
   sur cette machine est < 1x (le CPU 2 cœurs), et l'appel documenté `... . 128` ne trouve pas
   les données à la racine du dépôt (il faut `benchmarks/data`).
+- `xeno` (`core/cuda` côté CPU, clone mis à jour `73c5206`) : le binaire committé
+  `bin/bench_vocab_horizon.exe` passe ses 4 contrôles et ses bancs (0 miss partout), mais il
+  est **périmé** (130 commits). Reconstruit depuis HEAD avec la ligne gcc documentée :
+  `[1A] Bound admissibility ... -> FAIL` de façon déterministe
+  (`blk_ball=21554 blk_box=17219 pg_ball=184 pg_box=470`, identique avec `-march=native`,
+  `-mavx2 -mno-fma` et `-O2 -mavx2`, aucun FMA dans les deux binaires), tandis que
+  `[1B]`-`[1D]` gardent 0 miss. Les temps CPU varient de 5-8x entre deux runs du même
+  binaire : aucun speedup n'est citable. `tests/test_vocab_horizon.py` : 12 passés (DLL
+  committée et DLL reconstruite) - mais il compare aux logits denses, pas l'admissibilité
+  de la borne, donc il passe pendant que [1A] échoue. `tests/test_clustered_post_rope_kv.py` :
+  1 passé (numpy seul).
 - `xeno-papers` (anciens résultats T4) : comparé aux mesures récentes - contradictions
   consignées dans `t4-contradictions.md` (Top7 222.2 vs 76.75 GB/s, lm_head 1.11x vs 0.66x,
   cuBLAS 1.26x vs 0.54x/0.66x/0.48x, Top7 CPU 15.34 vs 1.09-1.84 GB/s), aucune tranchée.

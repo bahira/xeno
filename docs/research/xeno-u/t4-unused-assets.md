@@ -1,0 +1,72 @@
+# T4 : les assets CUDA jamais exécutés - premier run réel
+
+Source : `xeno_t4_unused_assets.ipynb` exécuté sur Colab T4 (14.56 GiB, sm_75,
+torch 2.14.1+cu130, CUDA 13.0, 2 vCPU), sorties renvoyées par l'utilisateur.
+Notebook : `notebooks/xeno_t4_unused_assets.ipynb` (copie dans `bahira/xeno`
+`papers/notebooks/`). Tous les chiffres sortent des cellules, aucun n'est estimé.
+
+## 1. `bahira/xeno`, `core/cuda` : tout compile et tourne
+
+Build `make -k -j2 ARCH=sm_75` : **rc=0 en 14 s** (8 cibles, aucun échec).
+
+| kernel | mesure du run | relevé de l'auteur |
+|---|---|---|
+| VocabHorizon fusionné (V=151936, D=896, 2374 pages) | **0.122 ms**, argmax 12605 = BF, 99.79 % élagué (5/2374) | 0.126 ms, 50.17x |
+| - dense `vh_bf` | 6.171 ms (88.2 GB/s) -> **50.54x** | 6.339 ms, 50.17x |
+| - vs cuBLAS | 2.244 ms (chiffre de l'auteur, pas de ce run) -> **~18.4x** | ~17.8x |
+| VocabHorizon 2 passes | **0.0955 ms** vs 6.2145 ms = **65.10x**, exact_match=true, 5/2374 pages, queue 19 lignes (99.99 % de la queue élaguée) | 85.01x |
+| Hölder KV (524288 tokens) | **0.079 ms** vs 1.578 ms = **19.91x**, 97.50 % élagué, recall 100 % | 19.60x |
+| WAVE 3D (512^3, 12 pas) | **1.45 ms** vs 91.03 ms = **62.62x**, 98.61 % de tuiles, VRAM 1536 -> 24.3 MiB, 0 diff | 61.86x |
+| Top7-3Bit v2 | **0.187 ms**, 249.21 GB/s VRAM (359.36 eff), 1.58x vs raw, max\|dy\| 2.615e-05 | 0.209 ms, 222.58 / 320.97 |
+
+Le LM-head exact fusionné est **reproduit** : 50.54x contre son baseline dense, ~18x
+contre cuBLAS. C'est la réponse au 0.245x de notre XPv4 par chunks (2374 lancements) :
+même problème, même GPU, un kernel fusionné, et le gain est réel.
+
+La version 2 passes donne **65.10x** ici contre 85.01x au relevé de l'auteur : même nature
+de gain, pas le même chiffre (config ou version), non tranché.
+
+## 2. `bahira/xpv4-cuda-d128` : première compilation - elle échoue
+
+`make ARCH=-arch=sm_75` : **rc=2**.
+
+```
+xp_d128.cu(197): error: calling a __device__ function("f2key(float)") from a __host__ function("main") is not allowed
+xp_d128.cu(217): error: calling a __device__ function("_Z5key2f1?") from a __host__ function("main") is not allowed
+```
+
+`f2key` et `key2f` (lignes 42 et 46) sont déclarées `__device__ __forceinline__` mais
+appelées depuis le `main` hôte (lignes 197 et 217). Correctif minimal attendu :
+`__host__ __device__ __forceinline__` sur les deux - ce sont des transformations de bits
+pures, sans rien de spécifique au device. Non appliqué ici : je ne peux pas compiler CUDA
+localement, donc je ne peux pas prétendre qu'il suffit.
+
+L'oracle hôte, lui, **passe** : `RESULT: PASS`, arg 704246 identique au bruteforce,
+88/4096 pages et 759/65536 chunks ouverts (1.158 %), 0 violation de borne, 3.2 ms.
+L'algorithme est donc validé ; il ne reste que la plomberie CUDA, qui ne compile pas.
+
+## 3. `bahira/xeno-gpu`, `cuda/` : tout compile, trois kernels tournent
+
+| kernel | résultat |
+|---|---|
+| 07_top7_gemv_2 | compile, tourne : 0.209 ms, **222.77 GB/s VRAM (321.25 eff)**, 3.43x vs raw |
+| 11_holder_kv_4 | compile, tourne : **18.08x** (1.561 -> 0.086 ms), recall 100 % |
+| 11_holder_kv_5 | compile, tourne : **76.39x** (114.99 -> 1.51 ms), 0 diff |
+| 05_bucket_dp4a_1, 09_qwen_inference_3 | compilent (`nvcc -c`, rc=0) ; pas de `main`, pas exécutables |
+
+## Ce que ce run tranche
+
+- La contradiction Top7 (222.2 GB/s ancien vs 76.75 GB/s récent, `t4-contradictions.md` #1) :
+  le kernel de `xeno-gpu` reproduit **222.77 GB/s VRAM et 321.25 eff**, exactement l'ancien
+  chiffre. Les 76.75 GB/s venaient d'un autre chemin (décodage seul, dans xeno-u). Les deux
+  sont vrais, pour des kernels différents.
+- Le baseline « raw » n'est pas stable d'un run à l'autre : 0.296 ms (xeno) vs 0.717 ms
+  (xeno-gpu) pour le même kernel uint4, et 91.03 vs 114.99 ms pour WAVE. La T4 Colab est
+  partagée, comme le CPU. Les temps XENO absolus (0.122 / 0.187 / 0.209 / 0.079 / 1.45 /
+  1.51 ms) sont plus stables que les ratios « vs raw ».
+
+## Verdicts
+
+- `core/cuda` de `xeno` : **PASS**, 8/8 compilent, 5/5 tournent, LM-head fusionné reproduit.
+- `xpv4-cuda-d128` (CUDA) : **FALSE** - ne compile pas ; l'oracle hôte **PASS**.
+- `xeno-gpu/cuda` : **PASS** - 5/5 compilent, 3/3 exécutables tournent.
