@@ -21,7 +21,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 MID = "Qwen/Qwen2.5-0.5B-Instruct"
 N_TOK = 512  # scored tokens; enough for a stable PPL, small enough for CPU
 
-lib = ctypes.CDLL(os.path.abspath("xeno_int8_gemv.dll"))
+lib = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeno_int8_gemv.dll"))
 P8, PF = ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_float)
 lib.xeno_int8_linear_m.argtypes = [P8, PF, PF, ctypes.c_int, ctypes.c_int, ctypes.c_int, PF]
 lib.xeno_int8_linear_m8row.argtypes = lib.xeno_int8_linear_m.argtypes
@@ -120,10 +120,12 @@ def calibrate(m):
 
 
 # real English prose from the repo's own papers, not a repeated prompt
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 text = ""
 for f in ("papers/XPv4.md", "papers/XENOTRUEPAPER.md", "papers/XENO-MPPI.md"):
-    if os.path.exists(f):
-        text += open(f, encoding="utf-8", errors="ignore").read() + "\n"
+    p = os.path.join(ROOT, f)
+    if os.path.exists(p):
+        text += open(p, encoding="utf-8", errors="ignore").read() + "\n"
 tok = AutoTokenizer.from_pretrained(MID, local_files_only=True)
 ids = tok(text, return_tensors="pt").input_ids[:, :N_TOK]
 print(f"corpus: {ids.shape[1]} tokens of real paper prose", flush=True)
