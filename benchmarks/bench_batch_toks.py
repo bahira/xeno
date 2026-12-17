@@ -46,6 +46,8 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--batch", type=str, default="1,2,4,8")
     ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--compile", action="store_true", help="torch.compile the decode step")
+    ap.add_argument("--quantize", action="store_true", help="dynamic int8 on all Linear layers")
     a = ap.parse_args(argv)
 
     torch.set_num_threads(a.threads)
@@ -60,6 +62,12 @@ def main(argv=None):
         model = build_model(a.layers, a.hidden, a.threads)
         base = torch.randint(10, 400, (1, 12))
         label = f"synthetic Qwen2 {a.layers}x{a.hidden}"
+    if a.quantize:
+        model = torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+        label += " | int8-dynamic"
+    if a.compile:
+        model = torch.compile(model)
+        label += " | torch.compile"
     n_params = sum(p.numel() for p in model.parameters())
     print(f"model: {label}, {n_params/1e6:.1f}M params, fp32 CPU, {a.threads} threads, "
           f"{a.max_new} new tokens", flush=True)

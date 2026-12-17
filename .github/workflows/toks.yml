@@ -19,7 +19,11 @@ jobs:
           pip install transformers
       - name: Self-speculative decode (synthetic Qwen2 24x896)
         run: python benchmarks/bench_selfspec_cpu.py --layers 24 --hidden 896 --max-new 32 --reps 2 --threads 4
-      - name: Batch aggregate throughput (real Qwen2.5-0.5B)
-        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 1,2,4,8,16,32 --max-new 24 --reps 1 --threads 4
-      - name: Batch aggregate throughput (synthetic 24x896)
-        run: python benchmarks/bench_batch_toks.py --layers 24 --hidden 896 --batch 1,4,8,16,32,64 --max-new 24 --reps 2 --threads 4
+      - name: Real Qwen2.5-0.5B fp32
+        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 1,8,32,64 --max-new 24 --reps 2 --threads 4
+      - name: Real Qwen2.5-0.5B int8-dynamic
+        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 8,32,64 --max-new 24 --reps 2 --threads 4 --quantize
+      - name: Real Qwen2.5-0.5B torch.compile
+        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 8,32,64 --max-new 24 --reps 2 --threads 4 --compile
+      - name: Real Qwen2.5-0.5B int8 + torch.compile
+        run: python benchmarks/bench_batch_toks.py --model-id Qwen/Qwen2.5-0.5B --batch 8,32,64 --max-new 24 --reps 2 --threads 4 --quantize --compile
