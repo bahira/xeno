@@ -18,7 +18,7 @@ from .torch_v3 import (
 from .checkpoint import load_xeno_checkpoint, save_xeno_checkpoint
 from .vault import freivalds_fingerprint_f61, sign_file, verify_file
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "__version__",
