@@ -158,8 +158,8 @@ static int run_correctness_suite(void) {
                                                 idx.pg_hi + (size_t)p * idx.d_pad, &q, idx.d_pad);
                 uint32_t s = idx.pg_meta[p].start, e = s + idx.pg_meta[p].len;
                 for (uint32_t r = s; r < e; r++) {
-                    if ((double)logits[r] > ub_ball) viol_blk_ball++, viol_pg_ball++;
-                    if ((double)logits[r] > ub_box)  viol_pg_box++;
+                    if ((double)logits[idx.orig_id[r]] > ub_ball) viol_blk_ball++, viol_pg_ball++;
+                    if ((double)logits[idx.orig_id[r]] > ub_box)  viol_pg_box++;
                 }
             }
             for (uint32_t bl = 0; bl < idx.n_blocks; bl++) {
@@ -168,8 +168,8 @@ static int run_correctness_suite(void) {
                                                 idx.blk_hi + (size_t)bl * idx.d_pad, &q, idx.d_pad);
                 uint32_t s = idx.blk_meta[bl].start, e = s + idx.blk_meta[bl].len;
                 for (uint32_t r = s; r < e; r++) {
-                    if ((double)logits[r] > ub_ball) viol_blk_ball++;
-                    if ((double)logits[r] > ub_box)  viol_blk_box++;
+                    if ((double)logits[idx.orig_id[r]] > ub_ball) viol_blk_ball++;
+                    if ((double)logits[idx.orig_id[r]] > ub_box)  viol_blk_box++;
                 }
             }
             xeno_vh_free_query(&q);

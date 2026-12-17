@@ -174,11 +174,16 @@ cos 0.9999 sur needle), `xpv4-d128` et ses variantes D=128.
   `[1A] Bound admissibility ... -> FAIL` de façon déterministe
   (`blk_ball=21554 blk_box=17219 pg_ball=184 pg_box=470`, identique avec `-march=native`,
   `-mavx2 -mno-fma` et `-O2 -mavx2`, aucun FMA dans les deux binaires), tandis que
-  `[1B]`-`[1D]` gardent 0 miss. Les temps CPU varient de 5-8x entre deux runs du même
-  binaire : aucun speedup n'est citable. `tests/test_vocab_horizon.py` : 12 passés (DLL
-  committée et DLL reconstruite) - mais il compare aux logits denses, pas l'admissibilité
-  de la borne, donc il passe pendant que [1A] échoue. `tests/test_clustered_post_rope_kv.py` :
-  1 passé (numpy seul).
+  `[1B]`-`[1D]` gardent 0 miss. **Bisecté** : premier commit fautif `02c5864` (clustering des
+  lignes par axe principal). Il permute les lignes du vocabulaire (`idx.orig_id[r]`) et fait
+  sortir `xeno_vh_dense_logits` en ordre original, mais `[1A]` continuait à comparer les
+  bornes (ordre interne) à `logits[r]` par index brut. **La borne n'est pas fausse, la
+  vérification l'était** : en comparant `logits[idx.orig_id[r]]`, `[1A]` passe avec tout à
+  zéro et la suite entière passe - corrigé et vérifié ici (4 occurrences, 2 pages + 2 blocs).
+  Les temps CPU varient de 5-8x entre deux runs du même binaire : aucun speedup n'est citable.
+  `tests/test_vocab_horizon.py` : 12 passés (DLL committée et DLL reconstruite) - il compare
+  aux logits denses, pas l'admissibilité de la borne, donc il passe dans les deux cas.
+  `tests/test_clustered_post_rope_kv.py` : 1 passé (numpy seul).
 - `xeno-papers` (anciens résultats T4) : comparé aux mesures récentes - contradictions
   consignées dans `t4-contradictions.md` (Top7 222.2 vs 76.75 GB/s, lm_head 1.11x vs 0.66x,
   cuBLAS 1.26x vs 0.54x/0.66x/0.48x, Top7 CPU 15.34 vs 1.09-1.84 GB/s), aucune tranchée.
