@@ -65,6 +65,23 @@ L'algorithme est donc validé ; il ne reste que la plomberie CUDA, qui ne compil
   partagée, comme le CPU. Les temps XENO absolus (0.122 / 0.187 / 0.209 / 0.079 / 1.45 /
   1.51 ms) sont plus stables que les ratios « vs raw ».
 
+## Second run (même notebook, après le premier correctif `[1A]`)
+
+Le clone T4 est à `121480b` : le correctif `[1A]` y est bien arrivé. `core/cuda` : 8/8 compilent
+(13.5 s), 5/5 tournent - VocabHorizon **0.124 ms** (50.44x), Hölder KV **19.85x**,
+WAVE 3D **61.50x**, Top7 v2 0.185 ms. Le LM-head fusionné est stable à ~0.12 ms.
+
+VocabHorizon 2 passes : **58.88x** cette fois (0.0969 ms), 65.10x au run précédent
+(0.0955 ms), 85.01x au relevé de l'auteur. Le temps absolu du kernel est stable
+(0.0955-0.0969 ms) ; c'est le baseline dense qui bouge (6.21 -> 5.70 ms), donc le ratio
+n'est pas citable, seul le temps l'est.
+
+`xpv4-cuda-d128` : le retry avec `__host__ __device__` seul échoue un cran plus loin -
+`__float_as_uint` / `__uint_as_float` sont eux aussi `__device__`. Le notebook applique
+maintenant les quatre correctifs (qualificatifs + cast de bits par union, légal en C hôte
+et device) et reconstruit ; la compilation réelle reste non vérifiée tant qu'un run ne
+l'a pas montrée.
+
 ## Verdicts
 
 - `core/cuda` de `xeno` : **PASS**, 8/8 compilent, 5/5 tournent, LM-head fusionné reproduit.
