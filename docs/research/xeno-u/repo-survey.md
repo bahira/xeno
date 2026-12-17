@@ -132,8 +132,26 @@ n'a pas encore de run.
 jamais ouverts ici. Ce sont des résultats T4 antérieurs qui pourraient recouper ou
 contredire nos mesures.
 
-### `bahira/SpearVM` (question : accélérer le décodage en tok/s ?)
+### `jacksonjp0311-gif/cortex-artificial-cognition` (question : quelque chose à réutiliser ?)
 
+Laboratoire d'interprétabilité / édition de poids (SAE, circuits causaux, K-FAC,
+cartridges `.ctx`, téléportation de poids, continual learning) sur Qwen2.5-0.5B/1.5B et
+Qwen4-35B-A3B. MIT, Python pur + numpy (`torch` optionnel), clone `d5c3c5a`.
+
+- **Seul outil réellement réutilisable : `cortex_lab/gguf_xray.py`** (CLI `cortex xray`).
+  Testé ici sur `qwen2.5-0.5b-instruct-q4_k_m.gguf` : architecture `qwen2`, 291 tenseurs,
+  630.2M params, 0.4521 GiB, **6.1628 bpw effectif**, breakdown Q5_0 61.57 % (133
+  tenseurs) / Q8_0 21.82 % / Q6_K 8.3 % / Q4_K 8.3 % / F32 0.01 % - sans charger le
+  modèle en RAM. Lit un GGUF local, multi-shard ou distant par **HTTP Range**
+  (zéro téléchargement), déquantise bit-exactement F32/F16/BF16, Q4_0-Q8_1, Q2_K-Q6_K et
+  MXFP4 (pas les IQ2), mappe GGUF <-> noms HF, diff GGUF vs GGUF et safetensors vs GGUF,
+  et fait du logit-lens depuis le vocabulaire embarqué du GGUF.
+- **Rien pour le tok/s** : pas de kernels, pas de CUDA, pas d'accélération de cache KV -
+  c'est de l'analyse de poids hors inférence.
+- Les claims ambitieux (téléportation 7.61B, lois analytiques, cartridges) ne sont pas
+  repris dans nos docs sans reproduction : ils demandent des runs lourds invérifiables ici.
+
+### `bahira/SpearVM` (question : accélérer le décodage en tok/s ?)
 Runtime numérique **CPU** (AVX2/FMA, AVX-512 quand présent) : matmul tiled, GELU/tanh
 vectorisés, une couche feed-forward fusionnée, une boucle d'entraînement MLP + Adam, un JIT
 x64. Il n'a **aucune primitive de décodage LLM** : pas de GEMV, de softmax, de RoPE,
