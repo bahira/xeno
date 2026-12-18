@@ -76,8 +76,36 @@ exactement ce que `VALIDATION-EXPERIMENTALE.md` annonce (N=256..8192, top-k 1/10
   « no improvement guarantee » - le préconditionnement aide l'erreur de quantification,
   pas encore le pruning.
 
-`xp_v4_portable.c` : sweep relancé (le premier run a dépassé 10 min et a été tué avant
-d'écrire son log) ; résultat ajouté ici à la fin du run.
+**Autres tests du repo, un par un** :
+- `test_spin_chain.c` : **PASS** (fenêtre vs force brute ; masses retenues 0.86-0.999 selon tau,
+  écart |logZ_fenêtre - logZ| toujours du même ordre que la masse omise - cohérent).
+- `x_sharp_p.c` : fonction de partition exacte #P, M=24 qubits (16.7M états) ; fenêtre beta=4
+  donne F=-62.1781597153 identique au complet à 9.2e-14, survivoirs 0.0009 % du domaine.
+- `test_libxpv4.py` (contre `libxpv4.dll` buildée ici) : **PASS** - argmax C = force brute
+  (1234), batch B=4 cohérent.
+- `test_superspear_crosscheck.cjs` (node, checkout superspear local) : **PASS** - parité
+  JS/WASM 0.0e+0 ; l'erreur d'approximation des variantes fast (sigmoid 4.3e-2, silu 1.6e-1)
+  est rapportée, pas assertée.
+- `test_dream.c`, `test_lorenz.c`, `test_sel.c` : **non reproductibles** - ils incluent
+  `/tmp/xpv4_core.h` et appellent `xpv4_build_64/core/free_64/prep_query/ub_dual/read_batch`,
+  qui ne sont ni dans le repo ni dans `libxpv4.c/.h` (leur README l'avoue : sources core
+  absentes).
+
+**`xp_v4_portable.c`** (sweep complet, ~15 min sur 2 cœurs) :
+- scaling INT8 : **2.4x (16K) -> 16.4x (64K) -> 42.6x (256K) -> 100.7x (512K) -> 115.1x (1M)**,
+  cos 0.99997-0.99999, 1 chunk gardé ; INT4 : 18.1x -> 101.4x, cos 0.98976-0.99640 ;
+- contre XPv2 dans le même run : 0.30x (16K, défavorable) puis 2.12x -> 3.42x -> 7.17x -> 7.66x (1M) ;
+- batch 1M partagé : **2247.8 q/s à B=8 et 3165.6 q/s à B=16** (hits 8/8 et 16/16, cos 0.99998,
+  index 146.2 MiB contre 512 MiB FP32) - même ordre de grandeur que leurs 2739/2914 q/s ;
+- mémoire crête **891.4 MiB** contre leurs 889.7 MiB - quasi identique ;
+- 4 aiguilles décroissantes : 32.2x, argmax exact ; force 6/8/10/12 : 9.9x/16.9x/13.6x/16.4x,
+  argmax exact partout ; 256K diffus sans aiguille : tout ouvert, cos 1.0000 (correct) ;
+- **PHOTON RecG perd l'aiguille** (cos 0.0284 à force forte) là où XPv4 exact tient 0.99999 -
+  reproduit leur conclusion.
+
+Comme pour v3 : le motif et les invariants sont reproduits (cos, argmax, chunks, mémoire),
+les multiplicateurs x sont plus bas que les leurs (37.3x -> 283.5x) car 2 cœurs partagés ;
+ceux qui sont comparables directement - q/s en batch et mémoire crête - concordent.
 
 ## Limites
 
