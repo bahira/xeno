@@ -42,6 +42,22 @@
       "command": "python benchmarks/bench_int8_quality.py",
       "output": "total top-1 agreement: 0/48 (0.0%)",
       "expected_range": [0.0, 0.05]
+    },
+    {
+      "metric": "audio_ratio_t1_2_wav",
+      "value": 20.07,
+      "unit": "%",
+      "command": "./xeno_audio t /tmp/t1_2.wav",
+      "output": "/tmp/t1_2.wav : 16428 -> 3297 o (20.07%) | 1 ch 44100 Hz 16-bit | roundtrip OK bit-exact",
+      "expected_range": [19.0, 21.0]
+    },
+    {
+      "metric": "audio_ratio_t2_3_wav",
+      "value": 13.72,
+      "unit": "%",
+      "command": "./xeno_audio t /tmp/t2_3.wav",
+      "output": "/tmp/t2_3.wav : 49196 -> 6751 o (13.72%) | 2 ch 44100 Hz 24-bit | roundtrip OK bit-exact",
+      "expected_range": [13.0, 14.5]
     }
   ]
 }

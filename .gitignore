@@ -28,6 +28,7 @@ usecases/part3/_*
 usecases/xeno_miracles/*.exe
 usecases/xeno_miracles/*.dll
 usecases/xeno_wild/*.exe
+tools/xeno_audio.exe
 usecases/xeno_apotheosis/*.exe
 usecases/xeno_bucket/*.exe
 usecases/xeno_plusultra/*.exe

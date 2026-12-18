@@ -191,6 +191,10 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 | **Proof & Benchmark Lab** | [`bahira/experiments`](https://github.com/bahira/experiments) | Measured experiments (including negative controls) for compression, XPv4 & cross-model transfer |
 | **Transparent VFS (`XENO-OS`)** | [`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs) | Linux `LD_PRELOAD` + Windows IAT lazy VFS, zero-copy `XL` bridge & `XVM` tensor VM |
 | **GGUF Lossless Sidecar** | [`bahira/xeno-llamacpp`](https://github.com/bahira/xeno-llamacpp) | Lossless GGUF sidecar (`66.68%` SHA-256 verified) & `llama.cpp` parity suite |
+| **Kernel zram backend** | [`bahira/xeno-zcomp`](https://github.com/bahira/xeno-zcomp) | GPR-only tANS as a zram `scomp` (`xeno`): 768 KiB round-trip bit-exact in a QEMU boot of the kernel, 49.4% on a mixed workload (`mm_stat`), reproduced in CI |
+| **Lossless video** | [`bahira/xeno-video`](https://github.com/bahira/xeno-video) | Screen-capture codec `4.5x` smaller than FFV1, bit-exact; player at 57.2 fps verified / 96.6 fps `--no-verify` (idle, 640x480) |
+| **PHOTON / XPv4 research** | [`bahira/xeno-photon`](https://github.com/bahira/xeno-photon) | Reverse-engineering of PHOTON + INT8 BVH pruning; Chapter V sweeps 16K->1M, exact argmax everywhere, 283.5x at 1M |
+| **Showcase hub** | [`bahira/xeno-showcase`](https://github.com/bahira/xeno-showcase) | Public proof dashboard ([`bahira.github.io/xeno-showcase`](https://bahira.github.io/xeno-showcase/)): every number with its command or its source |
 
 - **Reproducible GPU validation:** Run [`papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb`](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) on Google Colab Tesla T4 and inspect [`ROADMAP.md`](ROADMAP.md) for acceptance gates.
 - **Sponsorship & Engineering Audits:** Support development on [Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira).
