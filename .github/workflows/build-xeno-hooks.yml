@@ -40,17 +40,14 @@ jobs:
 
       - name: Configure (CUDA, sm_75)
         run: |
-          # GCC 13's amxtileintrin.h breaks nvcc (undefined __builtin_ia32_ldtilecfg);
-          # clang as the CUDA host compiler avoids it.
-          HOST=""
-          if command -v clang++ >/dev/null; then
-            HOST="-DCMAKE_CUDA_HOST_COMPILER=$(command -v clang++)"
-          fi
-          echo "host compiler flag: $HOST"
+          # GCC 13's amxtileintrin.h breaks nvcc and clang>=18 is rejected by CUDA 12:
+          # use gcc-12 as the CUDA host compiler.
+          sudo apt-get install -y -qq gcc-12 g++-12
           cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CURL=OFF \
             -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_SERVER=OFF -DGGML_NATIVE=OFF $HOST
+            -DLLAMA_BUILD_SERVER=OFF -DGGML_NATIVE=OFF \
+            -DCMAKE_CUDA_HOST_COMPILER=$(command -v g++-12)
 
       - name: Compile ggml-cuda (the XPv4 hook) and llama (the BF16 hook)
         run: |
