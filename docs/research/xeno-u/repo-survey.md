@@ -151,6 +151,17 @@ Qwen4-35B-A3B. MIT, Python pur + numpy (`torch` optionnel), clone `d5c3c5a`.
 - Les claims ambitieux (téléportation 7.61B, lois analytiques, cartridges) ne sont pas
   repris dans nos docs sans reproduction : ils demandent des runs lourds invérifiables ici.
 
+**Re-check 18/12 (v67, commit `6062f95`)** : le repo est passé de `d5c3c5a` (v62) à
+`6062f95` (v67). `cortex_lab/gguf_xray.py` est inchangé ; ses 5 tests unitaires rejoués
+dans notre CI (`cortex-upstream.yml`, run 50375540105, numpy seul, sans torch) : 5 OK
+(0.018-0.031 s sur 2 runs). Les 6 modules apparus en v63-v67 (`ncpu_coprocessor`, `symbiote_bus`,
+`symbiote_cotrain`, `cortex_organ_dyck`, `cortex_organs_bbh_suite`, `wild_sensory_socket`)
++ 15 scripts/Qwen4 sont des expériences PyTorch/organismes, sans levier tok/s. Leurs tests
+CPU passent dans le même run (`test_ncpu_coprocessor` 4 ok + 1 skip PyTorch,
+`test_symbiote_bus` 4 ok, `test_symbiote_cotrain` 4 passed) ; piège : ce dernier est en
+style pytest (fonctions nues), `unittest discover` en découvre 0. Rien de plus à
+récupérer pour XENO que `gguf_xray.py` (déjà utilisé par `benchmarks/gguf_to_hf.py`).
+
 ### `bahira/SpearVM` (question : accélérer le décodage en tok/s ?)
 Runtime numérique **CPU** (AVX2/FMA, AVX-512 quand présent) : matmul tiled, GELU/tanh
 vectorisés, une couche feed-forward fusionnée, une boucle d'entraînement MLP + Adam, un JIT
