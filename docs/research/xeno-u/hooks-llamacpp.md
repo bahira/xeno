@@ -32,11 +32,18 @@
      remplacé par `__shfl_xor_sync` directement dans le hook, patch régénéré
      (`regen_xpv4_patch.py`).
 
+## PREUVE (18/12) : les deux hooks compilent
+
+Run CI vert `50361264807` (`build-xeno-hooks.yml`, commit `5a1146b`) contre llama.cpp
+`cb89278` : `xeno_xpv4_cuda.o` produit par `nvcc -std=c++17 -O3 -arch=sm_75` et
+`xeno_ggml_hook.o` par `gcc-12 -O3 -mavx2 -mfma -fopenmp`. C'est la première
+compilation de ces sources hors notebook, et elle a trouvé un vrai bug
+(`ggml_cuda_shfl_xor` déplacé).
+
 ## Ce qui reste
 
-- Le run de compilation doit être vert (en cours).
-- Une fois compilé : mesurer les hooks sur T4 (`xeno_qwen4_xpv4_hook_t4.ipynb`) -
-  avec vs sans `XENO_CUDA_XPV4=1`, tok/s et texte généré.
+- Exécuter les hooks compilés sur T4 (`xeno_qwen4_xpv4_hook_t4.ipynb`) : avec vs sans
+  `XENO_CUDA_XPV4=1`, tok/s et texte généré.
 - Attendu honnêtement : le hook n'accélère que la LM-head d'un 35B MoE ; le gain global
   sera modeste. La mesure le dira.
 
