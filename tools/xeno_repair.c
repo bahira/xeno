@@ -15,8 +15,8 @@
 // 0xEDB88320, zlib-compatible).
 //
 // Usage:
-//   xeno_repair damaged.bin out.bin \
-//     --hole off0 len0 --hole off1 len1 --hole off2 len2 --hole off3 len3 \
+//   xeno_repair damaged.bin out.bin
+//     --hole off0 len0 --hole off1 len1 --hole off2 len2 --hole off3 len3
 //     --cands c0.txt c1.txt c2.txt c3.txt --crc 0xTARGET
 //
 // Each candidates file holds one candidate per line, each exactly the hole
@@ -28,6 +28,8 @@
 // (`sha256sum out.bin`). The suffix map is precomputed per hole, so the cost
 // per candidate is O(hole length + 32), not O(file size) - but the file itself
 // is read once into memory.
+
+#define _POSIX_C_SOURCE 200809L
 
 #include <stdint.h>
 #include <stdio.h>
