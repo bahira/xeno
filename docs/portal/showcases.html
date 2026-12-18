@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Showcases</title>
+<style>
+  body{margin:0;padding:14px;background:#0f1626;color:#eef3fb;font:13px/1.5 Inter,system-ui,sans-serif}
+  h1{font-size:14px;margin:0 0 10px;color:#9fb0cc;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+  .card{border:1px solid #233252;border-radius:8px;background:#121b2f;padding:10px 12px;margin-bottom:8px}
+  .card b{display:block;margin-bottom:2px}
+  .n{font-family:ui-monospace,Consolas,monospace;color:#3fb950}
+  p{color:#9fb0cc;margin:6px 0}
+  a{color:#6ea8fe;text-decoration:none}
+  a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<h1>Showcases</h1>
+<div class="card"><b>Proof dashboard</b><p><a href="https://bahira.github.io/xeno-showcase/" target="_blank" rel="noopener">bahira.github.io/xeno-showcase</a> - every number with its command or its source.</p></div>
+<div class="card"><b>BF16 lossless codec</b><p><span class="n">66.40%</span> disk / <span class="n">72.54%</span> RAM on Qwen2.5-0.5B, <span class="n">memcmp == 0</span>.</p></div>
+<div class="card"><b>Exact Top-K, out of core</b><p><span class="n">314x</span> less resident RAM (0.88 MiB for 1M vectors), <span class="n">0</span> recall misses.</p></div>
+<div class="card"><b>zram in a real kernel</b><p><span class="n">xeno</span> scomp selectable, <span class="n">786432 B</span> round-trip bit-exact, <span class="n">mm_stat 388394</span> - reproduced in CI.</p></div>
+<div class="card"><b>Screen video</b><p><span class="n">4.5x</span> smaller than FFV1, bit-exact, <span class="n">57-99 fps</span> at rest.</p></div>
+<p><a href="https://github.com/bahira/xeno-video" target="_blank" rel="noopener">xeno-video</a> ·
+  <a href="https://github.com/bahira/xeno-photon" target="_blank" rel="noopener">xeno-photon</a> ·
+  <a href="https://github.com/bahira/xeno-zcomp" target="_blank" rel="noopener">xeno-zcomp</a></p>
+</body>
+</html>

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CI proof ledger</title>
+<style>
+  body{margin:0;padding:14px;background:#0f1626;color:#eef3fb;font:13px/1.5 Inter,system-ui,sans-serif}
+  h1{font-size:14px;margin:0 0 10px;color:#9fb0cc;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+  .job{display:flex;justify-content:space-between;border:1px solid #233252;border-radius:6px;background:#121b2f;padding:5px 9px;margin-bottom:5px}
+  .job span:first-child{font-family:ui-monospace,Consolas,monospace}
+  .gate{color:#9fb0cc;font-size:12px}
+  p{color:#9fb0cc;margin:8px 0}
+  a{color:#6ea8fe;text-decoration:none}
+  a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<h1>CI proof ledger</h1>
+<div class="job"><span>linux</span><span class="gate">CLI, osfs, audio, claims, fuzz</span></div>
+<div class="job"><span>windows</span><span class="gate">msys2 build + roundtrip</span></div>
+<div class="job"><span>macos-arm64</span><span class="gate">NEON CTest</span></div>
+<div class="job"><span>arm64-neon</span><span class="gate">NEON parity + scalar</span></div>
+<div class="job"><span>asan-ubsan</span><span class="gate">sanitizers</span></div>
+<div class="job"><span>llm-asm</span><span class="gate">NASM decoder</span></div>
+<div class="job"><span>python 3.10-3.12</span><span class="gate">pytest matrix</span></div>
+<p>Live runs and logs:
+  <a href="https://github.com/bahira/xeno/actions" target="_blank" rel="noopener">github.com/bahira/xeno/actions</a>.
+  Archived numbers live in <a href="../data/README.md" target="_blank" rel="noopener">docs/data</a>.</p>
+</body>
+</html>

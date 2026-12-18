@@ -23,7 +23,7 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 8 | `kernel-forge` + `omega-inference` certified export | **Open** | - | both exports, `ctest` bit-exact |
 | 9 | `superspear` x `xeno-lang` lowering + `xeno-u`/`SpearVM` fusion | **Open** | `SpearVM` parity CI green (`ci-xeno-spear.yml`) | the lowering itself |
 | 10 | XL & `xeno-jepa` native C dispatch | **Partial** | `tests/osfs_xl_test.sh` green in CI (eager + lazy stdio + lazy mmap) | `xeno-jepa` SIGReg dispatch on CPU + T4 |
-| 11 | Dimension Access Portal iframes | **Open** | - | the portal |
+| 11 | Dimension Access Portal iframes | **Done** | `docs/portal/index.html`: 4 panes (XVM telemetry, showcases, ecosystem, CI ledger) as `sandbox="allow-scripts"` iframes, zero external runtime deps, linked from the hub nav | - |
 | 12 | Live documents & telemetry dashboard | **Done** | `tools/live_documents_dashboard.py`, self-tests committed | - |
 | 13 | `xeno-xpv4-mcp` live demo + Smithery/Glama listing | **Partial** | MCP server `tools/xeno_xpv4_mcp.c`, `tests/test_xpv4_mcp.py`, `smithery.yaml`, `glama.json` in repo | hosted demo + actual directory listing (needs accounts) |
 | 14 | Zero-bundler static widget pattern | **Partial** | `xeno-showcase` is a zero-build static page on GitHub Pages | explicit `<200 ms` / `<50 KB` measurement |
@@ -31,8 +31,8 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 16 | CI secret & PII hygiene gate | **Done** | runs on every push (`ci.yml` python job), green | - |
 | 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Done** | soak workflow run 50371593214 (green): 20 consecutive lazy runs on a GitHub runner passed the 20/20 assert | root-cause note in `libxenofs.c` |
 | 18 | Zero intermittent pytest / native crash | **Done** | soak workflow run 50371593214 (green): 10 consecutive pytest runs on Python 3.12 passed the 10/10 assert | - |
-| 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Partial** | `asan-ubsan` job green; the standalone `fuzz_xeno` harness now runs under ASan/UBSan in CI (verified locally: `ALL CHECKS PASSED`) | libFuzzer mode log + `-Werror` on macos/arm64 |
-| 20 | Reproducible benchmark & claims manifest | **Partial** | `docs/data/claims_2026-12-18.json` (7 deterministic claims), `tests/test_bench_regression.py` gated in CI | every headline README number archived |
+| 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Partial** | `asan-ubsan` job green; `fuzz_xeno` runs standalone under ASan/UBSan in CI; `-Werror` is already on in the `macos-arm64`/`arm64-neon` jobs (`XENO_WARNINGS_AS_ERRORS=ON`); libFuzzer step added | libFuzzer 60 s log archived from a green run |
+| 20 | Reproducible benchmark & claims manifest | **Partial** | `docs/data/claims_2026-12-18.json` now holds 12 deterministic claims (CLI ratios, int8 PPL/agreement, audio ratios, XPv4Mmap RAM/disk, `.xnt` RAM and forward error), checked by `tests/test_bench_regression.py` in CI | every headline README number archived |
 | 21 | PyPI `xenocodec` wheel release | **Partial (mostly done)** | `1.0.1` live on PyPI: manylinux x86_64/aarch64, win_amd64, cp310-cp313 + sdist (tags `v1.0.0`, `v1.0.1` exist) | macOS arm64 wheel (the 4th platform) |
 | 22 | CI-gated real-world showcase suite | **Done** | 3 showcase demos run on every push (Private RAG, TFQ Vault, MoE Pager + KV Bridge), `16/16 bit-exact` in the log | - |
 | 23 | Repo hygiene, notebook archival, `v1.0.0` tag | **Done** | `v1.0.0` and `v1.0.1` tags exist with GitHub Releases (v1.0.1 is Latest); notebooks in `papers/notebooks/`; `pyproject.toml` at `1.0.1` | formal release-checklist sign-off |
@@ -41,8 +41,8 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 
 ## Reading
 
-- **Done: 9** (1, 6, 12, 16, 17, 18, 22, 23, 24) - **Partial: 10** (7 is a documented
-  negative on cross-size) - **Open: 4** (8, 9, 11, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
+- **Done: 10** (1, 6, 11, 12, 16, 17, 18, 22, 23, 24) - **Partial: 9** (7 is a documented
+  negative on cross-size) - **Open: 3** (8, 9, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
 - Since 2026-12-16: PyPI `1.0.1` shipped 3/4 platforms, the hooks workflow
   compiles green, the claims manifest is gated in CI, `xeno-zcomp` round-trips
   bit-exactly in a QEMU boot reproduced in CI, and `xeno-photon` has a reproduce

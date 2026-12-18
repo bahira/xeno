@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XENO - Dimension Access Portal</title>
+<style>
+  :root{--bg:#080c16;--bg2:#0f1626;--card:#121b2f;--fg:#eef3fb;--mut:#9fb0cc;--line:#233252;--accent:#6ea8fe}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+  header{max-width:1180px;margin:0 auto;padding:28px 20px 6px}
+  h1{font-size:1.5rem;margin:0;letter-spacing:-.02em}
+  p.sub{color:var(--mut);margin:6px 0 0;font-size:.92rem}
+  .grid{max-width:1180px;margin:18px auto 40px;padding:0 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(480px,1fr));gap:16px}
+  @media (max-width:560px){.grid{grid-template-columns:1fr}}
+  .pane{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .pane h2{margin:0;padding:10px 14px;font-size:.85rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);border-bottom:1px solid var(--line)}
+  iframe{display:block;width:100%;height:320px;border:0;background:var(--bg2)}
+  footer{max-width:1180px;margin:0 auto 40px;padding:0 20px;color:var(--mut);font-size:.85rem}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<header>
+  <h1>Dimension Access Portal</h1>
+  <p class="sub">Four sandboxed panes over the XENO dimensions: compressed memory, showcases, ecosystem and CI.
+    Zero external runtime dependencies - every pane is a local static file.
+    Back to the <a href="../index.html">hub</a>.</p>
+</header>
+<main class="grid">
+  <section class="pane">
+    <h2>XVM arena telemetry</h2>
+    <iframe src="xvm.html" title="XVM arena telemetry" sandbox="allow-scripts"></iframe>
+  </section>
+  <section class="pane">
+    <h2>Showcases</h2>
+    <iframe src="showcases.html" title="Showcases" sandbox="allow-scripts"></iframe>
+  </section>
+  <section class="pane">
+    <h2>Ecosystem</h2>
+    <iframe src="ecosystem.html" title="Ecosystem status" sandbox="allow-scripts"></iframe>
+  </section>
+  <section class="pane">
+    <h2>CI proof ledger</h2>
+    <iframe src="ci.html" title="CI proof ledger" sandbox="allow-scripts"></iframe>
+  </section>
+</main>
+<footer>Panes are isolated with <code>sandbox="allow-scripts"</code> (no same-origin, no top navigation).
+  Static manifests only - no secrets, no network calls at runtime.</footer>
+</body>
+</html>

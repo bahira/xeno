@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>XVM arena</title>
+<style>
+  body{margin:0;padding:14px;background:#0f1626;color:#eef3fb;font:13px/1.5 Inter,system-ui,sans-serif}
+  h1{font-size:14px;margin:0 0 10px;color:#9fb0cc;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid #233252;border-radius:8px;margin-bottom:8px;background:#121b2f}
+  .k{color:#9fb0cc}
+  .v{font-family:ui-monospace,Consolas,monospace;font-weight:700}
+  .ok{color:#3fb950}
+  .bar{height:10px;border-radius:5px;background:#121b2f;border:1px solid #233252;overflow:hidden;margin:4px 0 12px}
+  .fill{height:100%;width:0.45%;background:#6ea8fe}
+  p{color:#9fb0cc;margin:8px 0}
+  a{color:#6ea8fe;text-decoration:none}
+</style>
+</head>
+<body>
+<h1>XVM arena telemetry (verified gates)</h1>
+<div class="row"><span class="k">virtual arena</span><span class="v">36 MiB</span></div>
+<div class="row"><span class="k">resident window</span><span class="v">2 MiB</span></div>
+<div class="bar" title="2 of 36 MiB resident"><div class="fill"></div></div>
+<div class="row"><span class="k">bit drift</span><span class="v ok">0</span></div>
+<div class="row"><span class="k">CI lazy run (stricter)</span><span class="v">128 MiB virtual in 1 MiB</span></div>
+<div class="row"><span class="k">scaled test</span><span class="v">4.4 GiB in 8 MiB</span></div>
+<p>Residency is a bounded memfd with FIFO eviction; unresident pages are <code>PROT_NONE</code> and fault back through
+  <code>SIGSEGV</code> demand paging. Every CI run asserts the peak and a bit-exact sha256 over
+  read/mmap/stdio/sendfile paths.</p>
+<p><a href="https://github.com/bahira/xeno-osfs" target="_blank" rel="noopener">xeno-osfs</a> ·
+  <a href="../data/ecosystem_status.json" target="_blank" rel="noopener">ecosystem manifest</a></p>
+</body>
+</html>

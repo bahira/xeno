@@ -76,6 +76,11 @@ jobs:
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -mavx2 -mbmi2 -mfma -fopenmp \
               tests/fuzz_xeno.c -I core -o /tmp/fuzz_xeno -lm
           /tmp/fuzz_xeno
+      - name: Fuzz harness (libFuzzer, bounded 60 s)
+        run: |
+          clang -O1 -g -fsanitize=fuzzer,address,undefined -mavx2 -mbmi2 -mfma -DFUZZ_LIBFUZZER \
+              tests/fuzz_xeno.c -I core -o /tmp/fuzz_lf -lm
+          /tmp/fuzz_lf -max_total_time=60 -print_final_stats=1
       - name: Core v7 demo (32 MiB bit-exact)
         run: ./xeno_lib
       - name: XENO-OS v2 (LD_PRELOAD VFS bit-exact, tous conteneurs)

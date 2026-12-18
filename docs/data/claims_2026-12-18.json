@@ -58,6 +58,46 @@
       "command": "./xeno_audio t /tmp/t2_3.wav",
       "output": "/tmp/t2_3.wav : 49196 -> 6751 o (13.72%) | 2 ch 44100 Hz 24-bit | roundtrip OK bit-exact",
       "expected_range": [13.0, 14.5]
+    },
+    {
+      "metric": "xpv4_mmap_ram_superpage_kib",
+      "value": 224.0,
+      "unit": "KiB",
+      "command": "python benchmarks/bench_xpv4_int8_mmap_repro.py",
+      "output": "Disk=86.72 MiB | RAM-SuperPage=224.0 KiB (396.4x smaller) | warm 2-tier=34.282 ms (min 6.849 ms, pages_untouched=99.61%) | mapped-INT8=42.98 ms (reranked=1909/262144) | misses=0",
+      "expected_range": [180, 300]
+    },
+    {
+      "metric": "xpv4_mmap_disk_mib",
+      "value": 86.72,
+      "unit": "MiB",
+      "command": "python benchmarks/bench_xpv4_int8_mmap_repro.py",
+      "output": "Disk=86.72 MiB | RAM-SuperPage=224.0 KiB (396.4x smaller)",
+      "expected_range": [80.0, 95.0]
+    },
+    {
+      "metric": "xpv4_clustered_misses",
+      "value": 0,
+      "unit": "count",
+      "command": "python benchmarks/bench_xpv4_int8_mmap_repro.py",
+      "output": "Clustered: NumPy=880.85 ms | XPv4-auto(2-tier)=12.218 ms (min 5.239 ms) | speedup=72.09x | pruned=99.61% | has_i8=False | misses=0",
+      "expected_range": [0, 0]
+    },
+    {
+      "metric": "xnt_linear_ram_pct",
+      "value": 71.71,
+      "unit": "%",
+      "command": "python benchmarks/bench_xpv4_int8_mmap_repro.py",
+      "output": "shards=2 | packed_layers=4 | linear_ram=8.39 MB -> 6.02 MB (71.71%) | exact_check=PASS | forward_max_err=1.91e-06",
+      "expected_range": [70.0, 74.0]
+    },
+    {
+      "metric": "xnt_forward_max_err",
+      "value": 1.91e-06,
+      "unit": "abs",
+      "command": "python benchmarks/bench_xpv4_int8_mmap_repro.py",
+      "output": "shards=2 | packed_layers=4 | linear_ram=8.39 MB -> 6.02 MB (71.71%) | exact_check=PASS | forward_max_err=1.91e-06",
+      "expected_range": [0.0, 1e-05]
     }
   ]
 }
