@@ -3,7 +3,9 @@ name: integrity
 # Storage/integrity tools added on 2026-12-18 (new Top 10 must-haves):
 # erasure coding (xeno_ec), self-verifying bundles (xeno_bundle), seekable
 # block streams (xeno_stream), Merkle page seals (xeno_seal), preflight quota
-# guard (xeno_guard) + XN27 golden vectors / cross-build determinism gate.
+# guard (xeno_guard), transport split/join (xeno_split), content-defined dedup
+# store (xeno_cdc), store garbage collector (xeno_gc), byte-shuffle pre-filter
+# (xeno_shuffle) + XN27 golden vectors / cross-build determinism gate.
 # No GPU needed; raw logs stay as workflow artifacts.
 
 on:
@@ -33,6 +35,11 @@ jobs:
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_ec.c -o xeno_ec
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_guard.c -o xeno_guard
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_seal.c -o xeno_seal
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_split.c -o xeno_split
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_cdc.c -o xeno_cdc
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_gc.c -o xeno_gc
+          gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
+            -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_shuffle.c -o xeno_shuffle -lm
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream -lm
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
@@ -44,13 +51,17 @@ jobs:
           gcc $SAN tools/xeno_ec.c -o xeno_ec_asan
           gcc $SAN tools/xeno_guard.c -o xeno_guard_asan
           gcc $SAN tools/xeno_seal.c -o xeno_seal_asan
+          gcc $SAN tools/xeno_split.c -o xeno_split_asan
+          gcc $SAN tools/xeno_cdc.c -o xeno_cdc_asan
+          gcc $SAN tools/xeno_gc.c -o xeno_gc_asan
+          gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_shuffle.c -o xeno_shuffle_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
       - name: Run integrity tests
         run: |
           set -e
           mkdir -p logs
-          for t in ec guard bundle stream seal; do
+          for t in ec guard bundle stream seal split cdc gc shuffle; do
             python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
           done
       - name: Same tests under ASAN+UBSAN
@@ -59,7 +70,7 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           set -e
-          for t in ec guard bundle stream seal; do
+          for t in ec guard bundle stream seal split cdc gc shuffle; do
             python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
           done
       - name: Golden vectors + cross-build XN27 determinism (gcc -O0/-O2/-O3, clang)
@@ -71,7 +82,11 @@ jobs:
           done
           ARGS="gcc-O0=./det_gcc_O0 gcc-O2=./det_gcc_O2 gcc-O3=./det_gcc_O3"
           if command -v clang >/dev/null 2>&1; then
-            clang -O2 $FLAGS tests/xeno_det_driver.c -o det_clang_O2 -lm
+            # xeno_core.h includes <omp.h> but only uses pragmas; clang runner has no libomp headers.
+            mkdir -p .ci-ompstub
+            : > .ci-ompstub/omp.h
+            clang -O2 -std=c11 -mavx2 -mbmi2 -mfma -I .ci-ompstub -I core \
+              -Wno-misleading-indentation tests/xeno_det_driver.c -o det_clang_O2 -lm
             ARGS="$ARGS clang-O2=./det_clang_O2"
           else
             echo "clang not installed on runner; gcc-only determinism gate"

@@ -319,7 +319,7 @@ static inline void xeno_dec_m2(const uint8_t *in, size_t n, int32_t *xo, uint8_t
     int32_t qa,qb,qc; memcpy(&qa,in,4); memcpy(&qb,in+4,4); memcpy(&qc,in+8,4); memcpy(&xo[0],in+12,4); memcpy(&xo[1],in+16,4);
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn};
     size_t pos=36; for(int p=0;p<4;p++){ uint32_t sl; memcpy(&sl,in+20+4*p,4); xeno_tans10_decomp(in+pos,pn,ln[p]); pos+=sl; }
-    for(size_t i=2;i<n;i++){ size_t id=i-2; uint32_t zz=(uint32_t)ln[0][id]|((uint32_t)ln[1][id]<<8)|((uint32_t)ln[2][id]<<16)|((uint32_t)ln[3][id]<<24); xo[i]=(int32_t)(((int64_t)qa*xo[i-1]+(int64_t)qb*xo[i-2]+qc+128)>>8)+xeno_unzigzag32(zz); }
+    for(size_t i=2;i<n;i++){ size_t id=i-2; uint32_t zz=(uint32_t)ln[0][id]|((uint32_t)ln[1][id]<<8)|((uint32_t)ln[2][id]<<16)|((uint32_t)ln[3][id]<<24); int32_t base=(int32_t)(((int64_t)qa*xo[i-1]+(int64_t)qb*xo[i-2]+qc+128)>>8); xo[i]=(int32_t)((uint32_t)base+(uint32_t)xeno_unzigzag32(zz)); }
 }
 static inline float xeno_canon_pred(float p) { return (!isfinite(p) || p == 0.0f) ? 0.0f : p; } // deterministic bits for NaN/Inf/-0.0 across loops
 static inline size_t xeno_enc_m5(const float *x, size_t n, uint8_t *out, uint8_t *wk) {
