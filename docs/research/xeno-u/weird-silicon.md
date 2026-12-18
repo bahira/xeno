@@ -23,13 +23,20 @@ Exécuté par `.github/workflows/silicon.yml` (job `pte`).
 ### 04-lazarus-crc : IMPLÉMENTÉ (outil de réparation exacte)
 Résurrection d'un fichier troué : zones à zéro, CRC32 + SHA-256 survivants, jointure GF(2)
 meet-in-the-middle. Notre couche d'intégrité savait seulement vérifier, pas réparer.
-**Implémenté** : `tools/xeno_repair.c` - CRC32 affine sur GF(2), delta par trou via carte
-du suffixe précalculée (32 passes), table de hachage à chaînage des paires gauches, sonde
-des paires droites, vérification CRC complète avant écriture. Test `tests/xeno_repair_test.py`
-(4 trous x 256 candidats = 4.29e9 combinaisons conjointes, le chiffre de leur papier) :
-récupération exacte (`memcmp` contre l'original) + cas négatif (mauvais CRC -> NO SOLUTION,
-rien d'écrit). Job `repair` du workflow, doublé sous ASAN+UBSAN.
+**Implémenté** : `tools/xeno_repair.c` - CRC32 affine sur GF(2), delta par trou = état du
+candidat propagé à travers des **octets nuls** (linéarité du CRC sur le couple état/octet),
+carte précalculée par exponentiation matricielle en O(log n), table de hachage à chaînage des
+paires gauches, sonde des paires droites, vérification CRC complète avant écriture. Test
+`tests/xeno_repair_test.py` (4 trous x 256 candidats = 4.29e9 combinaisons conjointes, le
+chiffre de leur papier) : récupération exacte (`memcmp` contre l'original) + cas négatif
+(mauvais CRC -> NO SOLUTION, rien d'écrit). Job `repair` du workflow, doublé sous ASAN+UBSAN.
 Implementé indépendamment : CRC32 standard zlib (0xEDB88320), pas leur code.
+
+La première version propageait à travers le vrai suffixe du fichier : la CI l'a tuée (1 seul
+hit, faux, puis NO SOLUTION). C'est un piège de linéarité - la différence CRC entre l'original
+et l'endommagé est une fonction linéaire de la différence des octets, et le coefficient d'un
+octet est sa propagation à travers des zéros, pas à travers les octets voisins réels. Vérifié
+par simulation Python avant le patch (5/5 tirages), puis récupération exacte en CI.
 
 ### 03-lop3-net : INSPIRATION (kernels, exige un GPU)
 Réseau compilé en 6 493 `LOP3.LUT` SASS, 0 octet de poids en VRAM, 114.2 KiB de L1 I-cache.
@@ -53,6 +60,33 @@ Lossy par construction, hors du chemin sans perte ; bon cas de démo pour le pla
   bruts sont en artefact. Aucun run local lourd.
 - Les chiffres CI sont consignés dans `docs/VERIFIED.md` (section 8) quand le run est vert.
 
+## Résultats mesurés en CI (18/12/2026)
+
+Run `silicon.yml` 50372276053 (ubuntu-latest, 4 threads), logs en artefact :
+
+- `xeno_repair`, gcc -O3 : 4 trous x 256 candidats, 65 536 paires gauches en table (131 072
+  seaux), 65 536 sondes droites, 1 hit, 1 vérification CRC, **0.634 ms** de recherche, sortie
+  identique à l'original (`memcmp`), CRC32 0xea160b96. Cas négatif : 0 hit, 1.264 ms,
+  `NO SOLUTION`, rien d'écrit.
+- Le même test sous ASAN+UBSAN (-O1) : **2.183 ms**, 0 fuite (la première version fuyait
+  1 083 273 octets en 1017 allocations - trouvé et corrigé).
+- `pte_swap_demo` : vu hybride 64 pages adaptateur + 960 pages base exact, hot-switch
+  **5.82 µs/cycle** (1000 cycles, `mmap(MAP_FIXED)` aller-retour), fichier 0444 identique
+  avant/après, fork avec pages partagées, `ALL PASS: 0 failure(s)`.
+
+Run `silicon-upstream.yml` 50371242241 (leurs démos CPU au commit pinné 063d4e4) :
+
+- 01-silicon-bframe : 1536x512, 32 B-frames, 98 304 MBs, 0 coefficient résiduel, 33 frames
+  (25 952 256 px) décodées en 85.9 ms. `backend=none` : pas de décodeur matériel sur le
+  runner, donc la bit-exactitude entre décodeurs n'est pas reproduite.
+- 02-pte-tuning : 96 MiB BF16, 24 576 pages, SHA-256 du backing file identique avant/après,
+  adaptateurs A/B = 660/722 pages remappées (1.62/1.66 ms), hot-switch in-place 2.0408 ms,
+  0 mismatch vs copie memcpy, 3 processus avec PSS 59 312 / 19 748 / 19 748 kB.
+- 04-lazarus-crc : `Ranks [1, 2, 5, 1] CRC32 8908c7a8 SHA256 True` ; rangs faux -> SHA256
+  False ; wheel entière identique, diff 0 octet.
+- 05-codec-puppet : 450/450 P-frames à zéro résidu, 7.395 kbps P-only, `OVERALL PASS: True` ;
+  NVDEC indisponible (`ok=False`), vérification CPU seule.
+
 ## Limites
 
 - `xeno_repair` vérifie par CRC32 seul avant écriture (2^-32 de faux positif par hit) : le
@@ -60,4 +94,5 @@ Lossy par construction, hors du chemin sans perte ; bon cas de démo pour le pla
 - La démo PTE est Linux x86-64 seulement (MAP_FIXED, /proc/smaps_rollup) ; rien de tout
   ça n'est portable Windows.
 - LOP3 et les techniques H.264 ne sont pas mesurables ici (pas de GPU) : rien n'est affirmé
-  avant le prochain run T4.
+  avant le prochain run T4. La bit-exactitude inter-décodeurs de 01 reste UNVERIFIABLE en CI
+  (pas de NVDEC).
