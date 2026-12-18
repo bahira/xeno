@@ -47,6 +47,7 @@ jobs:
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CURL=OFF \
             -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=OFF -DGGML_NATIVE=OFF \
+            -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF \
             -DCMAKE_CUDA_HOST_COMPILER=$(command -v g++-12)
 
       - name: Compile ggml-cuda (the XPv4 hook) and llama (the BF16 hook)
