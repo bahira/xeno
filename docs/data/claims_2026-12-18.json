@@ -34,6 +34,30 @@
       "command": "python benchmarks/bench_batch_toks.py --batch 1,32,128 --reps 2 --quantize",
       "output": "32 4.17 5.76 184.36",
       "expected_range": [90, 400]
+    },
+    {
+      "metric": "int8_dynamic_ppl_fp32",
+      "value": 62.357,
+      "unit": "PPL",
+      "command": "python benchmarks/bench_int8_quality.py",
+      "output": "perplexity on 110 tokens of prose: fp32 62.357 | int8 405.782 | delta +550.74%",
+      "expected_range": [60.0, 65.0]
+    },
+    {
+      "metric": "int8_dynamic_ppl_int8",
+      "value": 405.782,
+      "unit": "PPL",
+      "command": "python benchmarks/bench_int8_quality.py",
+      "output": "perplexity on 110 tokens of prose: fp32 62.357 | int8 405.782 | delta +550.74%",
+      "expected_range": [380.0, 430.0]
+    },
+    {
+      "metric": "int8_dynamic_top1_agreement",
+      "value": 0.0,
+      "unit": "fraction",
+      "command": "python benchmarks/bench_int8_quality.py",
+      "output": "total top-1 agreement: 0/48 (0.0%)",
+      "expected_range": [0.0, 0.05]
     }
   ]
 }
