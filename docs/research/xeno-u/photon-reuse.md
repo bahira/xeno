@@ -86,6 +86,10 @@ exactement ce que `VALIDATION-EXPERIMENTALE.md` annonce (N=256..8192, top-k 1/10
 - `test_superspear_crosscheck.cjs` (node, checkout superspear local) : **PASS** - parité
   JS/WASM 0.0e+0 ; l'erreur d'approximation des variantes fast (sigmoid 4.3e-2, silu 1.6e-1)
   est rapportée, pas assertée.
+- `experiment_attention.py` (ctypes sur la DLL) : tourne - table par tête/couche : int8
+  ~1e-2 d'erreur relative (cos 0.9995+), int4 0.2-0.5 (cos 0.89-0.98) ; 256/256 chunks ouverts
+  sur ces petites tailles.
+- `experiment_qwen_colab.py`, `experiment_qwen_diagnostic.py` : non exécutables ici (Colab GPU).
 - `test_dream.c`, `test_lorenz.c`, `test_sel.c` : **non reproductibles** - ils incluent
   `/tmp/xpv4_core.h` et appellent `xpv4_build_64/core/free_64/prep_query/ub_dual/read_batch`,
   qui ne sont ni dans le repo ni dans `libxpv4.c/.h` (leur README l'avoue : sources core
