@@ -1,1 +1,91 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>XENO x SuperSpear — Bit-Exact BF16 & 61.6 tok/s Qwen4 on T4</title><style>body{font-family:monospace;background:#090d16;color:#f3f4f6;line-height:1.6;padding:2rem 1rem}.c{max-width:980px;margin:0 auto}header{text-align:center;padding:2.5rem 1.5rem;border:1px solid #1f2937;border-radius:16px;background:#111827;margin-bottom:2rem}h1{font-size:2.1rem;margin-bottom:.7rem}.sub{color:#9ca3af;max-width:700px;margin:0 auto 1.4rem}.cta{display:flex;gap:.8rem;justify-content:center;flex-wrap:wrap}.btn{padding:.65rem 1.2rem;border-radius:8px;text-decoration:none;font-weight:700}.p{background:#38bdf8;color:#030712}.s{background:#1f2937;color:#f3f4f6;border:1px solid #374151}.k{background:#ff5e5b;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1rem;margin-bottom:2rem}.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:1.25rem;margin-bottom:1.5rem}.val{font-size:1.55rem;font-weight:700;color:#10b981}h2{color:#38bdf8;margin-bottom:.8rem}</style></head><body><div class="c"><header><h1>XENO x SuperSpear (v0.9.1)</h1><p class="sub">Bit-exact lossless BF16 weight compression (memcmp == 0), zero-materialization fused GEMV kernels, and verified 61.63 tok/s Qwen4-35B on a single 15GB Tesla T4.</p><div class="cta"><a class="btn p" href="https://github.com/bahira/xeno-2765">GitHub Monorepo</a><a class="btn s" href="https://bahira.github.io/superspear/">SuperSpear Sandbox</a><a class="btn s" href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">Qwen4-35B-A3B-XENO</a><a class="btn k" href="https://ko-fi.com/bahira">Support on Ko-fi</a></div></header><div class="grid"><div class="card"><div class="val">61.63 tok/s</div><div>Qwen4-35B-A3B on T4 (90ms TTFT, 90% eval, 12.6GB VRAM)</div></div><div class="card"><div class="val">66.32%</div><div>Lossless BF16 Storage (113.65 to 75.38 GB, 33/33 exact)</div></div><div class="card"><div class="val">25.31 ms</div><div>GPU v7 Codec Decompress (282,079 B torch==C, ALL PASS)</div></div><div class="card"><div class="val">0.00e+00</div><div>XenoInfLinear max|dy| @ 72.22% RAM (real shard 33)</div></div><div class="card"><div class="val">94.37%</div><div>XN27 Bit-Exact on 2-bit GGUF Slice (-5.63% extra cut)</div></div></div><div class="card"><h2>Enterprise Support & Commercial Licensing</h2><p>• <strong>Inference & Compression Audit (€2,500):</strong> 5-day sprint benchmarking lossless BF16 streaming & fused GEMV/KV kernels on your models.<br>• <strong>Custom SIMD / CUDA / MISRA-C Kernels (€4,500–€9,000):</strong> Bespoke AVX2, AVX-512, NEON, Triton, CUDA, or MISRA-C:2012 kernels with deterministic parity suites.<br>• <strong>Commercial Proprietary Licenses (€3,500–€9,500/yr):</strong> Embed SpearVM, SuperSpear MISRA-C exports, or custom XENO modules in closed-source products.<br><br>Contact: <a href="https://github.com/bahira/xeno-2765/issues" style="color:#38bdf8">GitHub Issues</a> • <a href="https://ko-fi.com/bahira" style="color:#ff5e5b">Ko-fi</a></p></div></div></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XENO - Licensing &amp; Sponsorship</title>
+<style>
+  :root{
+    --bg:#080c16; --bg2:#0f1626; --card:#121b2f; --card-hi:#17233d;
+    --fg:#eef3fb; --mut:#9fb0cc; --line:#233252; --accent:#6ea8fe; --ok:#3fb950;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+    line-height:1.6}
+  main{max-width:860px;margin:0 auto;padding:48px 20px 72px}
+  h1{font-size:2rem;letter-spacing:-.02em;margin:0 0 4px}
+  h2{font-size:1.15rem;margin:36px 0 10px}
+  p{color:var(--mut);margin:8px 0}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .lead{font-size:1.05rem;color:var(--fg)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .card h3{margin:0 0 6px;font-size:1rem}
+  .card p{margin:0;font-size:.92rem}
+  .tag{display:inline-block;font-size:.72rem;font-weight:700;letter-spacing:.06em;
+    text-transform:uppercase;color:var(--ok);border:1px solid var(--ok);
+    border-radius:999px;padding:1px 8px;margin-left:8px;vertical-align:middle}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:.9em}
+  footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--line);color:var(--mut);font-size:.85rem}
+</style>
+</head>
+<body>
+<main>
+  <h1>Licensing &amp; Sponsorship</h1>
+  <p class="lead">XENO is MIT-licensed. Use it, ship it, sell what you build with it -
+    no permission needed. Sponsorship and paid engineering are how the work grows.</p>
+
+  <h2>What is free</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>Code <span class="tag">MIT</span></h3>
+      <p>Every repository under <a href="https://github.com/bahira">bahira/*</a> is MIT:
+        commercial use, modification and redistribution are allowed. Keep the license notice.</p>
+    </div>
+    <div class="card">
+      <h3>Data &amp; numbers</h3>
+      <p>Every benchmark number is published with its command or its source file -
+        reuse them with attribution to this project.</p>
+    </div>
+    <div class="card">
+      <h3>PyPI package</h3>
+      <p><code>pip install xenocodec</code> - free, no account, no telemetry.</p>
+    </div>
+  </div>
+
+  <h2>What you can sponsor or buy</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>Sponsorship</h3>
+      <p>One-off or recurring support on
+        <a href="https://ko-fi.com/bahira">Ko-fi</a>. It funds benchmark hardware
+        time and the next milestones.</p>
+    </div>
+    <div class="card">
+      <h3>Engineering audits</h3>
+      <p>Independent review of your compressed-memory, retrieval or kernel
+        integration - the same rigor as the published audit documents.</p>
+    </div>
+    <div class="card">
+      <h3>Integration &amp; priority fixes</h3>
+      <p>Bringing XENO into your stack (llama.cpp, HF, kernel), or pushing a
+        specific bug or feature first in line.</p>
+    </div>
+  </div>
+
+  <h2>How to start</h2>
+  <p>Open an issue on <a href="https://github.com/bahira/xeno">bahira/xeno</a> describing
+    what you need, or support the project on <a href="https://ko-fi.com/bahira">ko-fi.com/bahira</a>.
+    Nothing here requires a sales call.</p>
+
+  <footer>
+    XENO - MIT License - <a href="https://github.com/bahira/xeno">github.com/bahira/xeno</a>
+    - <a href="https://pypi.org/project/xenocodec/">pypi.org/project/xenocodec</a>
+    - DOI <a href="https://doi.org/10.5281/zenodo.25122211">10.5281/zenodo.25122211</a>
+  </footer>
+</main>
+</body>
+</html>

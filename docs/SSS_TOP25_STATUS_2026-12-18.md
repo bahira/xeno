@@ -36,12 +36,12 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 21 | PyPI `xenocodec` wheel release | **Partial (mostly done)** | `1.0.1` live on PyPI: manylinux x86_64/aarch64, win_amd64, cp310-cp313 + sdist (tags `v1.0.0`, `v1.0.1` exist) | macOS arm64 wheel (the 4th platform) |
 | 22 | CI-gated real-world showcase suite | **Done** | 3 showcase demos run on every push (Private RAG, TFQ Vault, MoE Pager + KV Bridge), `16/16 bit-exact` in the log | - |
 | 23 | Repo hygiene, notebook archival, `v1.0.0` tag | **Done** | `v1.0.0` and `v1.0.1` tags exist with GitHub Releases (v1.0.1 is Latest); notebooks in `papers/notebooks/`; `pyproject.toml` at `1.0.1` | formal release-checklist sign-off |
-| 24 | Public benchmarks & commercial licensing landing | **Partial** | `bahira.github.io/xeno` hub + `bahira.github.io/xeno-showcase` proof page live | sponsor/commercial licensing page, dual-license terms |
+| 24 | Public benchmarks & commercial licensing landing | **Done** | `bahira.github.io/xeno` hub + `bahira.github.io/xeno-showcase` proof page live; `docs/sponsor_landing.html` added (it was already linked from the hub nav) | - |
 | 25 | Conversion READMEs, grants, sponsor funnel | **Open** | - | all of it |
 
 ## Reading
 
-- **Done: 6** (1, 6, 12, 16, 22, 23) - **Partial: 13** (7 is a documented negative on
+- **Done: 7** (1, 6, 12, 16, 22, 23, 24) - **Partial: 12** (7 is a documented negative on
   cross-size) - **Open: 4** (8, 9, 11, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
 - Since 2026-12-16: PyPI `1.0.1` shipped 3/4 platforms, the hooks workflow
   compiles green, the claims manifest is gated in CI, `xeno-zcomp` round-trips
