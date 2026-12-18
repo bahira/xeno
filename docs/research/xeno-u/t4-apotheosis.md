@@ -84,6 +84,27 @@ Deux défauts corrigés : la branche SDPA du pas renvoie un tensor non contigu e
 `.view` plantait (`.reshape` désormais) - c'est pourquoi la similarité graph+SDPA n'a pas
 pu être mesurée ; et le classement final incluait la clé comptable `seconds`.
 
+## Pourquoi les tokens du graph divergent de HF (analyse)
+
+Mesuré ici sur un petit Qwen2 en fp16, une variante à la fois, préfixe commun avec
+`generate()` sur 12 tokens :
+
+| variante du pas | préfixe vs HF |
+|---|---|
+| base (attention manuelle, softmax fp32, RoPE casté fp16) | **12/12** |
+| SDPA à la place de l'attention manuelle | **12/12** |
+| softmax gardé en fp16 | **12/12** |
+
+Conclusion : la **logique** du pas est exacte (RoPE, GQA, cache, positions, softmax) -
+ce n'est pas un bug. En fp32 elle l'est aussi (3.2e-08 vs forward officiel). La
+divergence sur le vrai Qwen vient du **régime numérique fp16** : l'argmax porte sur
+151 936 voies et deux tokens voisins y sont souvent séparés par moins que l'erreur
+d'arrondi fp16 accumulée sur 24 couches ; le premier choix différent entraîne ensuite
+toute la continuation (les textes HF et graph sont chacun cohérents, pas l'un cassé).
+C'est la même limite que les 0/8 d'accord VocabHorizon-vs-BF16 et les ex-aequo exacts
+d'XPv4. Le graph+SDPA (même kernel que HF) est la seule variante susceptible de
+réduire l'écart - mesurée par le prefix-match du notebook.
+
 ## Verdict
 
 À B=1, sur T4 : **graph 3.65x > baseline > boucle manuelle** (réserve fp16) ;
