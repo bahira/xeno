@@ -1,0 +1,58 @@
+name: cortex-upstream
+
+# Re-runs the CPU test suite of jacksonjp0311-gif/cortex-artificial-cognition at a
+# pinned commit (numpy only, no torch, no GPU): first the tests of
+# cortex_lab/gguf_xray.py - the one reusable piece recovered from that repo (the
+# parser used by benchmarks/gguf_to_hf.py) - then the CPU tests of the v65-v67
+# modules (NCPU coprocessor, Symbiote bus/cotrain). Raw logs are kept as an
+# artifact.
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/cortex-upstream.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CORTEX_SHA: 6062f95617f7ff8c88aaee57f41874d6737e1fda
+
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Clone cortex at the pinned commit
+        run: |
+          git clone --filter=blob:none https://github.com/jacksonjp0311-gif/cortex-artificial-cognition.git cortex
+          cd cortex
+          git checkout "$CORTEX_SHA"
+          git log --oneline -1
+
+      - name: Install numpy only (same as upstream CI, no torch)
+        run: pip install --only-binary=:all: numpy
+
+      - name: Recovered tool tests - cortex_lab/gguf_xray.py (offline synthetic GGUF)
+        run: |
+          mkdir -p logs
+          cd cortex
+          python -m unittest discover -s tests -p "test_gguf_xray.py" -v 2>&1 | tee ../logs/gguf_xray.log
+
+      - name: v65-v67 CPU modules - NCPU coprocessor, Symbiote bus, Symbiote cotrain
+        run: |
+          cd cortex
+          python -m unittest discover -s tests -p "test_ncpu_coprocessor.py" -v 2>&1 | tee ../logs/ncpu.log
+          python -m unittest discover -s tests -p "test_symbiote_bus.py" -v 2>&1 | tee ../logs/symbiote_bus.log
+          python -m unittest discover -s tests -p "test_symbiote_cotrain.py" -v 2>&1 | tee ../logs/symbiote_cotrain.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cortex-upstream-logs
+          path: logs/
