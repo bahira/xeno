@@ -43,7 +43,7 @@ jobs:
           cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CURL=OFF \
             -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_SERVER=OFF
+            -DLLAMA_BUILD_SERVER=OFF -DGGML_NATIVE=OFF
 
       - name: Compile ggml-cuda (the XPv4 hook) and llama (the BF16 hook)
         run: |
