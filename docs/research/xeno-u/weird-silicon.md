@@ -26,17 +26,26 @@ meet-in-the-middle. Notre couche d'intégrité savait seulement vérifier, pas r
 **Implémenté** : `tools/xeno_repair.c` - CRC32 affine sur GF(2), delta par trou = état du
 candidat propagé à travers des **octets nuls** (linéarité du CRC sur le couple état/octet),
 carte précalculée par exponentiation matricielle en O(log n), table de hachage à chaînage des
-paires gauches, sonde des paires droites, vérification CRC complète avant écriture. Test
-`tests/xeno_repair_test.py` (4 trous x 256 candidats = 4.29e9 combinaisons conjointes, le
-chiffre de leur papier) : récupération exacte (`memcmp` contre l'original) + cas négatif
-(mauvais CRC -> NO SOLUTION, rien d'écrit). Job `repair` du workflow, doublé sous ASAN+UBSAN.
-Implementé indépendamment : CRC32 standard zlib (0xEDB88320), pas leur code.
+paires gauches, sonde des paires droites, vérification CRC complète + SHA-256 (FIPS 180-4
+intégré, zéro dépendance) avant écriture. Test `tests/xeno_repair_test.py` : récupération
+exacte (`memcmp` contre l'original, 4 trous x 256 candidats = 4.29e9 combinaisons, le chiffre
+de leur papier) + CRC faux (8^4) -> NO SOLUTION + SHA faux avec CRC juste -> les préimages CRC
+sont rejetées + géométrie limite (trou à l'offset 0, trou de 2 octets en fin de fichier,
+longueurs 1/8/3/2). Jobs `repair` du workflow, doublé sous ASAN+UBSAN. Implémenté
+indépendamment : CRC32 standard zlib (0xEDB88320), pas leur code.
 
-La première version propageait à travers le vrai suffixe du fichier : la CI l'a tuée (1 seul
-hit, faux, puis NO SOLUTION). C'est un piège de linéarité - la différence CRC entre l'original
-et l'endommagé est une fonction linéaire de la différence des octets, et le coefficient d'un
-octet est sa propagation à travers des zéros, pas à travers les octets voisins réels. Vérifié
-par simulation Python avant le patch (5/5 tirages), puis récupération exacte en CI.
+Deux pièges trouvés par la CI et corrigés :
+
+1. La première version propageait à travers le vrai suffixe du fichier : la CI l'a tuée (1
+   seul hit, faux, puis NO SOLUTION). C'est un piège de linéarité - la différence CRC entre
+   l'original et l'endommagé est une fonction linéaire de la différence des octets, et le
+   coefficient d'un octet est sa propagation à travers des **zéros**, pas à travers les octets
+   voisins réels. Vérifié par simulation Python avant le patch (5/5 tirages).
+2. À 2^32 combinaisons pour un CRC 32 bits, une cible a ~1 préimage en moyenne (~63 % de
+   chance d'une seconde préimage) : le test positif a d'abord reçu une **fausse** préimage qui
+   passait le CRC. D'où `--sha256` (optionnel, requis pour du sérieux) qui continue la
+   recherche jusqu'à une combinaison qui matche aussi le digest ; sans lui, un match CRC est
+   un candidat, pas une reconstruction.
 
 ### 03-lop3-net : INSPIRATION (kernels, exige un GPU)
 Réseau compilé en 6 493 `LOP3.LUT` SASS, 0 octet de poids en VRAM, 114.2 KiB de L1 I-cache.
@@ -62,17 +71,21 @@ Lossy par construction, hors du chemin sans perte ; bon cas de démo pour le pla
 
 ## Résultats mesurés en CI (18/12/2026)
 
-Run `silicon.yml` 50372276053 (ubuntu-latest, 4 threads), logs en artefact :
+Run `silicon.yml` 50373860521 (ubuntu-latest, 4 threads), logs en artefact :
 
 - `xeno_repair`, gcc -O3 : 4 trous x 256 candidats, 65 536 paires gauches en table (131 072
-  seaux), 65 536 sondes droites, 1 hit, 1 vérification CRC, **0.634 ms** de recherche, sortie
-  identique à l'original (`memcmp`), CRC32 0xea160b96. Cas négatif : 0 hit, 1.264 ms,
-  `NO SOLUTION`, rien d'écrit.
-- Le même test sous ASAN+UBSAN (-O1) : **2.183 ms**, 0 fuite (la première version fuyait
-  1 083 273 octets en 1017 allocations - trouvé et corrigé).
+  seaux), 65 536 sondes droites, **1.235 ms** de recherche (2 ms au total), 1 hit, 1 match
+  CRC, 1 hash SHA-256, sortie identique à l'original (`memcmp`), crc32 0xf107619d.
+- SHA faux + CRC juste : 2 préimages CRC trouvées (la fausse et la vraie), les 2 rejetées
+  par SHA-256, `NO SOLUTION`, rien d'écrit, 1.331 ms.
+- CRC faux (8^4 = 4096 combinaisons) : 0 hit, 0.003 ms, `NO SOLUTION`, rien d'écrit.
+- Géométrie limite `[0,+1) [500,+8) [777,+3) [1022,+2)` (trou à l'offset 0, 2 octets à la
+  fin, 1.02e6 combinaisons) : exact en **0.019 ms**.
+- Le tout sous ASAN+UBSAN (-O1) : 2.418 / 5.629 / 0.374 ms, **0 fuite** (la première version
+  fuyait 1 083 273 octets en 1017 allocations - trouvé et corrigé).
 - `pte_swap_demo` : vu hybride 64 pages adaptateur + 960 pages base exact, hot-switch
-  **5.82 µs/cycle** (1000 cycles, `mmap(MAP_FIXED)` aller-retour), fichier 0444 identique
-  avant/après, fork avec pages partagées, `ALL PASS: 0 failure(s)`.
+  **5.82-7.06 µs/cycle** (1000 cycles, `mmap(MAP_FIXED)` aller-retour, 2 runs), fichier 0444
+  identique avant/après, fork avec pages partagées, `ALL PASS: 0 failure(s)`.
 
 Run `silicon-upstream.yml` 50371242241 (leurs démos CPU au commit pinné 063d4e4) :
 
@@ -89,8 +102,9 @@ Run `silicon-upstream.yml` 50371242241 (leurs démos CPU au commit pinné 063d4e
 
 ## Limites
 
-- `xeno_repair` vérifie par CRC32 seul avant écriture (2^-32 de faux positif par hit) : le
-  test fait ensuite un `memcmp` complet, et un appelant doit comparer le SHA-256 de sortie.
+- `xeno_repair` : CRC32 seul ambigu à 2^32 combinaisons (~1 préimage par cible) - passer
+  `--sha256` pour la reconstruction exacte ; le format candidat est ligne par ligne (0x0A/0x0D
+  impossibles dans un candidat).
 - La démo PTE est Linux x86-64 seulement (MAP_FIXED, /proc/smaps_rollup) ; rien de tout
   ça n'est portable Windows.
 - LOP3 et les techniques H.264 ne sont pas mesurables ici (pas de GPU) : rien n'est affirmé
