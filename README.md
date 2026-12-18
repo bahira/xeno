@@ -83,7 +83,12 @@ attach_xnt_model(model, shard_paths, hot_modules=("lm_head", "embed_tokens"), ex
 bash bench_repro.sh                                    # 3 XPv4 pruning benches + Python codec check
 python benchmarks/bench_xpv4_int8_mmap_repro.py        # INT8 pre-filter + 1M/2M XPv4Mmap verification
 python -m pytest tests/ xeno_py/tests -q               # 62 root + 9 xeno_py tests
+python tests/test_bench_regression.py                  # every archived claim in docs/data/claims_*.json
 ```
+
+Every headline number must trace to a committed JSON/log in [`docs/data/`](docs/data/README.md):
+a `claims_*.json` manifest carries the metric, the value, the exact command and its raw
+output, plus a regression range checked by `tests/test_bench_regression.py` in CI.
 
 > **Note on `bench_repro.sh`:** It compiles and runs three XPv4 pruning benchmarks and one Python codec round-trip test without downloading the 33-shard `Qwen4-35B-A3B` checkpoint. To audit all Hugging Face shards sequentially with ~3 GB peak disk, run `python scripts/verify_all_shards.py` against [`ichibanm/Qwen4-35B-A3B-XENO`](https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO).
 

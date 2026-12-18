@@ -65,6 +65,8 @@ jobs:
           PY
           ./xeno_audio t /tmp/t1_2.wav
           ./xeno_audio t /tmp/t2_3.wav
+      - name: Claims manifest (SSS-D3: archived numbers self-describing and in range)
+        run: python3 tests/test_bench_regression.py
       - name: Core v7 demo (32 MiB bit-exact)
         run: ./xeno_lib
       - name: XENO-OS v2 (LD_PRELOAD VFS bit-exact, tous conteneurs)

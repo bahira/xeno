@@ -1,0 +1,39 @@
+{
+  "date": "2026-12-18",
+  "machine": "Intel Core i7-7660U, 4 vCPU, Windows (PowerShell)",
+  "commit": "b8b062a",
+  "entries": [
+    {
+      "metric": "cli_text_ratio_readme",
+      "value": 2.37,
+      "unit": "x",
+      "command": "bin/xeno.exe t README.md",
+      "output": "aller-retour : OK bit-exact | dec 3.9 MiB/s | ratio 2.37x",
+      "expected_range": [2.0, 2.8]
+    },
+    {
+      "metric": "cli_text_ratio_license",
+      "value": 1.65,
+      "unit": "x",
+      "command": "bin/xeno.exe t LICENSE",
+      "output": "aller-retour : OK bit-exact | dec 4.9 MiB/s | ratio 1.65x",
+      "expected_range": [1.4, 1.9]
+    },
+    {
+      "metric": "batch_toks_int8_b128_aggregate",
+      "value": 1298.14,
+      "unit": "tok/s",
+      "command": "python benchmarks/bench_batch_toks.py --batch 1,32,128 --reps 2 --quantize",
+      "output": "128 2.37 10.14 1298.14",
+      "expected_range": [600, 2600]
+    },
+    {
+      "metric": "batch_toks_int8_b32_aggregate",
+      "value": 184.36,
+      "unit": "tok/s",
+      "command": "python benchmarks/bench_batch_toks.py --batch 1,32,128 --reps 2 --quantize",
+      "output": "32 4.17 5.76 184.36",
+      "expected_range": [90, 400]
+    }
+  ]
+}
