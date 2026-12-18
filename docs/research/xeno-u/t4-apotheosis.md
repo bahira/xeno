@@ -53,6 +53,37 @@ multiplicateur total le plus fiable (12.9x, 15.67x, 15.56x sur trois runs).
 - Le classement final inclut deux clés parasites (`seconds`, `best_speedup_vs_generate`)
   parce que le dict de section est classé avec le reste - sans effet sur les mesures.
 
+## Run v2 (18/12) - batch étendu à 256 et graph stable
+
+| config | tok/s | vs baseline |
+|---|---:|---:|
+| `generate` HF (SDPA) | 20.37 (baseline instable) | 1.00x |
+| `generate` HF (eager) | 17.80 | SDPA = 1.14x |
+| boucle manuelle (sync) | 28.18 | 1.38x |
+| boucle manuelle (async) | 35.06 | 1.72x |
+| **CUDA graph (boucle maison)** | **129.12** | **~6.3x** (et 124.5-129.7 sur tous les runs) |
+
+Batch (le multiplicateur total) :
+
+| B | tok/s total | par séquence |
+|---:|---:|---:|
+| 1 | 35.66 | 35.66 |
+| 8 | 269.89 | 33.74 |
+| 16 | 555.40 | 34.71 |
+| 32 | 1059.33 | 33.10 |
+| 64 | 1905.95 | 29.78 |
+| 128 | 3905.08 | 30.51 |
+| **256** | **5580.14** | 21.80 |
+
+**156.5x à B=256** - le meilleur débit jamais enregistré, de loin. Le par-séquence reste
+à ~30-35 jusqu'à B=128 puis baisse à B=256.
+
+Self-speculation : 45.96 vs 32.19-35.23 = **1.43x**, exacte, acceptance 0.2.
+
+Deux défauts corrigés : la branche SDPA du pas renvoie un tensor non contigu et
+`.view` plantait (`.reshape` désormais) - c'est pourquoi la similarité graph+SDPA n'a pas
+pu être mesurée ; et le classement final incluait la clé comptable `seconds`.
+
 ## Verdict
 
 À B=1, sur T4 : **graph 3.65x > baseline > boucle manuelle** (réserve fp16) ;
