@@ -74,6 +74,21 @@ Verdict : le 35B tourne sur une T4 nue à **15.87 tok/s** au meilleur split (8 c
 d'experts en RAM), 4.5x mieux que le split par défaut 41. Loin des 38.46 tok/s du run
 High-RAM tout-GPU, mais réel et sans High-RAM. Le prefill suit la même tendance (84.17).
 
+## Run 3 (18/12) - tous les leviers de la partie I PASS
+
+Source : `xeno_t4_champion (2).ipynb`, `bahira/xeno` à `48b58c8`.
+
+- **Latence B=1 (enfin PASS après le cast fp16 du RoPE)** : `generate` SDPA 33.15 |
+  eager 27.78 (1.19x) | manuel sync 31.95 (0.96x) | manuel async 11.83 | **graph 129.85
+  tok/s = 3.92x** | replay pur 125.85. Le graph est à 124.5-129.9 sur **sept runs** -
+  notre chiffre le plus stable.
+- Batch : 33.89 / 130.13 / 223.76 / **529.31 tok/s à B=16 (15.62x)**.
+- Self-spec : 33.28 vs 33.52 = 1.01x, exact, acceptance 0.2 (bruit - pas un gain fiable).
+- Hölder / Top7 / VocabHorizon : PASS. Pinned H2D : 2.56x. KV exact : PASS.
+- XenoInfLinear au batch sur 2 vCPU : 0.29x / 0.34x / 0.54x - perd partout.
+- Partie II : gate franchi avec avertissement (12.7 GB < 28), non relancée (Qwen4 déjà
+  mesuré à 15.87 tok/s au run précédent).
+
 ## Notes de fiabilité
 
 - La contradiction SDPA/eager s'aggrave : 1.24x (run du 17/12 matin) -> **0.49x** (ce run).
