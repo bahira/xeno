@@ -50,6 +50,29 @@ Haswell) : les valeurs de latence ne sont pas comparables, l'exactitude (argmax,
 - Les deux chiffres du README de photon (0.555 ms, 31.93x) ne sont pas reproductibles ici
   (8 cœurs Haswell dans le papier).
 
+## Reproduction en CI GitHub (18/12, la seule qui fait foi désormais)
+
+Décision : plus aucun run lourd en local (machine low-end) - tout passe par
+`.github/workflows/reproduce.yml` dans `bahira/xeno-photon`, qui compile et exécute tous les
+programmes portables et tests sur un runner `ubuntu-latest` propre (sans GPU), assert
+l'oracle et la borne, et publie les logs bruts en artefact `reproduce-logs`.
+
+Run `50366477355` (4 threads) :
+- `xp_v3` : 0/20000 violations ; **10.6x -> 31.8x -> 99.6x -> 313.3x -> 329.7x** (16K -> 1M),
+  arg exact partout, cos 0.99997-0.99999 ; 256K diffus tout ouvert (cos 1.0000), force 6.0 : 16.3x.
+- `xp_v4` : **15.8x -> 40.8x -> 112.6x -> 341.1x -> 371.1x**, cas aiguille forte **408.6x** ;
+  batch **14 977.8 q/s (B=8)** et **17 997.1 q/s (B=16)**, hits 8/8 et 16/16, index 146.2 MiB
+  contre 512 MiB FP32 ; **VmHWM 889.9 MiB** (le log 8 cœurs de l'auteur : 889.7) ;
+  PHOTON RecG perd l'aiguille (cos 0.1848) là où XPv4 exact tient 0.99999.
+- `xp_uc2` : Recall@1/10/50 = 100 %, Top-1 **831x** (49 983 QPS), Top-10 287.7x, Top-50 29.3x.
+- `test_vecdb_oracle` 0/108, `test_spin_chain` PASS, `x_sharp_p` fenêtre = complet à 9.9e-14,
+  `test_libxpv4` PASS, `test_preconditioning` INT8 0.009-0.039 vs 0.089-0.111 brut.
+- Non reproductibles : `test_dream/lorenz/sel` (`/tmp/xpv4_core.h` absent du repo).
+
+Les chiffres CI dépassent ceux de leur log 8 cœurs à 1M (329.7x vs 270.2x en v3, 371.1x vs
+283.5x en v4) et concordent là où c'est comparable directement (mémoire crête). Les sections
+locales ci-dessous restent comme historique ; la CI est la référence.
+
 ## Reproduction complète du 18/12 (runs réels sur cette machine, 2 threads)
 
 Même machine, `OMP_NUM_THREADS=2`, binaires MinGW compilés depuis `code/`.
