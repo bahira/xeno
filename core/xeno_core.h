@@ -238,7 +238,7 @@ static inline size_t xeno_tans10_comp(const uint8_t *in, size_t N, uint8_t *out,
     int32_t dNb[256]={0}, dFS[256]={0}; for(int s=0;s<256;s++){ uint32_t f=norm[s]; if(!f)continue; int m=10-(xeno_bitlen32(f)-1); dNb[s]=(m<<16)-(int)(f<<m); dFS[s]=(int)ss[s]-(int)f; }
     out[0]=0x01; out[1]=(uint8_t)(ns-1); size_t hp=2;
     for(int s=0;s<256;s++) if(norm[s]){ out[hp++]=(uint8_t)s; out[hp++]=(uint8_t)(norm[s]&0xFF); out[hp++]=(uint8_t)(norm[s]>>8); }
-    uint16_t *hdrs=(uint16_t*)(out+hp); uint32_t *lens=(uint32_t*)(out+hp+16); uint8_t *so=out+hp+48;
+    uint8_t *so=out+hp+48;
     size_t ln=N/8, ts_o=0;
     for(int l=0;l<8;l++){
         uint32_t st=L; uint64_t bb=0; int bc=0; uint32_t rp=0;
@@ -250,7 +250,8 @@ static inline size_t xeno_tans10_comp(const uint8_t *in, size_t N, uint8_t *out,
         }
         uint32_t ibp=0, sl=0; if(bc>0){ so[ts_o+sl++]=(uint8_t)((bb<<(8-bc))&0xFF); ibp=(uint32_t)(8-bc); }
         for(int32_t k=(int32_t)rp-1;k>=0;k--) so[ts_o+sl++]=scratch[k];
-        hdrs[l]=(uint16_t)(((st-L)&0x3FF)|((ibp&7u)<<11)); lens[l]=sl; ts_o+=sl;
+        uint16_t hv=(uint16_t)(((st-L)&0x3FF)|((ibp&7u)<<11)); uint32_t lv=sl;
+        memcpy(out+hp+2*l,&hv,2); memcpy(out+hp+16+4*l,&lv,4); /* hp arbitrary: memcpy avoids misaligned stores */ ts_o+=sl;
     }
     return hp+48+ts_o;
 }
@@ -273,17 +274,20 @@ static inline void xeno_tans10_decomp(const uint8_t *in, size_t N, uint8_t *out)
     uint8_t ts[1024]; uint32_t p=0; for(int s=0;s<256;s++) for(uint16_t k=0;k<norm[s];k++){ ts[p]=(uint8_t)s; p=(p+SP)&1023; }
     uint32_t nsub[256], tbl[1024]; for(int s=0;s<256;s++) nsub[s]=norm[s];
     for(uint32_t i=0;i<L;i++){ uint8_t s=ts[i]; uint32_t sub=nsub[s]++; uint32_t nb=10-(xeno_bitlen32(sub)-1); tbl[i]=(((sub<<nb)-L)<<20)|(nb<<16)|s; }
-    const uint16_t *hdrs=(const uint16_t*)(in+pos); const uint32_t *lens=(const uint32_t*)(in+pos+16);
+    uint16_t hdrs[8]; uint32_t lens[8];
+    for(int l=0;l<8;l++){ memcpy(&hdrs[l],in+pos+2*l,2); memcpy(&lens[l],in+pos+16+4*l,4); }
     const uint8_t *cur=in+pos+48, *ptrs[8]; uint32_t st[8], bp[8];
     for(int l=0;l<8;l++){ ptrs[l]=cur; cur+=lens[l]; st[l]=hdrs[l]&0x3FF; bp[l]=(hdrs[l]>>11)&7; }
     size_t ln=N/8, step=0;
     while(step+5<=ln){
-        uint64_t w0=*(const uint64_t*)ptrs[0],w1=*(const uint64_t*)ptrs[1],w2=*(const uint64_t*)ptrs[2],w3=*(const uint64_t*)ptrs[3];
-        uint64_t w4=*(const uint64_t*)ptrs[4],w5=*(const uint64_t*)ptrs[5],w6=*(const uint64_t*)ptrs[6],w7=*(const uint64_t*)ptrs[7];
+        uint64_t w0,w1,w2,w3,w4,w5,w6,w7;
+        memcpy(&w0,ptrs[0],8); memcpy(&w1,ptrs[1],8); memcpy(&w2,ptrs[2],8); memcpy(&w3,ptrs[3],8);
+        memcpy(&w4,ptrs[4],8); memcpy(&w5,ptrs[5],8); memcpy(&w6,ptrs[6],8); memcpy(&w7,ptrs[7],8);
         for(int k=0;k<5;k++){
             uint32_t e0=tbl[st[0]],e1=tbl[st[1]],e2=tbl[st[2]],e3=tbl[st[3]],e4=tbl[st[4]],e5=tbl[st[5]],e6=tbl[st[6]],e7=tbl[st[7]];
-            *(uint64_t*)(out+(step+k)*8)=((uint64_t)(uint8_t)e0)|((uint64_t)(uint8_t)e1<<8)|((uint64_t)(uint8_t)e2<<16)|((uint64_t)(uint8_t)e3<<24)|
+            uint64_t pk=((uint64_t)(uint8_t)e0)|((uint64_t)(uint8_t)e1<<8)|((uint64_t)(uint8_t)e2<<16)|((uint64_t)(uint8_t)e3<<24)|
                 ((uint64_t)(uint8_t)e4<<32)|((uint64_t)(uint8_t)e5<<40)|((uint64_t)(uint8_t)e6<<48)|((uint64_t)(uint8_t)e7<<56);
+            memcpy(out+(step+k)*8,&pk,8);
             uint32_t n0=(e0>>16)&0xF,n1=(e1>>16)&0xF,n2=(e2>>16)&0xF,n3=(e3>>16)&0xF,n4=(e4>>16)&0xF,n5=(e5>>16)&0xF,n6=(e6>>16)&0xF,n7=(e7>>16)&0xF;
             st[0]=(e0>>20)+(uint32_t)_bzhi_u64(w0>>bp[0],n0); bp[0]+=n0; st[1]=(e1>>20)+(uint32_t)_bzhi_u64(w1>>bp[1],n1); bp[1]+=n1;
             st[2]=(e2>>20)+(uint32_t)_bzhi_u64(w2>>bp[2],n2); bp[2]+=n2; st[3]=(e3>>20)+(uint32_t)_bzhi_u64(w3>>bp[3],n3); bp[3]+=n3;
@@ -292,8 +296,8 @@ static inline void xeno_tans10_decomp(const uint8_t *in, size_t N, uint8_t *out)
         }
         for(int l=0;l<8;l++){ ptrs[l]+=(bp[l]>>3); bp[l]&=7; } step+=5;
     }
-    if(step<ln){ uint64_t ws[8]; for(int l=0;l<8;l++) ws[l]=*(const uint64_t*)ptrs[l];
-        while(step<ln){ uint64_t pk=0; for(int l=0;l<8;l++){ uint32_t e=tbl[st[l]]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(ws[l]>>bp[l],nb); bp[l]+=nb; } *(uint64_t*)(out+step*8)=pk; step++; }
+    if(step<ln){ uint64_t ws[8]; for(int l=0;l<8;l++) memcpy(&ws[l],ptrs[l],8);
+        while(step<ln){ uint64_t pk=0; for(int l=0;l<8;l++){ uint32_t e=tbl[st[l]]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(ws[l]>>bp[l],nb); bp[l]+=nb; } memcpy(out+step*8,&pk,8); step++; }
     }
 }
 
@@ -308,13 +312,13 @@ static inline size_t xeno_enc_m2(const int32_t *x, size_t n, uint8_t *out, uint8
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn}, *sc=wk+4*pn;
     for(size_t i=2;i<n;i++){ int64_t p=((int64_t)qa*x[i-1]+(int64_t)qb*x[i-2]+qc+128)>>8; uint32_t zz=xeno_zigzag32((int32_t)(x[i]-p)); size_t id=i-2; ln[0][id]=zz&0xFF; ln[1][id]=(zz>>8)&0xFF; ln[2][id]=(zz>>16)&0xFF; ln[3][id]=(zz>>24)&0xFF; }
     for(size_t id=rn;id<pn;id++) for(int p=0;p<4;p++) ln[p][id]=0;
-    uint32_t *psz=(uint32_t*)(out+20); size_t pos=36; for(int p=0;p<4;p++){ size_t s=xeno_tans10_comp(ln[p],pn,out+pos,sc); psz[p]=(uint32_t)s; pos+=s; }
+    size_t pos=36; for(int p=0;p<4;p++){ size_t s=xeno_tans10_comp(ln[p],pn,out+pos,sc); uint32_t sl=(uint32_t)s; memcpy(out+20+4*p,&sl,4); pos+=s; }
     memset(out+pos,0,16); return pos;
 }
 static inline void xeno_dec_m2(const uint8_t *in, size_t n, int32_t *xo, uint8_t *wk) {
     int32_t qa,qb,qc; memcpy(&qa,in,4); memcpy(&qb,in+4,4); memcpy(&qc,in+8,4); memcpy(&xo[0],in+12,4); memcpy(&xo[1],in+16,4);
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn};
-    const uint32_t *psz=(const uint32_t*)(in+20); size_t pos=36; for(int p=0;p<4;p++){ xeno_tans10_decomp(in+pos,pn,ln[p]); pos+=psz[p]; }
+    size_t pos=36; for(int p=0;p<4;p++){ uint32_t sl; memcpy(&sl,in+20+4*p,4); xeno_tans10_decomp(in+pos,pn,ln[p]); pos+=sl; }
     for(size_t i=2;i<n;i++){ size_t id=i-2; uint32_t zz=(uint32_t)ln[0][id]|((uint32_t)ln[1][id]<<8)|((uint32_t)ln[2][id]<<16)|((uint32_t)ln[3][id]<<24); xo[i]=(int32_t)(((int64_t)qa*xo[i-1]+(int64_t)qb*xo[i-2]+qc+128)>>8)+xeno_unzigzag32(zz); }
 }
 static inline float xeno_canon_pred(float p) { return (!isfinite(p) || p == 0.0f) ? 0.0f : p; } // deterministic bits for NaN/Inf/-0.0 across loops
@@ -328,13 +332,13 @@ static inline size_t xeno_enc_m5(const float *x, size_t n, uint8_t *out, uint8_t
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn}, *sc=wk+4*pn;
     for(size_t i=2;i<n;i++){ float pred=xeno_canon_pred(fmaf(a,x[i-1],fmaf(b,x[i-2],c))); uint32_t zz=xeno_zigzag32((int32_t)((uint32_t)xeno_phi_f32(xeno_f32_to_u32(x[i]))-(uint32_t)xeno_phi_f32(xeno_f32_to_u32(pred)))); size_t id=i-2; ln[0][id]=zz&0xFF; ln[1][id]=(zz>>8)&0xFF; ln[2][id]=(zz>>16)&0xFF; ln[3][id]=(zz>>24)&0xFF; }
     for(size_t id=rn;id<pn;id++) for(int p=0;p<4;p++) ln[p][id]=0;
-    uint32_t *psz=(uint32_t*)(out+20); size_t pos=36; for(int p=0;p<4;p++){ size_t s=xeno_tans10_comp(ln[p],pn,out+pos,sc); psz[p]=(uint32_t)s; pos+=s; }
+    size_t pos=36; for(int p=0;p<4;p++){ size_t s=xeno_tans10_comp(ln[p],pn,out+pos,sc); uint32_t sl=(uint32_t)s; memcpy(out+20+4*p,&sl,4); pos+=s; }
     memset(out+pos,0,16); return pos;
 }
 static inline void xeno_dec_m5(const uint8_t *in, size_t n, float *xo, uint8_t *wk) {
     float a,b,c; memcpy(&a,in,4); memcpy(&b,in+4,4); memcpy(&c,in+8,4); memcpy(&xo[0],in+12,4); memcpy(&xo[1],in+16,4);
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn};
-    const uint32_t *psz=(const uint32_t*)(in+20); size_t pos=36; for(int p=0;p<4;p++){ xeno_tans10_decomp(in+pos,pn,ln[p]); pos+=psz[p]; }
+    size_t pos=36; for(int p=0;p<4;p++){ uint32_t sl; memcpy(&sl,in+20+4*p,4); xeno_tans10_decomp(in+pos,pn,ln[p]); pos+=sl; }
     for(size_t i=2;i<n;i++){ float pred=xeno_canon_pred(fmaf(a,xo[i-1],fmaf(b,xo[i-2],c))); size_t id=i-2; uint32_t zz=(uint32_t)ln[0][id]|((uint32_t)ln[1][id]<<8)|((uint32_t)ln[2][id]<<16)|((uint32_t)ln[3][id]<<24); xo[i]=xeno_u32_to_f32(xeno_inv_phi_f32((int32_t)((uint32_t)xeno_phi_f32(xeno_f32_to_u32(pred))+(uint32_t)xeno_unzigzag32(zz)))); }
 }
 static inline uint32_t xeno_detect_w(const uint8_t *img, size_t N) {
@@ -347,12 +351,12 @@ static inline size_t xeno_enc_m3(const uint8_t *img, uint32_t W, uint32_t H, uin
     size_t np=(size_t)W*H, pn=(np+7)&~7ULL; uint8_t *ch[3]={wk,wk+pn,wk+2*pn}, *res[3]={wk+3*pn,wk+4*pn,wk+5*pn}, *sc=wk+6*pn;
     for(size_t i=0;i<np;i++){ uint8_t R=img[3*i],G=img[3*i+1],B=img[3*i+2]; ch[0][i]=G; ch[1][i]=(uint8_t)(R-G); ch[2][i]=(uint8_t)(B-G); }
     for(int c=0;c<3;c++){ const uint8_t *p=ch[c]; uint8_t *r=res[c]; for(uint32_t y=0;y<H;y++) for(uint32_t x=0;x<W;x++){ uint8_t a=x>0?p[y*W+x-1]:0,b=y>0?p[(y-1)*W+x]:0,d=(x>0&&y>0)?p[(y-1)*W+x-1]:0; uint8_t pd=(d>=(a>b?a:b))?(a<b?a:b):((d<=(a<b?a:b))?(a>b?a:b):(uint8_t)((int)a+(int)b-(int)d)); r[y*W+x]=(uint8_t)(p[y*W+x]-pd); } for(size_t idx=np;idx<pn;idx++) r[idx]=0; }
-    memcpy(out,&W,4); memcpy(out+4,&H,4); uint32_t *csz=(uint32_t*)(out+8); size_t pos=20; for(int c=0;c<3;c++){ size_t s=xeno_tans10_comp(res[c],pn,out+pos,sc); csz[c]=(uint32_t)s; pos+=s; } memset(out+pos,0,16); return pos;
+    memcpy(out,&W,4); memcpy(out+4,&H,4); size_t pos=20; for(int c=0;c<3;c++){ size_t s=xeno_tans10_comp(res[c],pn,out+pos,sc); uint32_t sl=(uint32_t)s; memcpy(out+8+4*c,&sl,4); pos+=s; } memset(out+pos,0,16); return pos;
 }
 static inline void xeno_dec_m3(const uint8_t *in, uint8_t *img, uint8_t *wk) {
     uint32_t W,H; memcpy(&W,in,4); memcpy(&H,in+4,4); size_t np=(size_t)W*H, pn=(np+7)&~7ULL;
-    uint8_t *ch[3]={wk,wk+pn,wk+2*pn}, *res[3]={wk+3*pn,wk+4*pn,wk+5*pn}; const uint32_t *csz=(const uint32_t*)(in+8); size_t pos=20;
-    for(int c=0;c<3;c++){ xeno_tans10_decomp(in+pos,pn,res[c]); pos+=csz[c]; uint8_t *p=ch[c]; const uint8_t *r=res[c]; for(uint32_t y=0;y<H;y++) for(uint32_t x=0;x<W;x++){ uint8_t a=x>0?p[y*W+x-1]:0,b=y>0?p[(y-1)*W+x]:0,d=(x>0&&y>0)?p[(y-1)*W+x-1]:0; uint8_t pd=(d>=(a>b?a:b))?(a<b?a:b):((d<=(a<b?a:b))?(a>b?a:b):(uint8_t)((int)a+(int)b-(int)d)); p[y*W+x]=(uint8_t)(pd+r[y*W+x]); } }
+    uint8_t *ch[3]={wk,wk+pn,wk+2*pn}, *res[3]={wk+3*pn,wk+4*pn,wk+5*pn}; size_t pos=20;
+    for(int c=0;c<3;c++){ uint32_t cl; memcpy(&cl,in+8+4*c,4); xeno_tans10_decomp(in+pos,pn,res[c]); pos+=cl; uint8_t *p=ch[c]; const uint8_t *r=res[c]; for(uint32_t y=0;y<H;y++) for(uint32_t x=0;x<W;x++){ uint8_t a=x>0?p[y*W+x-1]:0,b=y>0?p[(y-1)*W+x]:0,d=(x>0&&y>0)?p[(y-1)*W+x-1]:0; uint8_t pd=(d>=(a>b?a:b))?(a<b?a:b):((d<=(a<b?a:b))?(a>b?a:b):(uint8_t)((int)a+(int)b-(int)d)); p[y*W+x]=(uint8_t)(pd+r[y*W+x]); } }
     for(size_t i=0;i<np;i++){ uint8_t G=ch[0][i]; img[3*i]=(uint8_t)(G+ch[1][i]); img[3*i+1]=G; img[3*i+2]=(uint8_t)(G+ch[2][i]); }
 }
 static inline size_t xeno_compress_auto(const uint8_t *in, size_t N, uint8_t *out, uint8_t *mode_used) {
