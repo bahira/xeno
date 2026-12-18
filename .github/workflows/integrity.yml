@@ -14,6 +14,7 @@ on:
     paths:
       - 'tools/xeno_*.c'
       - 'tests/xeno_*_test.py'
+      - 'tests/xeno_dec_hostile_test.c'
       - 'tests/xeno_det_driver.c'
       - 'tests/xeno_golden_vectors.json'
       - 'tests/sha256mini.h'
@@ -44,6 +45,8 @@ jobs:
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream -lm
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle -lm
+          gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
+            -mavx2 -mbmi2 -mfma -fopenmp -I core tests/xeno_dec_hostile_test.c -o xeno_dec_hostile -lm
       - name: Build under ASAN+UBSAN
         run: |
           set -e
@@ -59,6 +62,8 @@ jobs:
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core -Wno-misleading-indentation \
             tests/xeno_det_driver.c -o det_asan -lm
+          gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core -Wno-misleading-indentation \
+            tests/xeno_dec_hostile_test.c -o xeno_dec_hostile_asan -lm
       - name: Run integrity tests
         run: |
           set -euo pipefail
@@ -66,6 +71,7 @@ jobs:
           for t in ec guard bundle stream seal split cdc gc shuffle; do
             python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
           done
+          ./xeno_dec_hostile 2>&1 | tee logs/dec_hostile.log
       - name: Same tests under ASAN+UBSAN
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
@@ -76,6 +82,7 @@ jobs:
             python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
           done
           python3 tests/xeno_determinism_test.py det_asan=./det_asan 2>&1 | tee logs/determinism_asan.log
+          ./xeno_dec_hostile_asan 2>&1 | tee logs/dec_hostile_asan.log
       - name: Golden vectors + cross-build XN27 determinism (gcc -O0/-O2/-O3, clang)
         run: |
           set -euo pipefail
