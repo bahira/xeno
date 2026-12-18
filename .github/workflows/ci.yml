@@ -215,7 +215,7 @@ jobs:
               -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
       - name: Python tests (torch, no compiled library)
         env:
-          PYTHONPATH: bindings/python
+          PYTHONPATH: bindings/python:tools
         run: |
           # xeno_py/tests/test_xeno_py.py skips itself when the compiled
           # xeno_spear_v3 library is absent, which is expected here.
@@ -223,6 +223,13 @@ jobs:
             tests/test_xeno_inf.py tests/test_notebooks_syntax.py tests/test_xpv4_mcp.py \
             tests/test_vocab_horizon.py tests/test_exact_kv.py tests/test_xnt_rows.py \
             tests/test_omarchy_integration.py \
+            tests/test_certified_private_rag.py tests/test_clustered_post_rope_kv.py \
+            tests/test_dashboard_xl_xvm.py tests/test_expert_pager.py \
+            tests/test_hybrid_state.py tests/test_kv_bridge.py \
+            tests/test_kv_bridge_cross_size.py tests/test_private_key_rotation.py \
+            tests/test_proof_ledger.py tests/test_tfq_dual_tier.py \
+            tests/test_vocab_horizon_quant_cert.py tests/test_vocab_horizon_2stage_cuda_math.py \
+            tests/test_xeno_py_xpv4.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'
