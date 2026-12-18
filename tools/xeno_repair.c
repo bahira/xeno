@@ -25,9 +25,11 @@
 //
 // Limits: CRC32 alone has a 2^-32 false-accept chance per checked hit, so the
 // caller should also compare the output's SHA-256 with the surviving digest
-// (`sha256sum out.bin`). The suffix map is precomputed per hole, so the cost
-// per candidate is O(hole length + 32), not O(file size) - but the file itself
-// is read once into memory.
+// (`sha256sum out.bin`). By GF(2) linearity of CRC in (state, byte), a hole's
+// delta is its candidate state propagated through ZERO bytes only; that map is
+// precomputed per hole by matrix exponentiation in O(log n), so the cost per
+// candidate is O(hole length + 32), not O(file size) - but the file itself is
+// read once into memory.
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -87,7 +89,7 @@ typedef struct {
     size_t off, len;
     uint8_t **cands;
     size_t ncand;
-    uint32_t basis[32]; // suffix map on the 32 state bits
+    uint32_t basis[32]; // images of the 32 basis bits after (n - hole end) zero steps
 } Hole;
 
 static void load_candidates(Hole *h, const char *path) {
@@ -120,6 +122,36 @@ static void load_candidates(Hole *h, const char *path) {
     if (count == 0) die("no candidates in", path);
     h->cands = cands;
     h->ncand = count;
+}
+
+static uint32_t zstep(uint32_t st) { return crc_tab[st & 0xff] ^ (st >> 8); }
+
+// Compose two 32x32 GF(2) maps, each given as the images of the 32 basis bits.
+static void map_mul(const uint32_t *a, const uint32_t *b, uint32_t *out) {
+    for (int j = 0; j < 32; j++) {
+        uint32_t v = b[j], r = 0;
+        for (int i = 0; i < 32; i++)
+            if ((v >> i) & 1u) r ^= a[i];
+        out[j] = r;
+    }
+}
+
+// basis = image of e_j under k applications of zstep (binary exponentiation).
+static void zero_pow(size_t k, uint32_t *basis) {
+    uint32_t base[32], tmp[32];
+    for (int j = 0; j < 32; j++) {
+        basis[j] = 1u << j;
+        base[j] = zstep(1u << j);
+    }
+    while (k) {
+        if (k & 1) {
+            map_mul(base, basis, tmp);
+            memcpy(basis, tmp, sizeof(tmp));
+        }
+        map_mul(base, base, tmp);
+        memcpy(base, tmp, sizeof(tmp));
+        k >>= 1;
+    }
 }
 
 static uint32_t delta(const Hole *h, const uint8_t *c) {
@@ -171,9 +203,7 @@ int main(int argc, char **argv) {
             if (holes[i].off < holes[k].off + holes[k].len && holes[k].off < holes[i].off + holes[i].len)
                 die("overlapping holes", NULL);
         load_candidates(&holes[i], cand_paths[i]);
-        const uint8_t *suffix = dam + holes[i].off + holes[i].len;
-        size_t slen = n - (holes[i].off + holes[i].len);
-        for (int j = 0; j < 32; j++) holes[i].basis[j] = crc_buf(1u << j, suffix, slen);
+        zero_pow(n - (holes[i].off + holes[i].len), holes[i].basis);
     }
 
     const uint32_t need = target ^ crc32_full(dam, n);
@@ -258,5 +288,18 @@ int main(int argc, char **argv) {
     } else {
         printf("NO SOLUTION: no candidate combination matches crc32 0x%08x\n", target);
     }
+    for (int i = 0; i < 4; i++) {
+        for (size_t k = 0; k < holes[i].ncand; k++) free(holes[i].cands[k]);
+        free(holes[i].cands);
+    }
+    free(d0);
+    free(d1);
+    free(d2);
+    free(d3);
+    free(head);
+    free(next);
+    free(pair);
+    free(repaired);
+    free(dam);
     return rc;
 }
