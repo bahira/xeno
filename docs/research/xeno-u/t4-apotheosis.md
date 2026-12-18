@@ -84,6 +84,22 @@ Deux défauts corrigés : la branche SDPA du pas renvoie un tensor non contigu e
 `.view` plantait (`.reshape` désormais) - c'est pourquoi la similarité graph+SDPA n'a pas
 pu être mesurée ; et le classement final incluait la clé comptable `seconds`.
 
+## Run v3 (18/12) - graph+SDPA, spec long, batch 256
+
+- **Batch : 6414.62 tok/s à B=256** (189x vs B=1 33.83) - nouveau record, après 5580.
+  (B=4 à 70.93 est une anomalie de bruit de ce run.) B=128 : 3200.72.
+- **Similarité mesurée par prefix-match (32 tokens)** : `manual` **13/32**, `graph` **0/32**,
+  `graph_sdpa` **0/32**. Le 13 du manuel est la vraie divergence fp16 (cf. l'analyse
+  ci-dessus) ; les 0 du graph étaient un bug : la capture du graph (3 warmups + capture)
+  fait avancer `toks` avant que `graph_run` ne prenne son snapshot. Corrigé : les deux
+  runners du graph repartent du token du prefill (`toks0`).
+- **Graph 126.31 tok/s, graph+SDPA 126.44** : le kernel SDPA ne change pas la vitesse.
+- **Spec gamma=4** : 1.05x (acceptance 0.2) - bruit, pas un gain fiable.
+- **Spec sur code répétitif long (gamma 2/4/8)** : acceptance **0.0** partout,
+  1.08x / 1.00x / 1.44x = bruit. Le prompt-lookup n'accepte rien sur ce modèle, même
+  sur du texte répétitif - le 1.43x du run précédent était un cas de prompt favorable.
+- SDPA vs eager : **1.24x** (6e mesure : 1.24/1.24/1.23/1.22/1.17/1.24).
+
 ## Pourquoi les tokens du graph divergent de HF (analyse)
 
 Mesuré ici sur un petit Qwen2 en fp16, une variante à la fois, préfixe commun avec
