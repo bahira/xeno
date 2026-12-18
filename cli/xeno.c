@@ -64,7 +64,8 @@ static int usage(void){
         "  xeno r <u16le>        route BF16 via Unified-4K (Top7/v7/v6 par tuile),\n"
         "                        verification bit-exact, n'ecrit rien\n"
         "  aliases longs : compress decompress test bench info pack unpack route\n"
-        "  ex. : xeno test README.md   ( == xeno t README.md )\n"); return 1; }
+        "  ex. : xeno test README.md   ( == xeno t README.md )\n"
+        "  '-' = stdin/stdout : cat f | xeno c - - | xeno d - - > g\n"); return 1; }
 
 int main(int argc,char **argv){
     if(argc>=2 && (!strcmp(argv[1],"--help")||!strcmp(argv[1],"-h")||!strcmp(argv[1],"help"))){ usage(); return 0; }
@@ -76,9 +77,10 @@ int main(int argc,char **argv){
     if(cmd=='c'||cmd=='t'){
         uint8_t *comp=malloc((size_t)n*2+65536); uint8_t mode=0;
         double t0=now(); size_t cs=xeno_compress_auto(in,(size_t)n,comp,&mode); double t1=now();
-        char def[520]; snprintf(def,sizeof def,"%s.xn27",argv[2]); const char *outp=argc>3?argv[3]:def;
+        char def[520]; if(!strcmp(argv[2],"-")) strcpy(def,"-"); else snprintf(def,sizeof def,"%s.xn27",argv[2]); const char *outp=argc>3?argv[3]:def;
         if(cmd=='c'){ spit(outp,comp,cs);
-            printf("%s : %llu -> %llu o (%.2f%%) mode %u (%s) enc %.1f MiB/s -> %s\n",
+            FILE *msg = strcmp(outp,"-") ? stdout : stderr;
+            fprintf(msg,"%s : %llu -> %llu o (%.2f%%) mode %u (%s) enc %.1f MiB/s -> %s\n",
                    argv[2],(unsigned long long)n,(unsigned long long)cs,100.0*cs/n,mode,mode_name(mode),mbps(n,t1-t0),outp); }
         uint8_t *rec=malloc((size_t)n+64); double t2=now(); xeno_decompress_auto(comp,cs,rec); double t3=now();
         int ok=n==0||memcmp(in,rec,(size_t)n)==0;
@@ -105,9 +107,10 @@ int main(int argc,char **argv){
         size_t hs; uint64_t on=xn_orig(in,n,&hs);
         if(!on){ fprintf(stderr,"xeno: %s n'est pas un flux XN27\n",argv[2]); return 1; }
         uint8_t *out=malloc((size_t)on+64); xeno_decompress_auto(in,(size_t)n,out);
-        char def[520]; default_dec_name(argv[2],def,sizeof def); const char *outp=argc>3?argv[3]:def;
+        char def[520]; if(!strcmp(argv[2],"-")) strcpy(def,"-"); else default_dec_name(argv[2],def,sizeof def); const char *outp=argc>3?argv[3]:def;
         spit(outp,out,on);
-        printf("%s : %llu -> %llu o (mode %u, %s) -> %s\n",argv[2],(unsigned long long)n,(unsigned long long)on,in[4]&0x7F,mode_name(in[4]&0x7F),outp);
+        FILE *msg = strcmp(outp,"-") ? stdout : stderr;
+        fprintf(msg,"%s : %llu -> %llu o (mode %u, %s) -> %s\n",argv[2],(unsigned long long)n,(unsigned long long)on,in[4]&0x7F,mode_name(in[4]&0x7F),outp);
     } else if(cmd=='i'){
         size_t hs; uint64_t on=xn_orig(in,n,&hs);
         if(!on){ fprintf(stderr,"xeno: pas un flux XN27\n"); return 1; }

@@ -39,6 +39,10 @@ jobs:
         run: |
           ./xeno t README.md
           ./xeno c README.md && ./xeno d README.md.xn27 rt.md && cmp README.md rt.md && ./xeno i README.md.xn27
+          # stdin/stdout mode: the payload must be the only thing on stdout
+          cat README.md | ./xeno t -
+          ./xeno c README.md - | ./xeno d - - > rt_pipe.md && cmp README.md rt_pipe.md
+          ./xeno test README.md && ./xeno --help
           head -c 3000000 /dev/urandom > rnd.bin
           ./xeno t rnd.bin && ./xeno b rnd.bin && ./xeno b LICENSE
           python3 -c "
