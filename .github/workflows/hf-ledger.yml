@@ -1,0 +1,73 @@
+name: hf-ledger
+
+# Mirrors docs/ of this repo into the private HF dataset ichibanm/xeno-u-proof-ledger.
+# Always prints a dry run first (identity, remote file list, local size); the upload
+# only happens when dispatched with confirm_upload = true.
+#
+#   gh workflow run hf-ledger.yml --repo bahira/xeno -f confirm_upload=false   # dry run
+#   gh workflow run hf-ledger.yml --repo bahira/xeno -f confirm_upload=true    # sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_upload:
+        description: "Upload docs/ to the HF ledger (false = dry run only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Dry run (identity, remote files, local size)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euxo pipefail
+          pip install -q huggingface_hub
+          python - <<'PY'
+          import os
+          from huggingface_hub import HfApi, list_repo_files
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          print("account:", api.whoami()["name"])
+          repo = "ichibanm/xeno-u-proof-ledger"
+          files = list_repo_files(repo, repo_type="dataset")
+          print("remote files:", len(files))
+          for f in files[:25]:
+              print("  ", f)
+          total, count = 0, 0
+          for base, _, names in os.walk("docs"):
+              for n in names:
+                  total += os.path.getsize(os.path.join(base, n))
+                  count += 1
+          print(f"local docs/: {count} files, {total} bytes")
+          PY
+
+      - name: Upload docs/
+        if: inputs.confirm_upload
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euxo pipefail
+          pip install -q huggingface_hub
+          python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(
+              folder_path="docs",
+              path_in_repo="docs",
+              repo_id="ichibanm/xeno-u-proof-ledger",
+              repo_type="dataset",
+              commit_message="sync docs/ from bahira/xeno",
+          )
+          print("uploaded docs/")
+          PY
