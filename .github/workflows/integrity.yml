@@ -57,9 +57,11 @@ jobs:
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_shuffle.c -o xeno_shuffle_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
+          gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core -Wno-misleading-indentation \
+            tests/xeno_det_driver.c -o det_asan -lm
       - name: Run integrity tests
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p logs
           for t in ec guard bundle stream seal split cdc gc shuffle; do
             python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
@@ -69,13 +71,14 @@ jobs:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          set -e
+          set -euo pipefail
           for t in ec guard bundle stream seal split cdc gc shuffle; do
             python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
           done
+          python3 tests/xeno_determinism_test.py det_asan=./det_asan 2>&1 | tee logs/determinism_asan.log
       - name: Golden vectors + cross-build XN27 determinism (gcc -O0/-O2/-O3, clang)
         run: |
-          set -e
+          set -euo pipefail
           FLAGS="-std=c11 -mavx2 -mbmi2 -mfma -fopenmp -I core -Wno-misleading-indentation"
           for opt in 0 2 3; do
             gcc -O${opt} $FLAGS tests/xeno_det_driver.c -o det_gcc_O${opt} -lm

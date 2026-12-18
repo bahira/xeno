@@ -277,7 +277,14 @@ static inline void xeno_tans10_decomp(const uint8_t *in, size_t N, uint8_t *out)
     uint16_t hdrs[8]; uint32_t lens[8];
     for(int l=0;l<8;l++){ memcpy(&hdrs[l],in+pos+2*l,2); memcpy(&lens[l],in+pos+16+4*l,4); }
     const uint8_t *cur=in+pos+48, *ptrs[8]; uint32_t st[8], bp[8];
-    for(int l=0;l<8;l++){ ptrs[l]=cur; cur+=lens[l]; st[l]=hdrs[l]&0x3FF; bp[l]=(hdrs[l]>>11)&7; }
+    uint64_t total64=0; for(int l=0;l<8;l++) total64+=lens[l];
+    if(total64>(uint64_t)N*2+1024 || total64>(uint64_t)SIZE_MAX-8) return;
+    // Fast 8-byte word loads can read up to 7 bytes past the last lane; a
+    // padded copy keeps that inside our allocation (ASan-clean hostile/valid).
+    size_t total=(size_t)total64, loff=0;
+    uint8_t *pad=(uint8_t*)malloc(total+8); if(!pad) return;
+    if(total) memcpy(pad,cur,total); memset(pad+total,0,8);
+    for(int l=0;l<8;l++){ ptrs[l]=pad+loff; loff+=lens[l]; st[l]=hdrs[l]&0x3FF; bp[l]=(hdrs[l]>>11)&7; }
     size_t ln=N/8, step=0;
     while(step+5<=ln){
         uint64_t w0,w1,w2,w3,w4,w5,w6,w7;
@@ -299,15 +306,37 @@ static inline void xeno_tans10_decomp(const uint8_t *in, size_t N, uint8_t *out)
     if(step<ln){ uint64_t ws[8]; for(int l=0;l<8;l++) memcpy(&ws[l],ptrs[l],8);
         while(step<ln){ uint64_t pk=0; for(int l=0;l<8;l++){ uint32_t e=tbl[st[l]]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(ws[l]>>bp[l],nb); bp[l]+=nb; } memcpy(out+step*8,&pk,8); step++; }
     }
+    free(pad);
+}
+
+// Force each IEEE operation to round separately (volatile) so FP contraction
+// (FMA) and compiler choices cannot change least-squares coefficients or the
+// encoded bytes: gcc -O0/-O2/-O3 and clang -O2 produce identical XN27 output.
+static inline double xfp_add(double a, double b) { volatile double r = a + b; return r; }
+static inline double xfp_sub(double a, double b) { volatile double r = a - b; return r; }
+static inline double xfp_mul(double a, double b) { volatile double r = a * b; return r; }
+static inline double xfp_div(double a, double b) { volatile double r = a / b; return r; }
+static inline void xeno_solve3(double A[3][4]) {
+    for(int c=0;c<3;c++){
+        int pv=c; for(int r=c+1;r<3;r++) if(fabs(A[r][c])>fabs(A[pv][c])) pv=r;
+        for(int k=c;k<4;k++){ double t=A[c][k]; A[c][k]=A[pv][k]; A[pv][k]=t; }
+        for(int r=0;r<3;r++) if(r!=c){
+            double f=xfp_div(A[r][c],A[c][c]);
+            for(int k=c;k<4;k++) A[r][k]=xfp_sub(A[r][k],xfp_mul(f,A[c][k]));
+        }
+    }
 }
 
 // --- 5. Modes 2, 3, 5 + Auto-Router "XN27" ---
 static inline size_t xeno_enc_m2(const int32_t *x, size_t n, uint8_t *out, uint8_t *wk) {
     double s00=0,s01=0,s02=0,s11=0,s12=0,s22=0,r0=0,r1=0,r2=0; size_t fn=n>8192?8192:n;
-    for(size_t i=2;i<fn;i++){ double x1=x[i-1],x2=x[i-2],y=x[i]; s00+=x1*x1;s01+=x1*x2;s02+=x1;s11+=x2*x2;s12+=x2;s22+=1;r0+=x1*y;r1+=x2*y;r2+=y; }
-    double A[3][4]={{s00+1e-9,s01,s02,r0},{s01,s11+1e-9,s12,r1},{s02,s12,s22+1e-9,r2}};
-    for(int c=0;c<3;c++){int pv=c;for(int r=c+1;r<3;r++)if(fabs(A[r][c])>fabs(A[pv][c]))pv=r;for(int k=c;k<4;k++){double t=A[c][k];A[c][k]=A[pv][k];A[pv][k]=t;}for(int r=0;r<3;r++)if(r!=c){double f=A[r][c]/A[c][c];for(int k=c;k<4;k++)A[r][k]-=f*A[c][k];}}
-    int32_t qa=(int32_t)llround(256*(A[0][3]/A[0][0])), qb=(int32_t)llround(256*(A[1][3]/A[1][1])), qc=(int32_t)llround(256*(A[2][3]/A[2][2]));
+    for(size_t i=2;i<fn;i++){ double x1=x[i-1],x2=x[i-2],y=x[i];
+        s00=xfp_add(s00,xfp_mul(x1,x1)); s01=xfp_add(s01,xfp_mul(x1,x2)); s02=xfp_add(s02,x1);
+        s11=xfp_add(s11,xfp_mul(x2,x2)); s12=xfp_add(s12,x2); s22=xfp_add(s22,1.0);
+        r0=xfp_add(r0,xfp_mul(x1,y)); r1=xfp_add(r1,xfp_mul(x2,y)); r2=xfp_add(r2,y); }
+    double A[3][4]={{xfp_add(s00,1e-9),s01,s02,r0},{s01,xfp_add(s11,1e-9),s12,r1},{s02,s12,xfp_add(s22,1e-9),r2}};
+    xeno_solve3(A);
+    int32_t qa=(int32_t)llround(xfp_mul(256.0,xfp_div(A[0][3],A[0][0]))), qb=(int32_t)llround(xfp_mul(256.0,xfp_div(A[1][3],A[1][1]))), qc=(int32_t)llround(xfp_mul(256.0,xfp_div(A[2][3],A[2][2])));
     memcpy(out,&qa,4); memcpy(out+4,&qb,4); memcpy(out+8,&qc,4); memcpy(out+12,&x[0],4); memcpy(out+16,&x[1],4);
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn}, *sc=wk+4*pn;
     for(size_t i=2;i<n;i++){ int64_t p=((int64_t)qa*x[i-1]+(int64_t)qb*x[i-2]+qc+128)>>8; uint32_t zz=xeno_zigzag32((int32_t)(x[i]-p)); size_t id=i-2; ln[0][id]=zz&0xFF; ln[1][id]=(zz>>8)&0xFF; ln[2][id]=(zz>>16)&0xFF; ln[3][id]=(zz>>24)&0xFF; }
@@ -324,10 +353,13 @@ static inline void xeno_dec_m2(const uint8_t *in, size_t n, int32_t *xo, uint8_t
 static inline float xeno_canon_pred(float p) { return (!isfinite(p) || p == 0.0f) ? 0.0f : p; } // deterministic bits for NaN/Inf/-0.0 across loops
 static inline size_t xeno_enc_m5(const float *x, size_t n, uint8_t *out, uint8_t *wk) {
     double s00=0,s01=0,s02=0,s11=0,s12=0,s22=0,r0=0,r1=0,r2=0; size_t fn=n>8192?8192:n;
-    for(size_t i=2;i<fn;i++){ double x1=x[i-1],x2=x[i-2],y=x[i]; if(!isfinite(x1)||!isfinite(x2)||!isfinite(y)) continue; s00+=x1*x1;s01+=x1*x2;s02+=x1;s11+=x2*x2;s12+=x2;s22+=1;r0+=x1*y;r1+=x2*y;r2+=y; }
-    double A[3][4]={{s00+1e-9,s01,s02,r0},{s01,s11+1e-9,s12,r1},{s02,s12,s22+1e-9,r2}};
-    for(int c=0;c<3;c++){int pv=c;for(int r=c+1;r<3;r++)if(fabs(A[r][c])>fabs(A[pv][c]))pv=r;for(int k=c;k<4;k++){double t=A[c][k];A[c][k]=A[pv][k];A[pv][k]=t;}for(int r=0;r<3;r++)if(r!=c){double f=A[r][c]/A[c][c];for(int k=c;k<4;k++)A[r][k]-=f*A[c][k];}}
-    float a=(float)(A[0][3]/A[0][0]), b=(float)(A[1][3]/A[1][1]), c=(float)(A[2][3]/A[2][2]);
+    for(size_t i=2;i<fn;i++){ double x1=x[i-1],x2=x[i-2],y=x[i]; if(!isfinite(x1)||!isfinite(x2)||!isfinite(y)) continue;
+        s00=xfp_add(s00,xfp_mul(x1,x1)); s01=xfp_add(s01,xfp_mul(x1,x2)); s02=xfp_add(s02,x1);
+        s11=xfp_add(s11,xfp_mul(x2,x2)); s12=xfp_add(s12,x2); s22=xfp_add(s22,1.0);
+        r0=xfp_add(r0,xfp_mul(x1,y)); r1=xfp_add(r1,xfp_mul(x2,y)); r2=xfp_add(r2,y); }
+    double A[3][4]={{xfp_add(s00,1e-9),s01,s02,r0},{s01,xfp_add(s11,1e-9),s12,r1},{s02,s12,xfp_add(s22,1e-9),r2}};
+    xeno_solve3(A);
+    float a=(float)xfp_div(A[0][3],A[0][0]), b=(float)xfp_div(A[1][3],A[1][1]), c=(float)xfp_div(A[2][3],A[2][2]);
     memcpy(out,&a,4); memcpy(out+4,&b,4); memcpy(out+8,&c,4); memcpy(out+12,&x[0],4); memcpy(out+16,&x[1],4);
     size_t rn=n-2, pn=(rn+7)&~7ULL; uint8_t *ln[4]={wk,wk+pn,wk+2*pn,wk+3*pn}, *sc=wk+4*pn;
     for(size_t i=2;i<n;i++){ float pred=xeno_canon_pred(fmaf(a,x[i-1],fmaf(b,x[i-2],c))); uint32_t zz=xeno_zigzag32((int32_t)((uint32_t)xeno_phi_f32(xeno_f32_to_u32(x[i]))-(uint32_t)xeno_phi_f32(xeno_f32_to_u32(pred)))); size_t id=i-2; ln[0][id]=zz&0xFF; ln[1][id]=(zz>>8)&0xFF; ln[2][id]=(zz>>16)&0xFF; ln[3][id]=(zz>>24)&0xFF; }
