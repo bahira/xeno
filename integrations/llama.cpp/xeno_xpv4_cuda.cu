@@ -83,7 +83,7 @@ static __global__ void xeno_xpv4_ub_kernel(
     }
 #pragma unroll
     for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
-        acc += ggml_cuda_shfl_xor(acc, off, WARP_SIZE);
+        acc += __shfl_xor_sync(0xffffffffu, acc, off, WARP_SIZE);
     }
     __shared__ float smem[XENO_XPV4_THREADS / WARP_SIZE];
     const int lane = threadIdx.x % WARP_SIZE;
@@ -96,7 +96,7 @@ static __global__ void xeno_xpv4_ub_kernel(
         acc = lane < (XENO_XPV4_THREADS / WARP_SIZE) ? smem[lane] : 0.0f;
 #pragma unroll
         for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
-            acc += ggml_cuda_shfl_xor(acc, off, WARP_SIZE);
+            acc += __shfl_xor_sync(0xffffffffu, acc, off, WARP_SIZE);
         }
         if (lane == 0) {
             ub[chunk] = acc;

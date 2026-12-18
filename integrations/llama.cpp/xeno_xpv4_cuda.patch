@@ -1,4 +1,4 @@
-﻿diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index a9a4d86..f6f1e87 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -28,7 +28,7 @@ index ab73945..904cad6 100644
          (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
 diff --git a/ggml/src/ggml-cuda/xeno_xpv4_cuda.cu b/ggml/src/ggml-cuda/xeno_xpv4_cuda.cu
 new file mode 100644
-index 0000000..d228ba1
+index 0000000..e037425
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/xeno_xpv4_cuda.cu
 @@ -0,0 +1,241 @@
@@ -117,7 +117,7 @@ index 0000000..d228ba1
 +    }
 +#pragma unroll
 +    for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
-+        acc += ggml_cuda_shfl_xor(acc, off, WARP_SIZE);
++        acc += __shfl_xor_sync(0xffffffffu, acc, off, WARP_SIZE);
 +    }
 +    __shared__ float smem[XENO_XPV4_THREADS / WARP_SIZE];
 +    const int lane = threadIdx.x % WARP_SIZE;
@@ -130,7 +130,7 @@ index 0000000..d228ba1
 +        acc = lane < (XENO_XPV4_THREADS / WARP_SIZE) ? smem[lane] : 0.0f;
 +#pragma unroll
 +        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
-+            acc += ggml_cuda_shfl_xor(acc, off, WARP_SIZE);
++            acc += __shfl_xor_sync(0xffffffffu, acc, off, WARP_SIZE);
 +        }
 +        if (lane == 0) {
 +            ub[chunk] = acc;
