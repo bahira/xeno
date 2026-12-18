@@ -36,7 +36,7 @@ jobs:
           git log --oneline -1
 
       - name: Install numpy only (same as upstream CI, no torch)
-        run: pip install --only-binary=:all: numpy
+        run: "pip install --only-binary=:all: numpy"
 
       - name: Recovered tool tests - cortex_lab/gguf_xray.py (offline synthetic GGUF)
         run: |
