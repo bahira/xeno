@@ -30,5 +30,7 @@ Rules:
 - `tests/test_bench_regression.py` checks every manifest (schema, range, unique
   metric names) and runs in CI.
 
-Noisy micro-benchmarks (tok/s on a shared machine) get wide ranges on purpose; the
-stable claims (bit-exact ratios, PPL factors) stay tight.
+Noisy micro-benchmarks never get archived from the local box: it is low-end and
+often saturated, so throughput (tok/s) is only ever claimed from CI runner logs
+with the run ID. This manifest holds deterministic results only (bit-exact
+ratios, PPL, top-1 agreement), which do not depend on machine speed.
