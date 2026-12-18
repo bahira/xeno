@@ -69,6 +69,19 @@ static int usage(void){
 
 int main(int argc,char **argv){
     if(argc>=2 && (!strcmp(argv[1],"--help")||!strcmp(argv[1],"-h")||!strcmp(argv[1],"help"))){ usage(); return 0; }
+    // Pointer subcommands (Top 25 #15): the VFS and the showcase live outside the codec CLI.
+    if(argc>=2 && !strcmp(argv[1],"osfs")){
+        fprintf(stderr,"XENO-OS - transparent compressed VFS (Linux LD_PRELOAD / Windows IAT)\n"
+                       "  source: osfs/  -  https://github.com/bahira/xeno-osfs\n"
+                       "  tests:  bash tests/osfs_test.sh ; bash tests/osfs_lazy_test.sh\n");
+        return 0;
+    }
+    if(argc>=2 && !strcmp(argv[1],"showcase")){
+        fprintf(stderr,"XENO showcase - every number with its command or its source\n"
+                       "  https://bahira.github.io/xeno-showcase/\n"
+                       "  local: docs/index.html ; docs/portal/index.html\n");
+        return 0;
+    }
     if(argc<3) return usage();
     char cmd=cmd_letter(argv[1]);
     if(!cmd){ fprintf(stderr,"commande inconnue '%s'\n",argv[1]); return 1; }

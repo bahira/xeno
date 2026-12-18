@@ -27,7 +27,7 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 12 | Live documents & telemetry dashboard | **Done** | `tools/live_documents_dashboard.py`, self-tests committed | - |
 | 13 | `xeno-xpv4-mcp` live demo + Smithery/Glama listing | **Partial** | MCP server `tools/xeno_xpv4_mcp.c`, `tests/test_xpv4_mcp.py`, `smithery.yaml`, `glama.json` in repo | hosted demo + actual directory listing (needs accounts) |
 | 14 | Zero-bundler static widget pattern | **Partial** | `xeno-showcase` is a zero-build static page on GitHub Pages | explicit `<200 ms` / `<50 KB` measurement |
-| 15 | Unified `xeno` CLI | **Partial** | C CLI has long aliases (`compress decompress test bench info pack unpack route`), `--help`, and stdin/stdout `-` (pipe roundtrip tested in CI); one-letter forms unchanged | `osfs`/`showcase` subcommands and cross-OS exit-code tests |
+| 15 | Unified `xeno` CLI | **Partial** | C CLI has long aliases (`compress decompress test bench info pack unpack route`), `--help`, stdin/stdout `-` (pipe roundtrip in CI), and `osfs`/`showcase` pointer subcommands (`cli/xeno.c`) | cross-OS exit-code tests |
 | 16 | CI secret & PII hygiene gate | **Done** | runs on every push (`ci.yml` python job), green | - |
 | 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Done** | soak workflow run 50371593214 (green): 20 consecutive lazy runs on a GitHub runner passed the 20/20 assert | root-cause note in `libxenofs.c` |
 | 18 | Zero intermittent pytest / native crash | **Done** | soak workflow run 50371593214 (green): 10 consecutive pytest runs on Python 3.12 passed the 10/10 assert | - |

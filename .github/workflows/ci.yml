@@ -43,6 +43,7 @@ jobs:
           cat README.md | ./xeno t -
           ./xeno c README.md - | ./xeno d - - > rt_pipe.md && cmp README.md rt_pipe.md
           ./xeno test README.md && ./xeno --help
+          ./xeno osfs && ./xeno showcase
           head -c 3000000 /dev/urandom > rnd.bin
           ./xeno t rnd.bin && ./xeno b rnd.bin && ./xeno b LICENSE
           python3 -c "
