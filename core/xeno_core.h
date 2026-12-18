@@ -284,6 +284,8 @@ static inline void xeno_tans10_decomp_b(const uint8_t *in, size_t ilen, size_t N
     uint16_t norm[256]={0}, ns=(uint16_t)in[1]+1; size_t pos=2;
     if((size_t)ns > (ilen - 2) / 3) return;
     for(uint16_t k=0;k<ns;k++){ uint8_t s=in[pos++]; norm[s]=(uint16_t)in[pos]|((uint16_t)in[pos+1]<<8); pos+=2; }
+    uint32_t nsum=0; for(int s=0;s<256;s++) nsum+=norm[s];
+    if(nsum!=L) return; /* valid tables sum to L; also keeps nb >= 0 below */
     uint8_t ts[1024]; uint32_t p=0; for(int s=0;s<256;s++) for(uint16_t k=0;k<norm[s];k++){ ts[p]=(uint8_t)s; p=(p+SP)&1023; }
     uint32_t nsub[256], tbl[1024]; for(int s=0;s<256;s++) nsub[s]=norm[s];
     for(uint32_t i=0;i<L;i++){ uint8_t s=ts[i]; uint32_t sub=nsub[s]++; uint32_t nb=10-(xeno_bitlen32(sub)-1); tbl[i]=(((sub<<nb)-L)<<20)|(nb<<16)|s; }
@@ -314,15 +316,15 @@ static inline void xeno_tans10_decomp_b(const uint8_t *in, size_t ilen, size_t N
                 ((uint64_t)(uint8_t)e4<<32)|((uint64_t)(uint8_t)e5<<40)|((uint64_t)(uint8_t)e6<<48)|((uint64_t)(uint8_t)e7<<56);
             memcpy(out+(step+k)*8,&pk,8);
             uint32_t n0=(e0>>16)&0xF,n1=(e1>>16)&0xF,n2=(e2>>16)&0xF,n3=(e3>>16)&0xF,n4=(e4>>16)&0xF,n5=(e5>>16)&0xF,n6=(e6>>16)&0xF,n7=(e7>>16)&0xF;
-            st[0]=(e0>>20)+(uint32_t)_bzhi_u64(w0>>bp[0],n0); bp[0]+=n0; st[1]=(e1>>20)+(uint32_t)_bzhi_u64(w1>>bp[1],n1); bp[1]+=n1;
-            st[2]=(e2>>20)+(uint32_t)_bzhi_u64(w2>>bp[2],n2); bp[2]+=n2; st[3]=(e3>>20)+(uint32_t)_bzhi_u64(w3>>bp[3],n3); bp[3]+=n3;
-            st[4]=(e4>>20)+(uint32_t)_bzhi_u64(w4>>bp[4],n4); bp[4]+=n4; st[5]=(e5>>20)+(uint32_t)_bzhi_u64(w5>>bp[5],n5); bp[5]+=n5;
-            st[6]=(e6>>20)+(uint32_t)_bzhi_u64(w6>>bp[6],n6); bp[6]+=n6; st[7]=(e7>>20)+(uint32_t)_bzhi_u64(w7>>bp[7],n7); bp[7]+=n7;
+            st[0]=(e0>>20)+(uint32_t)_bzhi_u64(w0>>(bp[0]&63),n0); bp[0]+=n0; st[1]=(e1>>20)+(uint32_t)_bzhi_u64(w1>>(bp[1]&63),n1); bp[1]+=n1;
+            st[2]=(e2>>20)+(uint32_t)_bzhi_u64(w2>>(bp[2]&63),n2); bp[2]+=n2; st[3]=(e3>>20)+(uint32_t)_bzhi_u64(w3>>(bp[3]&63),n3); bp[3]+=n3;
+            st[4]=(e4>>20)+(uint32_t)_bzhi_u64(w4>>(bp[4]&63),n4); bp[4]+=n4; st[5]=(e5>>20)+(uint32_t)_bzhi_u64(w5>>(bp[5]&63),n5); bp[5]+=n5;
+            st[6]=(e6>>20)+(uint32_t)_bzhi_u64(w6>>(bp[6]&63),n6); bp[6]+=n6; st[7]=(e7>>20)+(uint32_t)_bzhi_u64(w7>>(bp[7]&63),n7); bp[7]+=n7;
         }
         for(int l=0;l<8;l++){ ptrs[l]+=(bp[l]>>3); bp[l]&=7; } step+=5;
     }
     if(step<ln){ uint64_t ws[8]; for(int l=0;l<8;l++) memcpy(&ws[l],ptrs[l],8);
-        while(step<ln){ uint64_t pk=0; for(int l=0;l<8;l++){ uint32_t e=tbl[st[l]&1023]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(ws[l]>>bp[l],nb); bp[l]+=nb; } memcpy(out+step*8,&pk,8); step++; }
+        while(step<ln){ uint64_t pk=0; for(int l=0;l<8;l++){ uint32_t e=tbl[st[l]&1023]; pk|=((uint64_t)(uint8_t)e)<<(l*8); uint32_t nb=(e>>16)&0xF; st[l]=(e>>20)+(uint32_t)_bzhi_u64(ws[l]>>(bp[l]&63),nb); bp[l]+=nb; } memcpy(out+step*8,&pk,8); step++; }
     }
     free(pad);
 }
