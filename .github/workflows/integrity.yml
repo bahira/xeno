@@ -1,13 +1,19 @@
 name: integrity
 
 # Storage/integrity tools added on 2026-12-18 (new Top 10 must-haves):
-# erasure coding, self-verifying bundles, seekable block streams, Merkle seals,
-# content-defined dedup, carving, guard, secret sharing, golden vectors, HMAC.
+# erasure coding (xeno_ec), self-verifying bundles (xeno_bundle), seekable
+# block streams (xeno_stream), Merkle page seals (xeno_seal).
 # No GPU needed; raw logs stay as workflow artifacts.
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'tools/xeno_*.c'
+      - 'tests/xeno_*_test.py'
+      - 'tests/sha256mini.h'
+      - 'core/xeno_core.h'
+      - '.github/workflows/integrity.yml'
   workflow_dispatch:
 
 permissions:
@@ -18,32 +24,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Build xeno_ec and xeno_bundle (-Werror)
+      - name: Build the four integrity tools (-Werror)
         run: |
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_ec.c -o xeno_ec
-          gcc -O2 -std=c11 -Wall -Wextra -Werror -mavx2 -mbmi2 -mfma \
-            -I core tools/xeno_bundle.c -o xeno_bundle -lm
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_seal.c -o xeno_seal
+          gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
+            -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream -lm
+          gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
+            -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle -lm
       - name: Build under ASAN+UBSAN
-        env:
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          gcc -O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer \
-            tools/xeno_ec.c -o xeno_ec_asan
-          gcc -O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -mavx2 -mbmi2 -mfma -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
-      - name: Run erasure-coding and bundle tests
+          set -e
+          SAN="-O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer"
+          gcc $SAN tools/xeno_ec.c -o xeno_ec_asan
+          gcc $SAN tools/xeno_seal.c -o xeno_seal_asan
+          gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream_asan -lm
+          gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
+      - name: Run integrity tests
         run: |
+          set -e
           mkdir -p logs
-          python3 tests/xeno_ec_test.py ./xeno_ec 2>&1 | tee logs/ec.log
-          python3 tests/xeno_bundle_test.py ./xeno_bundle 2>&1 | tee logs/bundle.log
+          for t in ec bundle stream seal; do
+            python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
+          done
       - name: Same tests under ASAN+UBSAN
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          python3 tests/xeno_ec_test.py ./xeno_ec_asan 2>&1 | tee logs/ec_asan.log
-          python3 tests/xeno_bundle_test.py ./xeno_bundle_asan 2>&1 | tee logs/bundle_asan.log
+          set -e
+          for t in ec bundle stream seal; do
+            python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

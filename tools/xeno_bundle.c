@@ -20,6 +20,7 @@
 //                 u8 sha_raw[32] | u8 sha_stored[32] | name[name_len]
 // Limits: <= 65536 entries, each raw entry <= 1 GiB, table <= 64 MiB,
 // payloads strictly monotone after the table; pack holds the inputs in RAM.
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 on glibc */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>

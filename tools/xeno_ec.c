@@ -12,6 +12,7 @@
 // Limits: K >= 1, M >= 1, K+M <= 255 (field size), shard files are fixed-size
 // S = ceil(n/K) with zero padding in the last data shard; the SHA-256 in every
 // shard header is checked before the output is written.
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 on glibc */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>

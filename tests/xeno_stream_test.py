@@ -1,0 +1,163 @@
+"""Seekable block stream tests for tools/xeno_stream.c.
+
+Encodes mixed data in 64 KiB blocks, decodes bit-exact, extracts arbitrary
+ranges reading only covering blocks, survives corruption outside the requested
+range but refuses a corrupted block, and rejects hostile headers/indexes.
+"""
+import hashlib
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def run(exe, *args):
+    r = subprocess.run([str(exe)] + [str(a) for a in args],
+                       capture_output=True, text=True)
+    print(r.stdout, end="")
+    if r.stderr:
+        print(r.stderr, end="")
+    return r
+
+
+def parse_xbs(data: bytes):
+    assert data[:4] == b"XBS1"
+    ver, flags, bs, nb, res = struct.unpack_from("<5I", data, 4)
+    orig, idx_off, idx_bytes = struct.unpack_from("<3Q", data, 24)
+    sha = data[48:80]
+    assert ver == 1 and flags == 0 and res == 0
+    assert idx_bytes == nb * 80 and idx_off + idx_bytes == len(data)
+    ents = []
+    for i in range(nb):
+        off = idx_off + i * 80
+        so, sl, rl, shs, shr = struct.unpack_from("<QII32s32s", data, off)
+        ents.append(dict(off=so, slen=sl, rlen=rl, sha_stored=shs, sha_raw=shr))
+    return dict(bs=bs, nb=nb, orig=orig, idx_off=idx_off, sha=sha), ents
+
+
+def main():
+    exe = sys.argv[1]
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        rng = random.Random(20261218)
+        text = (b"the self-verifying stream keeps every block independently sealed. " * 1400)[:90000]
+        noise = rng.randbytes(70000)
+        weights = b"".join(struct.pack("<H", ((i * 131) ^ (i >> 5)) & 0xFFFF) for i in range(60000))
+        original = text + noise + weights  # 250000 bytes
+        src = tmp / "mixed.bin"
+        src.write_bytes(original)
+        arch = tmp / "mixed.xbs"
+
+        r = run(exe, "encode", src, arch, 65536)
+        assert r.returncode == 0 and "ENCODE PASS" in r.stdout
+        data = arch.read_bytes()
+        hdr, ents = parse_xbs(data)
+        nb = (len(original) + 65536 - 1) // 65536
+        assert hdr["orig"] == len(original) and hdr["nb"] == nb and hdr["bs"] == 65536
+        assert hdr["sha"] == hashlib.sha256(original).digest()
+        assert all(e["rlen"] == min(65536, len(original) - i * 65536)
+                   for i, e in enumerate(ents))
+        assert sum(e["slen"] for e in ents) + 80 + 80 * hdr["nb"] == len(data)
+        print(f"parsed XBS1: {hdr['nb']} blocks, index at {hdr['idx_off']}, "
+              f"file {len(data)} bytes, sha_orig matches hashlib")
+
+        r = run(exe, "info", arch)
+        assert r.returncode == 0 and "INFO PASS" in r.stdout
+
+        out = tmp / "decoded.bin"
+        r = run(exe, "decode", arch, out)
+        assert r.returncode == 0 and "DECODE PASS" in r.stdout
+        assert out.read_bytes() == original
+        print(f"PASS full decode bit-exact ({nb}/{nb} blocks, whole-file SHA-256 OK)")
+
+        cases = [
+            (0, 1, 1),
+            (65000, 9000, 2),          # crosses block 0 -> block 1
+            (131000, 50000, 2),        # block 2 -> block 3
+            (len(original) - 10, 10, 1),
+            (len(original), 0, 0),     # empty range at EOF
+        ]
+        for n, (off, ln, want_blocks) in enumerate(cases):
+            o = tmp / f"range_{n}.bin"
+            r = run(exe, "extract", arch, o, off, ln)
+            assert r.returncode == 0 and "EXTRACT PASS" in r.stdout
+            assert o.read_bytes() == original[off:off + ln], (off, ln)
+            assert f"read {want_blocks} blocks of {nb}" in r.stdout, r.stdout
+            print(f"PASS extract [{off},+{ln}) bit-exact reading {want_blocks} block(s)")
+
+        # Out-of-range request rejected, no output.
+        bad_o = tmp / "outside.bin"
+        r = run(exe, "extract", arch, bad_o, len(original) - 5, 10)
+        assert r.returncode != 0 and not bad_o.exists()
+
+        # Corrupt one byte inside payload of block 1.
+        bad = bytearray(data)
+        e1 = ents[1]
+        bad[e1["off"] + 17] ^= 0x40
+        corrupt = tmp / "corrupt.xbs"
+        corrupt.write_bytes(bytes(bad))
+        out_bad = tmp / "should_not_exist.bin"
+        r = run(exe, "decode", corrupt, out_bad)
+        assert r.returncode != 0 and not out_bad.exists()
+        assert "SHA-256 mismatch" in r.stderr or "SHA-256 mismatch" in r.stdout
+        out_bad2 = tmp / "should_not_exist2.bin"
+        r = run(exe, "extract", corrupt, out_bad2, 65536 + 100, 200)
+        assert r.returncode != 0 and not out_bad2.exists()
+        good = tmp / "block0_still_ok.bin"
+        r = run(exe, "extract", corrupt, good, 0, 1000)
+        assert r.returncode == 0 and good.read_bytes() == original[:1000]
+        print("PASS corrupted block 1 detected (stored SHA-256); block 0 still extracts")
+
+        # Empty file roundtrip.
+        empty = tmp / "empty.bin"
+        empty.write_bytes(b"")
+        earch = tmp / "empty.xbs"
+        r = run(exe, "encode", empty, earch)
+        assert r.returncode == 0 and "ENCODE PASS" in r.stdout
+        ehdr, eents = parse_xbs(earch.read_bytes())
+        assert ehdr["orig"] == 0 and ehdr["nb"] == 0 and eents == []
+        eout = tmp / "empty.out"
+        r = run(exe, "decode", earch, eout)
+        assert r.returncode == 0 and eout.read_bytes() == b""
+        print("PASS empty file roundtrip")
+
+        # Hostile headers and indexes.
+        hostile = []
+        hostile.append(("bad magic", b"XBS0" + data[4:]))
+        h = bytearray(data)
+        struct.pack_into("<I", h, 12, 0)
+        hostile.append(("block_size 0", bytes(h)))
+        h = bytearray(data)
+        struct.pack_into("<I", h, 16, 0xFFFFFFFF)
+        hostile.append(("huge block count", bytes(h)))
+        h = bytearray(data)
+        struct.pack_into("<Q", h, 32, 10**12)
+        hostile.append(("index_off past EOF", bytes(h)))
+        h = bytearray(data)
+        struct.pack_into("<Q", h, 40, 80 * 3)
+        hostile.append(("index_bytes mismatch", bytes(h)))
+        hostile.append(("truncated archive", data[:len(data) - 7]))
+        h = bytearray(data)
+        # second index entry claims first entry's payload offset (non-contiguous/overlap)
+        struct.pack_into("<Q", h, hdr["idx_off"] + 80, ents[0]["off"])
+        hostile.append(("overlapping index offsets", bytes(h)))
+        h = bytearray(data)
+        struct.pack_into("<I", h, hdr["idx_off"] + 80 + 8, 0x7FFFFFFF)
+        hostile.append(("stored_len bomb in index", bytes(h)))
+        for label, blob in hostile:
+            p = tmp / "hostile.xbs"
+            p.write_bytes(blob)
+            o = tmp / "hostile_out.bin"
+            if o.exists():
+                o.unlink()
+            r = run(exe, "decode", p, o)
+            assert r.returncode != 0, (label, r.returncode)
+            assert not o.exists(), label
+            print(f"PASS hostile rejected: {label}")
+    print("ALL STREAM TESTS PASS")
+
+
+if __name__ == "__main__":
+    main()
