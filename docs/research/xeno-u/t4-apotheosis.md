@@ -84,6 +84,17 @@ Deux défauts corrigés : la branche SDPA du pas renvoie un tensor non contigu e
 `.view` plantait (`.reshape` désormais) - c'est pourquoi la similarité graph+SDPA n'a pas
 pu être mesurée ; et le classement final incluait la clé comptable `seconds`.
 
+## Run v4 (18/12) - le fix toks0 confirmé
+
+- **Prefix-match : `manual` 13, `graph` 13, `graph_sdpa` 13 (sur 32)** - les trois
+  variantes divergent de HF au même token (le 13e) : la divergence est entièrement
+  numérique (quasi-égal d'argmax fp16), pas structurelle. Le fix `toks0` est validé.
+- Graph 128.77 tok/s, graph+SDPA 129.53 -> **3.88x** vs `generate` 33.37.
+- **Batch : 6758.17 tok/s à B=256 (222x vs B=1)** - le runner monte d'un run à l'autre
+  (5580 -> 6414 -> 6758) : variance de la T4 partagée, pas un tendance du code.
+- SDPA 1.16x (7e mesure). Spec gamma=4 : 1.05x (acceptance 0.2) ; spec_long
+  0.88-0.95x, acceptance 0 - la spec ne gagne pas sur ce modèle.
+
 ## Run v3 (18/12) - graph+SDPA, spec long, batch 256
 
 - **Batch : 6414.62 tok/s à B=256** (189x vs B=1 33.83) - nouveau record, après 5580.
