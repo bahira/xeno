@@ -1,0 +1,91 @@
+// xeno_det_driver - byte-exact conformance driver for XN27 auto-router.
+//
+// Generates six fixed synthetic inputs (one per codec mode 0..5), compresses
+// each with xeno_compress_auto, prints mode / sizes / SHA-256 of the
+// compressed bytes and verifies a bit-exact roundtrip.  Compiled at several
+// optimization levels and compilers to gate output determinism.
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include "../core/xeno_core.h"
+#include "sha256mini.h"
+
+static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
+static uint64_t next_u64(void) {
+    uint64_t x = rng_state;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    rng_state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static int run_case(const char *name, const uint8_t *in, size_t n) {
+    uint8_t *comp = malloc(n * 2 + 4096);
+    uint8_t *dec = malloc(n + 1);
+    if (!comp || !dec) { fprintf(stderr, "oom\n"); return 1; }
+    uint8_t mode = 0;
+    size_t clen = xeno_compress_auto(in, n, comp, &mode);
+    size_t dlen = xeno_decompress_auto(comp, clen, dec);
+    int ok = (dlen == n) && (n == 0 || memcmp(in, dec, n) == 0);
+    uint8_t h[32];
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, comp, clen);
+    sha256_final(&c, h);
+    char hex[65];
+    sha256_hex(h, hex);
+    printf("CASE %s mode=%u in=%zu out=%zu sha=%s roundtrip=%s\n",
+           name, (unsigned)mode, n, clen, hex, ok ? "OK" : "FAIL");
+    free(comp); free(dec);
+    return ok ? 0 : 1;
+}
+
+int main(void) {
+    int fail = 0;
+    // mode 0: high-entropy bytes.
+    {
+        size_t n = 8192; uint8_t *b = malloc(n);
+        for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(next_u64() >> 32);
+        fail |= run_case("raw_random", b, n); free(b);
+    }
+    // mode 1: small alphabet (K <= 16).
+    {
+        size_t n = 4096; uint8_t *b = malloc(n);
+        for (size_t i = 0; i < n; i++) b[i] = (uint8_t)((i * 7 + (next_u64() & 3)) & 7);
+        fail |= run_case("small_alphabet", b, n); free(b);
+    }
+    // mode 4: ASCII text.
+    {
+        const char *line = "xeno self-verifying model archive keeps every page sealed, deterministic and fast.\n";
+        size_t ln = strlen(line), n = 64 * ln; uint8_t *b = malloc(n);
+        for (size_t i = 0; i < n; i++) b[i] = (uint8_t)line[i % ln];
+        fail |= run_case("ascii_text", b, n); free(b);
+    }
+    // mode 3: RGB gradient image (W=32, H=32, green row diff 7 < 25).
+    {
+        uint32_t W = 32, H = 32; size_t n = (size_t)W * H * 3; uint8_t *b = malloc(n);
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                size_t o = 3 * ((size_t)y * W + x);
+                b[o] = (uint8_t)(x * 5); b[o + 1] = (uint8_t)(y * 7);
+                b[o + 2] = (uint8_t)((x + y) * 3);
+            }
+        fail |= run_case("rgb_gradient", b, n); free(b);
+    }
+    // mode 5: bf16-like float ramp (finite, smooth, nonzero integer delta).
+    {
+        size_t n4 = 4096; float *f = malloc(n4 * sizeof(float));
+        for (size_t i = 0; i < n4; i++) f[i] = 1.0f + 0.25f * (float)i;
+        fail |= run_case("float_ramp", (const uint8_t *)f, n4 * 4); free(f);
+    }
+    // mode 2: int32 ramp (float reinterpretation fails the m5 gate).
+    {
+        size_t n4 = 4096; int32_t *v = malloc(n4 * sizeof(int32_t));
+        for (size_t i = 0; i < n4; i++) v[i] = (int32_t)(i * 1000);
+        fail |= run_case("int32_ramp", (const uint8_t *)v, n4 * 4); free(v);
+    }
+    printf("DET DRIVER %s\n", fail ? "FAIL" : "OK");
+    return fail;
+}

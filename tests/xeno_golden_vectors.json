@@ -1,0 +1,12 @@
+{
+  "format": "XN27 golden vectors (xeno_compress_auto / xeno_decompress_auto)",
+  "source": "tests/xeno_det_driver.c; hashes identical at gcc -O0/-O2/-O3 (MinGW gcc 15.2.0 x86_64) and checked in CI against Linux gcc + clang builds",
+  "cases": {
+    "raw_random": {"mode": 0, "in": 8192, "out": 8205, "sha": "11ec13cfd97a288458a7a73e9e52bdeaea1e322d6e7fc56479fdc0198448503e"},
+    "small_alphabet": {"mode": 1, "in": 4096, "out": 1524, "sha": "a41e23863db849d44b8e2ab349e02f2d960d73614cd926d3e76decf28eccd603"},
+    "ascii_text": {"mode": 4, "in": 5312, "out": 111, "sha": "b72148ca845e929ce25ff0fe1c9dbced7289325fcd04f6531e5bdae54897942b"},
+    "rgb_gradient": {"mode": 3, "in": 3072, "out": 401, "sha": "9e15173065027e75796fc0563b35a54c49eb04cb7193bbe00314c516c769c793"},
+    "float_ramp": {"mode": 5, "in": 16384, "out": 57, "sha": "75b2d67362bbd5cac8bf21af445e7cdb091d12633101cda5b9f94d4c7aec2f75"},
+    "int32_ramp": {"mode": 2, "in": 16384, "out": 121, "sha": "ddccc9a47192a63dfc7ab893e0f1019cf92d0df22a39421d7a205865265d7cd1"}
+  }
+}

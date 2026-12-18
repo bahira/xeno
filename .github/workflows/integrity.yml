@@ -2,7 +2,8 @@ name: integrity
 
 # Storage/integrity tools added on 2026-12-18 (new Top 10 must-haves):
 # erasure coding (xeno_ec), self-verifying bundles (xeno_bundle), seekable
-# block streams (xeno_stream), Merkle page seals (xeno_seal).
+# block streams (xeno_stream), Merkle page seals (xeno_seal), preflight quota
+# guard (xeno_guard) + XN27 golden vectors / cross-build determinism gate.
 # No GPU needed; raw logs stay as workflow artifacts.
 
 on:
@@ -11,6 +12,8 @@ on:
     paths:
       - 'tools/xeno_*.c'
       - 'tests/xeno_*_test.py'
+      - 'tests/xeno_det_driver.c'
+      - 'tests/xeno_golden_vectors.json'
       - 'tests/sha256mini.h'
       - 'core/xeno_core.h'
       - '.github/workflows/integrity.yml'
@@ -24,9 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Build the four integrity tools (-Werror)
+      - name: Build the integrity tools (-Werror)
         run: |
+          set -e
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_ec.c -o xeno_ec
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_guard.c -o xeno_guard
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_seal.c -o xeno_seal
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream -lm
@@ -37,6 +42,7 @@ jobs:
           set -e
           SAN="-O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer"
           gcc $SAN tools/xeno_ec.c -o xeno_ec_asan
+          gcc $SAN tools/xeno_guard.c -o xeno_guard_asan
           gcc $SAN tools/xeno_seal.c -o xeno_seal_asan
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
@@ -44,7 +50,7 @@ jobs:
         run: |
           set -e
           mkdir -p logs
-          for t in ec bundle stream seal; do
+          for t in ec guard bundle stream seal; do
             python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
           done
       - name: Same tests under ASAN+UBSAN
@@ -53,9 +59,24 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           set -e
-          for t in ec bundle stream seal; do
+          for t in ec guard bundle stream seal; do
             python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
           done
+      - name: Golden vectors + cross-build XN27 determinism (gcc -O0/-O2/-O3, clang)
+        run: |
+          set -e
+          FLAGS="-std=c11 -mavx2 -mbmi2 -mfma -fopenmp -I core -Wno-misleading-indentation"
+          for opt in 0 2 3; do
+            gcc -O${opt} $FLAGS tests/xeno_det_driver.c -o det_gcc_O${opt} -lm
+          done
+          ARGS="gcc-O0=./det_gcc_O0 gcc-O2=./det_gcc_O2 gcc-O3=./det_gcc_O3"
+          if command -v clang >/dev/null 2>&1; then
+            clang -O2 $FLAGS tests/xeno_det_driver.c -o det_clang_O2 -lm
+            ARGS="$ARGS clang-O2=./det_clang_O2"
+          else
+            echo "clang not installed on runner; gcc-only determinism gate"
+          fi
+          python3 tests/xeno_determinism_test.py $ARGS 2>&1 | tee logs/determinism.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
