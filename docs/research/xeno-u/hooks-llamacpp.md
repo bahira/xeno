@@ -24,8 +24,13 @@
    - pas de CUDA sur l'image runner -> `apt-get install nvidia-cuda-toolkit` ;
    - le patch BF16 référence des sources qu'il faut copier (`xeno_ggml_hook.c`,
      `core/bf16/*.h/.c`) ;
-   - GCC 13 casse nvcc (`amxtileintrin.h`) et clang >= 18 est refusé par CUDA 12 ->
-     `gcc-12` comme compilateur hôte CUDA.
+   - GCC 13 casse nvcc (`amxtileintrin.h`), l'AVX512-BF16 du runner casse nvcc
+     (`avx512bf16vlintrin.h`), clang >= 18 est refusé par CUDA 12 -> `gcc-12` comme
+     compilateur hôte, AVX-512 désactivé, et le test compile **nos deux hooks seuls**
+     (`nvcc -c` / `gcc -c`) au lieu de tout llama.cpp - c'est eux qu'on teste ;
+   - `ggml_cuda_shfl_xor` a déménagé dans `common-reduce.cuh` (non inclus par le hook) ->
+     remplacé par `__shfl_xor_sync` directement dans le hook, patch régénéré
+     (`regen_xpv4_patch.py`).
 
 ## Ce qui reste
 
