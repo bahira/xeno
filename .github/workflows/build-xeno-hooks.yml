@@ -1,0 +1,51 @@
+name: Build XENO llama.cpp hooks (compile check)
+
+# The hooks in integrations/llama.cpp have never been compiled outside a notebook.
+# Compiling with nvcc needs no GPU, so a GitHub runner can prove they build.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ggml-org/llama.cpp
+          path: /tmp/llama.cpp
+          fetch-depth: 1
+
+      - name: Toolchain
+        run: |
+          nvcc --version || (echo "nvcc missing on this runner" && exit 1)
+          cmake --version | head -1
+          gcc --version | head -1
+
+      - name: Apply the XENO hooks
+        run: |
+          set -x
+          cd /tmp/llama.cpp
+          git apply "$GITHUB_WORKSPACE/integrations/llama.cpp/xeno_xpv4_cuda.patch"
+          git apply "$GITHUB_WORKSPACE/integrations/llama.cpp/xeno_bf16_ggml.patch"
+          git status --short | head -20
+
+      - name: Configure (CUDA, sm_75)
+        run: |
+          cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CURL=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+
+      - name: Compile ggml-cuda (the XPv4 hook) and llama (the BF16 hook)
+        run: |
+          set -o pipefail
+          cmake --build /tmp/llama.cpp/build -j"$(nproc)" --target ggml-cuda 2>&1 | tail -60
+          cmake --build /tmp/llama.cpp/build -j"$(nproc)" --target llama 2>&1 | tail -40
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "Both hooks compiled against llama.cpp $(git -C /tmp/llama.cpp rev-parse --short HEAD)." >> "$GITHUB_STEP_SUMMARY"
