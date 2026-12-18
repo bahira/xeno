@@ -35,8 +35,8 @@ def chunk_files(store: Path):
 
 
 def main():
-    gc_exe = Path(sys.argv[1])
-    cdc_exe = gc_exe.resolve().with_name(gc_exe.name.replace("xeno_gc", "xeno_cdc", 1))
+    gc_exe = Path(sys.argv[1]).resolve()
+    cdc_exe = gc_exe.with_name(gc_exe.name.replace("xeno_gc", "xeno_cdc", 1))
     assert cdc_exe.exists(), cdc_exe
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
