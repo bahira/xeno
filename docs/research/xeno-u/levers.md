@@ -61,6 +61,30 @@ vite ou avec moins de RAM ?
 - `xeno-moe` sur ce CPU : 0.43-1.00x.
 - Spéculatif sur CPU : 0.48-0.49x.
 
+## Nouveaux leviers intǸgrǸs (18/12/2026) - dǸcodage CPU
+
+Sources : `SpearVM` `c3c0279` (devenu un moteur de dǸcodage complet), `xnt-gpu`, CI
+`toks.yml` de `bahira/xeno`. Chaque ligne a ǸtǸ mesurǸe par un run (le ledger complet :
+`toks-ci.md`, `t4-gemv-ci.md`, `t4-champion.md`, `repo-survey.md`).
+
+| levier | chiffre mesurǸ | oǹ | statut |
+|---|---|---|---|
+| KV int8 certifiǸ (SpearVM `kv8`) : borne de score exacte + argmax certifiǸ avec fallback | 36 B/valeur vs 128 (3.56x plus petit), 75 % d'argmax certifiǸs, 0 dǸsaccord | CPU | portable vers `XenoExactKVHead` |
+| Shortlist `K` adaptatif certifiǸ (SpearVM `shortlist`) | argmax exact sur shortlist int8 + rescore fp32, K double jusqu'�� certification | CPU | mǦme idǸe que notre dǸcision "vǸrificateur" |
+| Attention C fusionnǸe (SpearVM) | **exacte** (diff 0.0) mais **0.66-0.73x de torch SDPA** au dǸcodage (1x256, 1x1024) ici ; son 12.94x est contre son propre numpy | CPU AVX2 | ne pas porter le kernel, porter la certification |
+| Attention linǸaire C (SpearVM) | T=2048 : **8.1 vs 270.3 ms = 33.17x** vs numpy naǻf | CPU AVX2 | intǸressant pour de longs contextes |
+| Fenêtre KV + cache RoPE glissant (SpearVM) | decode 1.10x / 1.26x / 1.69x / 2.86x �� ctx 32/64/128/256 ; RoPE 6.55x �� ctx 256 | CPU | bornǸ, exact |
+| PHOTON-lite (fenêtre bornǸe) | 8x de borne de cache, paritǸ de qualitǸ, decode 28.8 vs 43.2 ms | CPU | gagne en mǸmoire |
+| DǸcodeur `.xnt` CUDA (`xnt-gpu`) | bit-exact T4, 0.09 s GPU vs 0.36 s CPU = **3.9x** ; mode-3 occupancy ~2.5x prǸdit, en attente d'un run T4 | T4 | dǸj�� en #25 |
+| Batch CPU (CI `toks`) | Qwen 0.5B fp32 8.56 -> **74.86 tok/s �� B=64 (8.74x)** ; int8 2.72x �� B=1 mais **non exact** (4/48) ; SmolLM2-135M int8 34.42 -> **472.86 �� B=128 (13.7x)** ; `torch.compile` 0.99x | CPU runner | le batch reste le levier universel |
+| XL GEMV vs C | **8.76x** vs C -O3, **0.93x** vs C -ffast-math | CPU runner | XL gagne contre C standard seulement |
+| Qwen4-35B-A3B IQ2 sur T4 nue | **15.87 tok/s** decode (ncmoe=8), 3.50 �� ncmoe=41, prefill 84.17 | T4 + 12.7 GB RAM | sans High-RAM |
+| Prompt-lookup sur vrai Qwen | 1.80x synthǸtique (93 % d'acceptance), **1.07x** rǸel fp32 (19.6 %), 1.77x int8 mais inexact | CPU runner | l'acceptance rǸelle est basse |
+
+Ce qui ne change pas : toujours aucun gain de bout en bout sur un mod��le complet par la
+compression ni par les kernels seuls ; le batch et le CUDA graph restent les seuls
+multiplicateurs totaux prouvǸs (12.9-15.7x).
+
 ## Ce qu'il faudrait pour un vrai gain de bout en bout
 
 1. Brancher VocabHorizon et Hölder KV dans un vrai modèle (llama.cpp n'a aujourd'hui que le
