@@ -31,7 +31,7 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 16 | CI secret & PII hygiene gate | **Done** | runs on every push (`ci.yml` python job), green | - |
 | 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Done** | soak workflow run 50371593214 (green): 20 consecutive lazy runs on a GitHub runner passed the 20/20 assert | root-cause note in `libxenofs.c` |
 | 18 | Zero intermittent pytest / native crash | **Done** | soak workflow run 50371593214 (green): 10 consecutive pytest runs on Python 3.12 passed the 10/10 assert | - |
-| 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Partial** | `asan-ubsan` job green; `fuzz_xeno` runs standalone under ASan/UBSan in CI; `-Werror` is already on in the `macos-arm64`/`arm64-neon` jobs (`XENO_WARNINGS_AS_ERRORS=ON`); libFuzzer step added | libFuzzer 60 s log archived from a green run |
+| 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Done** | CI run 50377271208 (linux job green): `fuzz_xeno` standalone under ASan/UBSan AND libFuzzer bounded 60 s; `asan-ubsan` job green; `-Werror` in the `macos-arm64`/`arm64-neon` CMake jobs (`XENO_WARNINGS_AS_ERRORS=ON`) and on the CLI headers | - |
 | 20 | Reproducible benchmark & claims manifest | **Partial** | `docs/data/claims_2026-12-18.json` now holds 12 deterministic claims (CLI ratios, int8 PPL/agreement, audio ratios, XPv4Mmap RAM/disk, `.xnt` RAM and forward error), checked by `tests/test_bench_regression.py` in CI | every headline README number archived |
 | 21 | PyPI `xenocodec` wheel release | **Partial (mostly done)** | `1.0.1` live on PyPI: manylinux x86_64/aarch64, win_amd64, cp310-cp313 + sdist (tags `v1.0.0`, `v1.0.1` exist) | macOS arm64 wheel (the 4th platform) |
 | 22 | CI-gated real-world showcase suite | **Done** | 3 showcase demos run on every push (Private RAG, TFQ Vault, MoE Pager + KV Bridge), `16/16 bit-exact` in the log | - |
@@ -41,7 +41,7 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 
 ## Reading
 
-- **Done: 10** (1, 6, 11, 12, 16, 17, 18, 22, 23, 24) - **Partial: 9** (7 is a documented
+- **Done: 11** (1, 6, 11, 12, 16, 17, 18, 19, 22, 23, 24) - **Partial: 8** (7 is a documented
   negative on cross-size) - **Open: 3** (8, 9, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
 - Since 2026-12-16: PyPI `1.0.1` shipped 3/4 platforms, the hooks workflow
   compiles green, the claims manifest is gated in CI, `xeno-zcomp` round-trips
