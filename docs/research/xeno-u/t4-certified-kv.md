@@ -40,7 +40,7 @@ quadratique s'écroule.
 Bit-exact à chaque run (1024 blocs mode 1), CUDA 0.606-0.848 GB/s vs CPU 0.098-0.102 GB/s
 (**6-8.6x** selon le tenseur).
 
-## Mode 3 : le diagnostic final (run 5)
+## Mode 3 : diagnostic et correctif (résolu côté source)
 
 Mêmes 1024 blocs de poids encodés en mode 1 et mode 3, décodés sur GPU :
 
@@ -50,16 +50,22 @@ Mêmes 1024 blocs de poids encodés en mode 1 et mode 3, décodés sur GPU :
 | 3 | **13,478,932 mismatch (80 %)** | 8.12 | **4.132 (4.97x)** |
 
 - Les erreurs sont réparties uniformément sur les 4 streams (3.1-3.6M chacun), et le
-  premier écart (poids 1, stream 1) ne diffère que par l'exposant, mantisse identique.
+  premier écart (poids 1) ne diffère que par l'exposant, mantisse identique.
 - **Le payload est valide** : le décodeur CPU de référence (`xeno_v7e4_dec_blk`) le
   reconstruit à la perfection (1 bloc, 0 valeur fausse) une fois appelé correctement
   (`blk + 8`, après l'en-tête de 8 octets - mon premier test passait le bloc entier et
   bouclait à l'infini dans la renormalisation).
-- Verdict : **le chemin CUDA mode 3 de `xnt-gpu` est buggé** ; le 4.97x est le gain
-  d'occupancy attendu, mais il n'est pas citable tant que la sortie n'est pas exacte.
+- **Cause trouvée par un miroir CPU du kernel CUDA** (mêmes fonctions rc, copiées du
+  `.cu` ; 52 838 valeurs fausses reproduites) : le layout des nibbles v7 est entrelacé
+  par 16 - le poids e vit à l'octet `(e>>5)*16 + (e&15)`, nibble `(e>>4)&1` - et le
+  stream k porte les indices séquentiels `4i+k`, pas les poids `4i+k`. L'ancien code
+  décodait les bons symboles mais les assignait aux mauvais poids.
+- **Correctif** : `seq = ((e>>5)<<5) + 2*(e&15) + ((e>>4)&1)` puis `nibk[seq & 3][seq>>2]`.
+  Vérifié dans le miroir : **52 838 -> 0 valeur fausse sur 4 blocs**. Poussé dans
+  `xnt-gpu` (`01bfd4b`, repo ré-archivé après le push) - à re-tester sur T4.
 
 ## Next
 
-- Corriger le mode 3 de `xnt-gpu` (son kernel miroir du décodeur CPU) et re-tester.
+- Re-tester le mode 3 sur T4 (le notebook certifié clone xnt-gpu à neuf : il prendra le correctif).
 - La fenêtre certifiée : ne rien changer, elle est exacte ; l'élagage ne viendra que sur
   des têtes piquées.
