@@ -67,6 +67,10 @@ Run `50366477355` (4 threads) :
 - `xp_uc2` : Recall@1/10/50 = 100 %, Top-1 **831x** (49 983 QPS), Top-10 287.7x, Top-50 29.3x.
 - `test_vecdb_oracle` 0/108, `test_spin_chain` PASS, `x_sharp_p` fenêtre = complet à 9.9e-14,
   `test_libxpv4` PASS, `test_preconditioning` INT8 0.009-0.039 vs 0.089-0.111 brut.
+- Run suivant (`50367808348`, après fix du chemin superspear) : tout vert de bout en bout -
+  le crosscheck superspear passe aussi (parité JS/WASM 0.0e+0) et **`test_vecdb_oracle` sous
+  ASAN+UBSAN** passe (`halt_on_error`, `OMP_NUM_THREADS=1`), reproduisant leur « ASan/UBSan
+  propres » - le dernier claim de `VALIDATION-EXPERIMENTALE.md`.
 - Non reproductibles : `test_dream/lorenz/sel` (`/tmp/xpv4_core.h` absent du repo).
 
 Les chiffres CI dépassent ceux de leur log 8 cœurs à 1M (329.7x vs 270.2x en v3, 371.1x vs
