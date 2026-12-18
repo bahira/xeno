@@ -1,0 +1,64 @@
+name: silicon-upstream
+
+# Re-runs the CPU-only demos of alesha-pro/weird-silicon at a pinned commit, to
+# check their bit-exact claims on our CI. No GPU needed. The raw logs are kept
+# as an artifact.
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/silicon-upstream.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WEIRD_SHA: 063d4e43b0018a066648b13bc0c42a55a02f220c
+
+jobs:
+  cpu-demos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone weird-silicon at the pinned commit
+        run: |
+          git clone https://github.com/alesha-pro/weird-silicon.git
+          cd weird-silicon
+          git checkout "$WEIRD_SHA"
+          git log --oneline -1
+
+      - name: ffmpeg
+        run: |
+          if ! command -v ffmpeg; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -1
+
+      - name: "01-silicon-bframe: a 32-layer CNN inside an H.264 decoder, bit-exact"
+        run: |
+          cd weird-silicon
+          python3 01-silicon-bframe/run_demo.py --verify-bit-exact 2>&1 | tee ../01.log | tail -10
+
+      - name: "04-lazarus-crc: wheel resurrection replay (stdlib only)"
+        run: |
+          cd weird-silicon
+          python3 04-lazarus-crc/proof/replay.py 2>&1 | tee ../04.log
+
+      - name: "02-pte-tuning: MMU adapter demo (C, AVX2)"
+        run: |
+          cd weird-silicon
+          gcc -O3 -mavx2 -mfma -fopenmp 02-pte-tuning/pte_mmu_demo.c -o /tmp/pte_demo -lm
+          OMP_NUM_THREADS=4 /tmp/pte_demo --synthetic \
+            02-pte-tuning/adapters/adapter_sql_json.pte \
+            02-pte-tuning/adapters/adapter_style_math.pte 0 2>&1 | tee ../02.log | tail -8
+
+      - name: "05-codec-puppet: H.264 motion-vector puppet audit (CPU)"
+        run: |
+          cd weird-silicon
+          python3 05-codec-puppet/verify_h264_puppet.py 05-codec-puppet/demo/puppet_demo.h264 --cpu-only 2>&1 | tee ../05.log | tail -8
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: silicon-upstream-logs
+          path: "*.log"
