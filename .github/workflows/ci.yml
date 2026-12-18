@@ -67,6 +67,11 @@ jobs:
           ./xeno_audio t /tmp/t2_3.wav
       - name: Claims manifest (SSS-D3 - archived numbers self-describing and in range)
         run: python3 tests/test_bench_regression.py
+      - name: Fuzz harness (ASan/UBSan, standalone deterministic)
+        run: |
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -mavx2 -mbmi2 -mfma -fopenmp \
+              tests/fuzz_xeno.c -I core -o /tmp/fuzz_xeno -lm
+          /tmp/fuzz_xeno
       - name: Core v7 demo (32 MiB bit-exact)
         run: ./xeno_lib
       - name: XENO-OS v2 (LD_PRELOAD VFS bit-exact, tous conteneurs)

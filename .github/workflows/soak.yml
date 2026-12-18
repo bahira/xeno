@@ -1,0 +1,57 @@
+name: Soak (repeated green runs)
+
+# Top 25 #17/#18: proves stability over many repeats instead of one lucky run.
+# Runs in CI on purpose - the local box is low-end and often saturated.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 6'
+
+jobs:
+  osfs-lazy-20x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build osfs
+        run: gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl -Wall
+      - name: osfs_lazy_test.sh x20 (item #17: target 20/20)
+        run: |
+          pass=0
+          for i in $(seq 1 20); do
+            if XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 bash tests/osfs_lazy_test.sh > /tmp/lazy_$i.log 2>&1; then
+              pass=$((pass+1))
+            else
+              echo "run $i FAILED"; tail -25 /tmp/lazy_$i.log
+            fi
+          done
+          echo "lazy: $pass/20"
+          [ "$pass" -eq 20 ]
+
+  pytest-10x:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest, numpy & CPU torch
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Build the XPv4 shared library
+        run: gcc -O3 -mavx2 -mfma -fopenmp -ffp-contract=off -std=c99 -shared -fPIC -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
+      - name: pytest x10 (item #18: target 10/10)
+        env:
+          PYTHONPATH: bindings/python
+        run: |
+          pass=0
+          for i in $(seq 1 10); do
+            if python -m pytest tests/ xeno_py/tests -q > /tmp/py_$i.log 2>&1; then
+              pass=$((pass+1))
+            else
+              echo "run $i FAILED"; tail -30 /tmp/py_$i.log
+            fi
+          done
+          echo "pytest: $pass/10"
+          [ "$pass" -eq 10 ]

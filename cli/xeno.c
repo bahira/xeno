@@ -40,9 +40,19 @@ static void default_dec_name(const char *in, char *out, size_t cap){
     if(l>5&&!strcmp(in+l-5,".xn27")) snprintf(out,cap,"%.*s",(int)l-5,in);
     else snprintf(out,cap,"%s.out",in);
 }
+// Long aliases for the one-letter commands (Top 25 #15: one entrypoint).
+static char cmd_letter(const char *s){
+    static const struct { const char *word; char cmd; } alias[] = {
+        {"compress",'c'}, {"decompress",'d'}, {"test",'t'}, {"bench",'b'},
+        {"info",'i'}, {"pack",'p'}, {"unpack",'u'}, {"route",'r'},
+    };
+    if(!s[1]) return s[0];
+    for(size_t i=0;i<sizeof alias/sizeof alias[0];i++) if(!strcmp(s,alias[i].word)) return alias[i].cmd;
+    return 0;
+}
 
-int main(int argc,char **argv){
-    if(argc<3){ fprintf(stderr,
+static int usage(void){
+    fprintf(stderr,
         "xeno \xe2\x80\x94 compression sans perte XENO-2765 (auto-routeur entropique, bit-exact)\n"
         "  xeno c <in> [out]     compresser\n"
         "  xeno d <in> [out]     decompresser (restaure le nom sans .xn27)\n"
@@ -52,8 +62,16 @@ int main(int argc,char **argv){
         "  xeno p <u16le> [out]  pack BF16, routeur par bloc v7/v7e/raw (pad 16384)\n"
         "  xeno u <packed> [out] unpack BF16 (v1 = v7 fixe, v2 = routeur)\n"
         "  xeno r <u16le>        route BF16 via Unified-4K (Top7/v7/v6 par tuile),\n"
-        "                        verification bit-exact, n'ecrit rien\n"); return 1; }
-    char cmd=argv[1][0]; uint64_t n; uint8_t *in=slurp(argv[2],&n);
+        "                        verification bit-exact, n'ecrit rien\n"
+        "  aliases longs : compress decompress test bench info pack unpack route\n"
+        "  ex. : xeno test README.md   ( == xeno t README.md )\n"); return 1; }
+
+int main(int argc,char **argv){
+    if(argc>=2 && (!strcmp(argv[1],"--help")||!strcmp(argv[1],"-h")||!strcmp(argv[1],"help"))){ usage(); return 0; }
+    if(argc<3) return usage();
+    char cmd=cmd_letter(argv[1]);
+    if(!cmd){ fprintf(stderr,"commande inconnue '%s'\n",argv[1]); return 1; }
+    uint64_t n; uint8_t *in=slurp(argv[2],&n);
 
     if(cmd=='c'||cmd=='t'){
         uint8_t *comp=malloc((size_t)n*2+65536); uint8_t mode=0;
