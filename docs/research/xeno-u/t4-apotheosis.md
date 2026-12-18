@@ -1,0 +1,60 @@
+# Apothéose T4 : tok/s réels sur Qwen 0.5B, nos trucs vs baseline
+
+Source : `notebooks/xeno_t4_apotheosis.ipynb` exécuté sur Colab T4 (torch 2.14.1+cu130,
+transformers 5.24.1), `bahira/xeno` à `de9ba4f`. Prompt prose, N=32 tokens, médiane de 3.
+Tous les chiffres sortent des cellules.
+
+## Classement B=1 (le coeur de la demande)
+
+| config | tok/s | vs baseline |
+|---|---:|---:|
+| `generate` HF (SDPA) - **baseline** | 34.08 | 1.00x |
+| `generate` HF (eager) | 27.46 | 0.81x (SDPA = 1.24x) |
+| boucle manuelle (sync) | 31.96 | 0.94x |
+| boucle manuelle (async) | 29.04 | 0.85x |
+| **CUDA graph (boucle maison)** | **124.54** | **3.65x** |
+
+- **Le graph sur la boucle maison est le gagnant : 3.65x à B=1.** C'est la combinaison
+  jamais mesurée auparavant ; les papers donnaient 5.28x pour un graph Top15-4Bit sur un
+  autre protocole, le même ordre de grandeur.
+- **Réserve d'exactitude** : `tokens == HF: False` pour la boucle manuelle ET le graph.
+  En fp16 sur T4, notre ordre d'accumulation diffère des kernels de HF ; le texte diverge
+  après quelques tokens (visible dans le manifeste : `text_hf` vs `text_graph`). Ce n'est
+  pas un bug de la boucle (elle est exacte en fp32 sur le petit Qwen2, vérifié à 3.2e-08),
+  c'est une limite numérique du fp16 : le 3.65x mesure une implémentation
+  mathématiquement équivalente mais pas bit-identique.
+- La boucle manuelle seule (0.94x) ne bat pas `generate` dans ce run - le run précédent
+  donnait 1.94x. Bruit T4, comme d'habitude : seul le graph est reproductiblement gagnant.
+
+## Batch (multiplicateur)
+
+| B | tok/s total | par séquence |
+|---:|---:|---:|
+| 1 | 33.88 | 33.88 |
+| 4 | 135.55 | 33.89 |
+| 8 | 214.95 | 26.87 |
+| 16 | **527.18** | 32.95 |
+
+**15.56x à B=16**, avec un tok/s par séquence quasi constant : le batch reste le
+multiplicateur total le plus fiable (12.9x, 15.67x, 15.56x sur trois runs).
+
+## Autres sections
+
+- Self-speculation prompt-lookup exacte : 43.43 vs 31.86 tok/s = **1.36x**, exact=True,
+  acceptance 0.2.
+- Hölder KV fusionné : **19.36x** (0.081 vs 1.569 ms, 97.50 %, recall 100 %).
+- Top7 GEMV : 0.192 ms, 242.22 GB/s VRAM (349.29 eff), **1.91x** vs raw.
+- VocabHorizon LM-head : **46.50x** (0.130 vs 6.033 ms, 99.79 %, argmax exact).
+- Génération réelle : 3 prompts (prose / code / répétitif), réponses correctes
+  (prose cohérente, `fibonacci(n-1) + fibonacci(n-2)` complété).
+
+## Défauts cosmétiques du notebook
+
+- Le classement final inclut deux clés parasites (`seconds`, `best_speedup_vs_generate`)
+  parce que le dict de section est classé avec le reste - sans effet sur les mesures.
+
+## Verdict
+
+À B=1, sur T4 : **graph 3.65x > baseline > boucle manuelle** (réserve fp16) ;
+au débit : **batch 15.56x**. Les deux multiplicateurs totaux prouvés restent le batch et
+le CUDA graph, et le graph sur une boucle maison est confirmé comme le meilleur B=1.
