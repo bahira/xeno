@@ -1,0 +1,61 @@
+name: silicon
+
+# Runs the CPU-only experiments inspired by alesha-pro/weird-silicon:
+#   - xeno_repair: exact recovery of zeroed holes by GF(2) CRC32 algebra + MITM
+#   - pte_swap_demo: page-table adapters over a read-only shared file (Linux)
+# No GPU needed; the raw logs are kept as an artifact.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build xeno_repair (-Werror)
+        run: |
+          gcc -O3 -std=c11 -Wall -Wextra -Werror tools/xeno_repair.c -o xeno_repair
+      - name: Build xeno_repair under ASAN+UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          gcc -O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            tools/xeno_repair.c -o xeno_repair_asan
+      - name: Exact recovery test (4 holes x 256 candidates = 4.29B joint space)
+        run: |
+          mkdir -p logs
+          python3 tests/xeno_repair_test.py ./xeno_repair 2>&1 | tee logs/repair.log
+      - name: Same test under ASAN+UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: python3 tests/xeno_repair_test.py ./xeno_repair_asan 2>&1 | tee logs/repair_asan.log | tail -3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: silicon-repair-logs
+          path: logs/
+
+  pte:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build pte_swap_demo (-Werror)
+        run: |
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tests/pte_swap_demo.c -o pte_swap_demo
+      - name: Run (page-table adapters, hybrid view, hot-switch, fork)
+        run: |
+          mkdir -p logs
+          ./pte_swap_demo 2>&1 | tee logs/pte.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: silicon-pte-logs
+          path: logs/
