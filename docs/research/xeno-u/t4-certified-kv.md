@@ -29,11 +29,11 @@ plus qu'elle ne rapporte en vitesse** à cette taille (boucle Python + scatter).
 |---|---|
 | 1024 | 0.49 / 0.41 / 0.70 / 0.64 |
 | 2048 | 1.04 / 0.73 / 0.98 / 0.94 |
-| 4096 | **1.54 / 1.59 / 1.59 / 1.30** |
+| 4096 | **1.54 / 1.59 / 1.59 / 1.30 / 1.07** |
 
-Exacte en f64 à chaque run (diff ≤ 1.3e-10). Verdict : sur T4, le O(N) ne gagne qu'au-delà
-de ~2-4K tokens (1.3-1.6x à 4096, jamais < 1 à 1024), contrairement au CPU 2 cœurs où le
-quadratique s'écroule.
+Exacte en f64 à chaque run (diff ≤ 1.42e-10). Verdict : sur T4, le O(N) ne gagne qu'au-delà
+de ~2-4K tokens et de façon variable (1.07-1.59x à 4096, jamais < 1 à 1024), contrairement
+au CPU 2 cœurs où le quadratique s'écroule.
 
 ## `.xnt` CUDA (xnt-gpu)
 
@@ -62,7 +62,11 @@ Mêmes 1024 blocs de poids encodés en mode 1 et mode 3, décodés sur GPU :
   décodait les bons symboles mais les assignait aux mauvais poids.
 - **Correctif** : `seq = ((e>>5)<<5) + 2*(e&15) + ((e>>4)&1)` puis `nibk[seq & 3][seq>>2]`.
   Vérifié dans le miroir : **52 838 -> 0 valeur fausse sur 4 blocs**. Poussé dans
-  `xnt-gpu` (`01bfd4b`, repo ré-archivé après le push) - à re-tester sur T4.
+  `xnt-gpu` (`01bfd4b`, repo ré-archivé après le push).
+- **RE-TESTÉ SUR T4 (run 6) : CONFIRMÉ.** Mode 1 : 0/16,777,216 mismatch, 48.81 ms,
+  0.687 GB/s. Mode 3 : **0/16,777,216 mismatch**, 8.70 ms, **3.858 GB/s = 5.62x**.
+  Le gain d'occupancy (2 vs ~5 blocs/SM, prédit ~2.5x) est mesuré à **5.62x**,
+  bit-exact des deux côtés.
 
 ## Next
 
