@@ -109,8 +109,43 @@ chiffres ci-dessous viennent des logs de ce run ; aucun n'est estimé.
   rejetée ; magic invalide, modes 6/127, header tronqué/vide, limites CLI
   invalides (0, -1, abc) rejetés.
 - **Limite** : c'est un garde-fou *préflight* ; le durcissement du décodeur nu
-  (`xeno_decompress_auto` : valider `on` contre le payload) reste à faire.
+  est fait dans la suite ci-dessous.
 - **Effort** : S.
+
+### 5b. Durcissement du décodeur nu (suite directe de `xeno_guard`)
+
+- **Problème** : `xeno_decompress_auto` faisait confiance à la taille déclarée
+  dans l'en-tête XN27 (copie brute `on` octets sans vérifier le payload,
+  allocation workspace non bornée) et les décodeurs lisaient des champs non
+  fiables : `sn`/`pidx` BWT, `W*H` image, longueurs de lanes tANS.
+- **Correctifs** (`core/xeno_core.h`) :
+  - `xeno_decompress_auto` rejette mode > 5, taille déclarée qui déborderait
+    le workspace, mode raw avec `on > pln`, modes 2/5 avec `on` non multiple
+    de 4 ; vérifie l'échec d'allocation ; retourne 0 si un décodeur rejette le
+    flux au lieu de prétendre avoir décodé `on` octets.
+  - tANS : chaque lecture est bornée par la longueur du flux (`ilen`), la
+    somme des lanes doit tenir dans le payload, la table de fréquences doit
+    sommer à L=1024, l'index de table est masqué et les décalages de bits sont
+    bornés (UB sur flux corrompus).
+  - BWT (`m4`) : `sn` borné par la taille de sortie, `pidx < sn`, allocations
+    vérifiées, LZP borné en sortie et en références arrière.
+  - Image (`m3`) : `W*H` sans overflow et `W*H*3` dans la taille déclarée.
+  - Lanes (`m2`/`m5`) : chaque longueur de lane doit tenir dans le payload.
+  - Les anciennes signatures restent disponibles en wrappers (benches, CLI,
+    libxenofs inchangés).
+- **Test hostile** : `tests/xeno_dec_hostile_test.c` - 8 en-têtes forgés
+  (taille brute > payload, u64 max, mode 6, `on` non multiple de 4, `W*H`
+  overflow, `sn` > sortie, `pidx` hors `sn`, lane > payload), roundtrip
+  bit-exact, puis sweep de 122 troncatures et 108 corruptions d'un octet sur
+  un flux réel, le tout rejoué sous ASAN+UBSAN en CI.
+- **Mesures CI** : integrity run **50400030796** - hostile test vert en normal
+  et ASAN+UBSAN, golden XN27 inchangés, les 9 outils verts. Le premier run du
+  test (50399395603) a exposé un vrai UB de décalage sur flux corrompu,
+  corrigé par `7dc8780`.
+- **Limite restante** : `xeno_dec_m1` (range coder) reste void et hors de ce
+  test ; `decompress_auto` retourne `on` pour un flux m1 tronqué (contenu
+  rejeté en aval par SHA-256).
+- **Effort** : M.
 
 ### 6. Vecteurs golden + gate de déterminisme multi-builds
 
@@ -223,6 +258,11 @@ chiffres ci-dessous viennent des logs de ce run ; aucun n'est estimé.
   `aa28e31`) : 9 builds `-Werror`, 9 tests + 9 tests ASAN+UBSAN, gate golden
   gcc -O0/-O2/-O3 + clang -O2 et dét driver ASAN - tous verts ; logs en
   artefacts du run.
+- bahira/xeno, workflow `integrity.yml`, run **50400030796** (commit `7dc8780`) :
+  durcissement du décodeur nu - hostile test (`tests/xeno_dec_hostile_test.c`)
+  vert en normal et sous ASAN+UBSAN, golden XN27 inchangés, 9 outils verts ;
+  runs `CI` 50400030865, `XENO-SPEAR` 50400030847 et `silicon` 50400030836
+  verts sur le même commit.
 - Run **50386390355** : premier run avec `pipefail`, il a exposé deux vrais
   défauts que le run précédent **50385177010** (rapporté `success` par
   GitHub) masquait : le `tee` avalait le code de sortie des tests, alors que
@@ -240,4 +280,5 @@ chiffres ci-dessous viennent des logs de ce run ; aucun n'est estimé.
 | Déterminisme XN27 modes 0..5 sur gcc -O0/-O2/-O3 + clang -O2 | TRUE (CI 50386917681) |
 | Déduplication CDC mesurée (19.6 % d'octets pour +0.34 % de taille) | TRUE sur ces données (data-dependent) |
 | Gain shuffle (56.1 % du XN27 sur sine16) | TRUE sur ces données (data-dependent) |
+| Décodeur nu borné (tailles, géométrie, BWT, lanes, tANS) | TRUE (CI 50400030796, hostile test sous ASAN+UBSAN) |
 | Le run 50385177010 était réellement vert | FALSE : il était vert au sens de GitHub, mais ses logs ASAN contenaient un débordement réel |
