@@ -30,6 +30,11 @@ jobs:
           set -x
           cd /tmp/llama.cpp
           git apply "$GITHUB_WORKSPACE/integrations/llama.cpp/xeno_xpv4_cuda.patch"
+          # the BF16 patch compiles the hook, so its sources must be next to it
+          cp "$GITHUB_WORKSPACE/integrations/llama.cpp/xeno_ggml_hook.c" ggml/src/ggml-cpu/
+          cp "$GITHUB_WORKSPACE"/core/bf16/xeno_bf16_v3.c "$GITHUB_WORKSPACE"/core/bf16/xeno_bf16_v3.h \
+             "$GITHUB_WORKSPACE"/core/bf16/xeno_container.h "$GITHUB_WORKSPACE"/core/bf16/xeno_platform.h \
+             ggml/src/ggml-cpu/
           git apply "$GITHUB_WORKSPACE/integrations/llama.cpp/xeno_bf16_ggml.patch"
           git status --short | head -20
 
