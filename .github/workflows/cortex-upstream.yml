@@ -49,7 +49,9 @@ jobs:
           cd cortex
           python -m unittest discover -s tests -p "test_ncpu_coprocessor.py" -v 2>&1 | tee ../logs/ncpu.log
           python -m unittest discover -s tests -p "test_symbiote_bus.py" -v 2>&1 | tee ../logs/symbiote_bus.log
-          python -m unittest discover -s tests -p "test_symbiote_cotrain.py" -v 2>&1 | tee ../logs/symbiote_cotrain.log
+          # test_symbiote_cotrain.py is plain pytest-style functions (unittest runs 0)
+          pip install -q --only-binary=:all: pytest
+          python -m pytest tests/test_symbiote_cotrain.py -q 2>&1 | tee ../logs/symbiote_cotrain.log
 
       - uses: actions/upload-artifact@v4
         if: always()
