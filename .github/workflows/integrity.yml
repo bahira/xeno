@@ -1,0 +1,51 @@
+name: integrity
+
+# Storage/integrity tools added on 2026-12-18 (new Top 10 must-haves):
+# erasure coding, self-verifying bundles, seekable block streams, Merkle seals,
+# content-defined dedup, carving, guard, secret sharing, golden vectors, HMAC.
+# No GPU needed; raw logs stay as workflow artifacts.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build xeno_ec and xeno_bundle (-Werror)
+        run: |
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_ec.c -o xeno_ec
+          gcc -O2 -std=c11 -Wall -Wextra -Werror -mavx2 -mbmi2 -mfma \
+            -I core tools/xeno_bundle.c -o xeno_bundle -lm
+      - name: Build under ASAN+UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          gcc -O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            tools/xeno_ec.c -o xeno_ec_asan
+          gcc -O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -mavx2 -mbmi2 -mfma -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
+      - name: Run erasure-coding and bundle tests
+        run: |
+          mkdir -p logs
+          python3 tests/xeno_ec_test.py ./xeno_ec 2>&1 | tee logs/ec.log
+          python3 tests/xeno_bundle_test.py ./xeno_bundle 2>&1 | tee logs/bundle.log
+      - name: Same tests under ASAN+UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          python3 tests/xeno_ec_test.py ./xeno_ec_asan 2>&1 | tee logs/ec_asan.log
+          python3 tests/xeno_bundle_test.py ./xeno_bundle_asan 2>&1 | tee logs/bundle_asan.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integrity-logs
+          path: logs/
