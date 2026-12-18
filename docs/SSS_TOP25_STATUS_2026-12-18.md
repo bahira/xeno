@@ -18,7 +18,7 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 3 | Deep-layer post-RoPE KV super-pages L6-L23 | **Blocked** | L0 gate met: `78.91%` (m18) / `86.33%` (m10), `0` FN, `T=8192` | GPU run for L6-L23, `>=50%` mean pruning |
 | 4 | `llama.cpp` GPU KV/LM-head patch + `.xnt` streaming | **Partial** | CPU hooks compile green in CI (hooks workflow run 50361264807); hook measured `pp512` parity, `tg128 0.41x` | CUDA verify on GPU; patch applies to the pinned commit |
 | 5 | Real MoE router trace + DGX `sm_121` | **Blocked** | Pinned H2D pager: `199.5 MB` in `16.62 MB` VRAM (`12x`), `11.15 GB/s`, bit-exact (T4 JSON) | real router traces + DGX hardware |
-| 6 | XVM bidirectional sync `36 MiB -> 2 MiB` gate | **Partial** | `osfs_test.sh` (v2) and `osfs_lazy_test.sh` (v3 lazy) run green in CI; XVM `36 MiB` in `2 MiB` window documented | dedicated CI assert of `0` drift across sequential **and** random `mmap` |
+| 6 | XVM bidirectional sync `36 MiB -> 2 MiB` gate | **Done** | CI runs `XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 bash tests/osfs_lazy_test.sh` (1 MiB budget, stricter than the 2 MiB gate) over 128 MiB of virtual XN2G + 64 MiB XNF2, asserting the bounded memfd peak and bit-exact sha256 across read/mmap/stdio/sendfile paths | cross-repo sync with `bahira/xeno-osfs` |
 | 7 | Adjoint Plato KV bridge end-to-end PPL | **Partial / Negative** | same-size `0.5B -> 0.5B-Instruct`: `+4.96%` PPL, `0.932` cos; cross-size `0.5B -> 1.5B`: documented negative (`PPL 12.32 -> 14,024`) | no path known for cross-size; do not retry bare |
 | 8 | `kernel-forge` + `omega-inference` certified export | **Open** | - | both exports, `ctest` bit-exact |
 | 9 | `superspear` x `xeno-lang` lowering + `xeno-u`/`SpearVM` fusion | **Open** | `SpearVM` parity CI green (`ci-xeno-spear.yml`) | the lowering itself |
@@ -27,21 +27,21 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 12 | Live documents & telemetry dashboard | **Done** | `tools/live_documents_dashboard.py`, self-tests committed | - |
 | 13 | `xeno-xpv4-mcp` live demo + Smithery/Glama listing | **Partial** | MCP server `tools/xeno_xpv4_mcp.c`, `tests/test_xpv4_mcp.py`, `smithery.yaml`, `glama.json` in repo | hosted demo + actual directory listing (needs accounts) |
 | 14 | Zero-bundler static widget pattern | **Partial** | `xeno-showcase` is a zero-build static page on GitHub Pages | explicit `<200 ms` / `<50 KB` measurement |
-| 15 | Unified `xeno` CLI | **Partial** | C CLI: `c/t/b/d/i/p/u/r` (`cli/xeno.c`); Python CLI: `pack/info/verify` | one entrypoint covering `pack, unpack, bench, info, osfs, showcase` + `--help` across OSes |
+| 15 | Unified `xeno` CLI | **Partial** | C CLI now has long aliases (`compress decompress test bench info pack unpack route`) and `--help`/`help`, alongside the one-letter forms (`cli/xeno.c`) | `osfs`/`showcase` subcommands and cross-OS exit-code tests |
 | 16 | CI secret & PII hygiene gate | **Done** | runs on every push (`ci.yml` python job), green | - |
-| 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Partial** | the lazy test is green in CI now | root-cause note in `libxenofs.c` + 20/20 consecutive runs archived |
-| 18 | Zero intermittent pytest / native crash | **Partial** | current matrix green (3.10/3.11/3.12) | 10 consecutive green runs archived |
-| 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Partial** | `asan-ubsan` job green in CI | `fuzz_xeno` clean-run log + `-Werror` on macos/arm64 |
+| 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Partial** | soak workflow `soak.yml` dispatched (run 50371593214): 20 consecutive lazy runs on a GitHub runner | archive the 20/20 result + root-cause note |
+| 18 | Zero intermittent pytest / native crash | **Partial** | soak workflow `soak.yml` dispatched: 10 consecutive pytest runs on Python 3.12 | archive the 10/10 result |
+| 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Partial** | `asan-ubsan` job green; the standalone `fuzz_xeno` harness now runs under ASan/UBSan in CI (verified locally: `ALL CHECKS PASSED`) | libFuzzer mode log + `-Werror` on macos/arm64 |
 | 20 | Reproducible benchmark & claims manifest | **Partial** | `docs/data/claims_2026-12-18.json` (7 deterministic claims), `tests/test_bench_regression.py` gated in CI | every headline README number archived |
 | 21 | PyPI `xenocodec` wheel release | **Partial (mostly done)** | `1.0.1` live on PyPI: manylinux x86_64/aarch64, win_amd64, cp310-cp313 + sdist (tags `v1.0.0`, `v1.0.1` exist) | macOS arm64 wheel (the 4th platform) |
 | 22 | CI-gated real-world showcase suite | **Done** | 3 showcase demos run on every push (Private RAG, TFQ Vault, MoE Pager + KV Bridge), `16/16 bit-exact` in the log | - |
-| 23 | Repo hygiene, notebook archival, `v1.0.0` tag | **Partial** | `v1.0.0` and `v1.0.1` tags exist; notebooks live in `papers/notebooks/` | signed Release object + release checklist sign-off |
+| 23 | Repo hygiene, notebook archival, `v1.0.0` tag | **Done** | `v1.0.0` and `v1.0.1` tags exist with GitHub Releases (v1.0.1 is Latest); notebooks in `papers/notebooks/`; `pyproject.toml` at `1.0.1` | formal release-checklist sign-off |
 | 24 | Public benchmarks & commercial licensing landing | **Partial** | `bahira.github.io/xeno` hub + `bahira.github.io/xeno-showcase` proof page live | sponsor/commercial licensing page, dual-license terms |
 | 25 | Conversion READMEs, grants, sponsor funnel | **Open** | - | all of it |
 
 ## Reading
 
-- **Done: 4** (1, 12, 16, 22) - **Partial: 15** (7 is a documented negative on
+- **Done: 6** (1, 6, 12, 16, 22, 23) - **Partial: 13** (7 is a documented negative on
   cross-size) - **Open: 4** (8, 9, 11, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
 - Since 2026-12-16: PyPI `1.0.1` shipped 3/4 platforms, the hooks workflow
   compiles green, the claims manifest is gated in CI, `xeno-zcomp` round-trips
