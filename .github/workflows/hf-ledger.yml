@@ -68,6 +68,9 @@ jobs:
               repo_id="ichibanm/xeno-u-proof-ledger",
               repo_type="dataset",
               commit_message="sync docs/ from bahira/xeno",
+              # CI logs carry ANSI escapes, so HF sees them as binary and rejects the
+              # commit; they already live in the git repo, the ledger mirrors docs.
+              ignore_patterns=["data/ci/*.log"],
           )
           print("uploaded docs/")
           PY
