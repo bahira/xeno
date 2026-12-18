@@ -12,11 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/checkout@v5
-        with:
-          repository: ggml-org/llama.cpp
-          path: /tmp/llama.cpp
-          fetch-depth: 1
+      - name: Clone llama.cpp
+        run: git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
 
       - name: Toolchain
         run: |
