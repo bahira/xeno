@@ -1,4 +1,4 @@
-// xeno_stream - seekable block-framed compressed stream (.xbs, XBS1).
+﻿// xeno_stream - seekable block-framed compressed stream (.xbs, XBS1).
 //
 // A large file is cut into fixed-size blocks, each compressed independently with
 // the XN27 auto-router.  Every block stores SHA-256 of its stored bytes and of
@@ -250,6 +250,7 @@ static int cmd_encode(int argc, char **argv) {
     write_exact(fo, hdr, XBS_HDR);
     if (fclose(fo) != 0) die("close failed", NULL);
     fclose(fi);
+    remove(outp); /* Windows rename does not replace an existing file */
     if (rename(tmp, outp) != 0) {
         remove(tmp);
         free(tmp); free(raw); free(comp); free(ents);
@@ -365,6 +366,7 @@ static int cmd_decode(int argc, char **argv) {
         free(tmp); free(stored); free(raw);
         die("whole-file SHA-256 mismatch", NULL);
     }
+    remove(argv[3]); /* Windows rename does not replace an existing file */
     if (rename(tmp, argv[3]) != 0) {
         remove(tmp); free(tmp); free(stored); free(raw); die("rename failed", argv[3]);
     }
@@ -420,6 +422,7 @@ static int cmd_extract(int argc, char **argv) {
     }
     if (fclose(fo) != 0) { remove(tmp); die("close failed", NULL); }
     fclose(fi);
+    remove(argv[3]); /* Windows rename does not replace an existing file */
     if (rename(tmp, argv[3]) != 0) {
         remove(tmp); free(tmp); free(stored); free(raw); die("rename failed", argv[3]);
     }

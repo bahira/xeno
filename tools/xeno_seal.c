@@ -206,6 +206,7 @@ static void write_file_atomic(const char *path, const uint8_t *buf, size_t n) {
     if (!f) { free(tmp); die("cannot create temp", path); }
     if (n && fwrite(buf, 1, n, f) != n) { fclose(f); remove(tmp); free(tmp); die("write failed", path); }
     if (fclose(f) != 0) { remove(tmp); free(tmp); die("close failed", path); }
+    remove(path); /* Windows rename does not replace an existing file */
     if (rename(tmp, path) != 0) { remove(tmp); free(tmp); die("rename failed", path); }
     free(tmp);
 }
@@ -456,9 +457,248 @@ static int cmd_spot(int argc, char **argv) {
     return 0;
 }
 
+// --- multiproof: one proof for many leaves ---
+//
+// XMP1 (LE): "XMP1" | u32 ver=1 | u32 leaves | u32 n_idx | u32 n_nodes |
+//   u32 flags=0 | u32 reserved=0 | root[32] | indices[n_idx] u32 |
+//   nodes[n_nodes] = (u32 level, u32 pos, hash[32]), sorted by (level, pos).
+// The nodes are the union of the inclusion paths, so verifying k leaves costs
+// k leaves + the shared nodes instead of k separate sibling lists.
+#define XMP_HDR 60
+#define XMP_MAX_IDX 64
+#define XMP_MAX_NODES 2048
+
+typedef struct { uint32_t level, pos; uint8_t h[32]; } MpNode;
+
+static uint32_t level_size(uint32_t n, uint32_t lv) {
+    for (uint32_t i = 0; i < lv && n > 1; i++) n = (n + 1) / 2;
+    return n;
+}
+
+static int mp_node_exists(const MpNode *a, uint32_t n, uint32_t lv, uint32_t pos) {
+    for (uint32_t i = 0; i < n; i++) if (a[i].level == lv && a[i].pos == pos) return 1;
+    return 0;
+}
+
+static int mp_node_find(const MpNode *a, uint32_t n, uint32_t lv, uint32_t pos) {
+    for (uint32_t i = 0; i < n; i++) if (a[i].level == lv && a[i].pos == pos) return (int)i;
+    return -1;
+}
+
+static int mp_cmp(const void *x, const void *y) {
+    const MpNode *a = (const MpNode *)x, *b = (const MpNode *)y;
+    if (a->level != b->level) return a->level < b->level ? -1 : 1;
+    if (a->pos != b->pos) return a->pos < b->pos ? -1 : 1;
+    return 0;
+}
+
+static uint32_t collect_multiproof(const uint8_t *leaves, uint32_t n,
+                                   const uint32_t *idx, uint32_t ni,
+                                   MpNode *out, uint32_t max_out) {
+    uint8_t *cur = xmalloc((size_t)n * 32), *nxt = xmalloc((size_t)n * 32);
+    memcpy(cur, leaves, (size_t)n * 32);
+    uint32_t *ci = xmalloc((size_t)ni * sizeof *ci);
+    for (uint32_t i = 0; i < ni; i++) ci[i] = idx[i];
+    uint32_t sz = n, cnt = 0, lv = 0;
+    while (sz > 1) {
+        for (uint32_t i = 0; i < ni; i++) {
+            uint32_t sib = ci[i] ^ 1;
+            if (sib < sz && !mp_node_exists(out, cnt, lv, sib)) {
+                if (cnt >= max_out) { free(cur); free(nxt); free(ci); return 0; }
+                out[cnt].level = lv; out[cnt].pos = sib;
+                memcpy(out[cnt].h, cur + (size_t)sib * 32, 32);
+                cnt++;
+            }
+        }
+        uint32_t nsz = (sz + 1) / 2;
+        for (uint32_t j = 0; j < nsz; j++) {
+            uint32_t a = 2 * j;
+            if (a + 1 < sz) node_hash(cur + (size_t)a * 32, cur + (size_t)(a + 1) * 32,
+                                      nxt + (size_t)j * 32);
+            else memcpy(nxt + (size_t)j * 32, cur + (size_t)a * 32, 32);
+        }
+        memcpy(cur, nxt, (size_t)nsz * 32);
+        for (uint32_t i = 0; i < ni; i++) ci[i] /= 2;
+        sz = nsz; lv++;
+    }
+    free(cur); free(nxt); free(ci);
+    qsort(out, cnt, sizeof *out, mp_cmp);
+    return cnt;
+}
+
+static int cmd_multiproof(int argc, char **argv) {
+    if (argc < 5) die("usage: xeno_seal multiproof <manifest> <out> <index...>", NULL);
+    SealManifest m;
+    load_manifest(argv[2], &m);
+    uint32_t ni = (uint32_t)(argc - 4);
+    if (ni > XMP_MAX_IDX) { manifest_free(&m); die("too many indices (max 64)", NULL); }
+    uint32_t *idx = xmalloc((size_t)ni * sizeof *idx);
+    for (uint32_t i = 0; i < ni; i++) {
+        char *end = NULL;
+        unsigned long v = strtoul(argv[4 + i], &end, 10);
+        if (!end || *end || v >= m.leaf_count) {
+            free(idx); manifest_free(&m); die("index out of range", argv[4 + i]);
+        }
+        for (uint32_t j = 0; j < i; j++) if (idx[j] == (uint32_t)v) {
+            free(idx); manifest_free(&m); die("duplicate index", argv[4 + i]);
+        }
+        idx[i] = (uint32_t)v;
+    }
+    MpNode *nodes = xmalloc(XMP_MAX_NODES * sizeof *nodes);
+    uint32_t nn = collect_multiproof(m.leaves, m.leaf_count, idx, ni, nodes, XMP_MAX_NODES);
+    if (nn == 0 && m.leaf_count > 1) { free(nodes); free(idx); manifest_free(&m); die("node limit exceeded", NULL); }
+    size_t sz = (size_t)XMP_HDR + 4 * (size_t)ni + 40 * (size_t)nn;
+    uint8_t *blob = xmalloc(sz);
+    memset(blob, 0, XMP_HDR);
+    memcpy(blob, "XMP1", 4);
+    put_u32(blob + 4, 1);
+    put_u32(blob + 8, m.leaf_count);
+    put_u32(blob + 12, ni);
+    put_u32(blob + 16, nn);
+    memcpy(blob + 28, m.root, 32);
+    for (uint32_t i = 0; i < ni; i++) put_u32(blob + XMP_HDR + 4 * i, idx[i]);
+    uint8_t *p = blob + XMP_HDR + 4 * (size_t)ni;
+    for (uint32_t i = 0; i < nn; i++) {
+        put_u32(p, nodes[i].level); put_u32(p + 4, nodes[i].pos);
+        memcpy(p + 8, nodes[i].h, 32); p += 40;
+    }
+    write_file_atomic(argv[3], blob, sz);
+    char hex[65];
+    sha256_hex(m.root, hex);
+    printf("multiproof leaves=%u indices=%u nodes=%u root=%s | %zu bytes\n",
+           m.leaf_count, ni, nn, hex, sz);
+    printf("MULTIPROOF PASS\n");
+    free(blob); free(nodes); free(idx); manifest_free(&m);
+    return 0;
+}
+
+static int verify_multiproof(uint32_t n, const uint32_t *idx, uint32_t ni,
+                             const MpNode *nodes, uint32_t nn,
+                             const uint32_t *lid, const uint8_t *lh, uint32_t nl,
+                             const uint8_t root[32]) {
+    if (n == 0 || ni == 0 || ni > XMP_MAX_IDX) return 0;
+    for (uint32_t i = 0; i < ni; i++) {
+        if (idx[i] >= n) return 0;
+        for (uint32_t j = 0; j < i; j++) if (idx[i] == idx[j]) return 0;
+    }
+    if (nl != ni) return 0; /* every proven index needs its leaf */
+    for (uint32_t i = 0; i < nl; i++) {
+        if (lid[i] >= n) return 0;
+        int found = 0;
+        for (uint32_t j = 0; j < ni; j++) if (idx[j] == lid[i]) found = 1;
+        if (!found) return 0;
+        for (uint32_t j = 0; j < i; j++) if (lid[i] == lid[j]) return 0;
+    }
+    /* Trees of at most 2^20 leaves: at most 21 levels. */
+    enum { MAXK = XMP_MAX_IDX + XMP_MAX_NODES + 32 };
+    static MpNode K[MAXK]; /* static: keeps the stack small; process is single-shot */
+    uint8_t used[XMP_MAX_NODES] = {0};
+    uint32_t kn = 0;
+    for (uint32_t i = 0; i < nl; i++) {
+        K[kn].level = 0; K[kn].pos = lid[i]; memcpy(K[kn].h, lh + (size_t)i * 32, 32); kn++;
+    }
+    uint32_t sz = n, lv = 0;
+    while (sz > 1) {
+        uint32_t snap = kn;
+        for (uint32_t i = 0; i < snap; i++) {
+            if (K[i].level != lv) continue;
+            uint32_t pos = K[i].pos, sib = pos ^ 1;
+            uint8_t parent[32];
+            if (sib < sz) {
+                int k = -1;
+                for (uint32_t j = 0; j < kn; j++) if (K[j].level == lv && K[j].pos == sib) { k = (int)j; break; }
+                int pi = mp_node_find(nodes, nn, lv, sib);
+                const uint8_t *sh;
+                if (k >= 0) sh = K[k].h;
+                else { if (pi < 0) return 0; sh = nodes[pi].h; }
+                /* A proof node that another path already brought into K is
+                 * still part of the proof: it must agree with K and be
+                 * marked, so a tampered duplicate cannot slip through. */
+                if (pi >= 0) {
+                    if (k >= 0 && memcmp(K[k].h, nodes[pi].h, 32) != 0) return 0;
+                    used[pi] = 1;
+                }
+                if ((pos & 1) == 0) node_hash(K[i].h, sh, parent); else node_hash(sh, K[i].h, parent);
+            } else memcpy(parent, K[i].h, 32);
+            uint32_t pp = pos / 2;
+            int k = -1;
+            for (uint32_t j = 0; j < kn; j++) if (K[j].level == lv + 1 && K[j].pos == pp) { k = (int)j; break; }
+            if (k >= 0) { if (memcmp(K[k].h, parent, 32) != 0) return 0; }
+            else {
+                if (kn >= MAXK) return 0;
+                K[kn].level = lv + 1; K[kn].pos = pp; memcpy(K[kn].h, parent, 32); kn++;
+            }
+        }
+        sz = level_size(n, ++lv);
+    }
+    for (uint32_t i = 0; i < nn; i++) if (!used[i]) return 0; /* no extra nodes */
+    for (uint32_t j = 0; j < kn; j++)
+        if (K[j].level == lv && K[j].pos == 0) return memcmp(K[j].h, root, 32) == 0;
+    return 0;
+}
+
+static int cmd_check_multiproof(int argc, char **argv) {
+    if (argc < 4) die("usage: xeno_seal check-multiproof <proof> <index:leaf_hex>...", NULL);
+    FILE *f = fopen(argv[2], "rb");
+    if (!f) die("cannot open proof", argv[2]);
+    uint64_t fsz = file_size(f);
+    uint8_t h[XMP_HDR];
+    if (fsz < XMP_HDR || fread(h, 1, XMP_HDR, f) != XMP_HDR) { fclose(f); die("proof too short", argv[2]); }
+    if (memcmp(h, "XMP1", 4) != 0 || get_u32(h + 4) != 1 ||
+        get_u32(h + 20) != 0 || get_u32(h + 24) != 0) { fclose(f); die("invalid proof header", argv[2]); }
+    uint32_t n = get_u32(h + 8), ni = get_u32(h + 12), nn = get_u32(h + 16);
+    uint8_t root[32]; memcpy(root, h + 28, 32);
+    if (n == 0 || n > XSL_MAX_LEAVES || ni == 0 || ni > XMP_MAX_IDX || nn > XMP_MAX_NODES ||
+        fsz != (uint64_t)XMP_HDR + 4ull * ni + 40ull * nn) { fclose(f); die("proof limits/size mismatch", argv[2]); }
+    uint32_t *idx = xmalloc((size_t)ni * sizeof *idx);
+    MpNode *nodes = xmalloc((size_t)nn * sizeof *nodes);
+    uint8_t *raw = xmalloc(4 * (size_t)ni + 40 * (size_t)nn);
+    if (fread(raw, 1, 4 * (size_t)ni + 40 * (size_t)nn, f) != 4 * (size_t)ni + 40 * (size_t)nn) {
+        fclose(f); free(raw); free(idx); free(nodes); die("short proof body", argv[2]);
+    }
+    fclose(f);
+    for (uint32_t i = 0; i < ni; i++) idx[i] = get_u32(raw + 4 * i);
+    const uint8_t *p = raw + 4 * (size_t)ni;
+    for (uint32_t i = 0; i < nn; i++, p += 40) {
+        nodes[i].level = get_u32(p); nodes[i].pos = get_u32(p + 4);
+        memcpy(nodes[i].h, p + 8, 32);
+        if (nodes[i].pos >= level_size(n, nodes[i].level)) {
+            free(raw); free(idx); free(nodes); die("node position out of range", argv[2]);
+        }
+    }
+    free(raw);
+    uint32_t nl = (uint32_t)(argc - 3);
+    uint32_t *lid = xmalloc((size_t)nl * sizeof *lid);
+    uint8_t *lh = xmalloc((size_t)nl * 32);
+    for (uint32_t i = 0; i < nl; i++) {
+        const char *a = argv[3 + i];
+        const char *colon = strchr(a, ':');
+        if (!colon) { free(lid); free(lh); free(idx); free(nodes); die("expected index:leaf_hex", a); }
+        char num[32]; size_t l = (size_t)(colon - a);
+        if (l == 0 || l >= sizeof num) { free(lid); free(lh); free(idx); free(nodes); die("bad index", a); }
+        memcpy(num, a, l); num[l] = 0;
+        char *end = NULL;
+        unsigned long v = strtoul(num, &end, 10);
+        if (!end || *end || v > 0xFFFFFFFFul || !parse_hex32(colon + 1, lh + (size_t)i * 32)) {
+            free(lid); free(lh); free(idx); free(nodes); die("bad index:leaf_hex", a);
+        }
+        lid[i] = (uint32_t)v;
+    }
+    int ok = verify_multiproof(n, idx, ni, nodes, nn, lid, lh, nl, root);
+    free(lid); free(lh); free(idx); free(nodes);
+    if (!ok) {
+        printf("check-multiproof: proof does NOT reach root\n");
+        printf("CHECK FAIL\n");
+        return 1;
+    }
+    printf("check-multiproof: %u leaves reach root (%u indices, %u shared nodes)\n", nl, ni, nn);
+    printf("CHECK PASS\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_seal seal|verify|spot|proof|check-proof ...\n");
+        fprintf(stderr, "usage: xeno_seal seal|verify|spot|proof|check-proof|multiproof|check-multiproof ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "seal")) return cmd_seal(argc, argv);
@@ -466,6 +706,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "spot")) return cmd_spot(argc, argv);
     if (!strcmp(argv[1], "proof")) return cmd_proof(argc, argv);
     if (!strcmp(argv[1], "check-proof")) return cmd_check_proof(argc, argv);
+    if (!strcmp(argv[1], "multiproof")) return cmd_multiproof(argc, argv);
+    if (!strcmp(argv[1], "check-multiproof")) return cmd_check_multiproof(argc, argv);
     die("unknown command", argv[1]);
     return 1;
 }

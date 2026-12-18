@@ -116,7 +116,7 @@ static inline void xeno_dec_m1(const uint8_t *in, size_t clen, size_t N, uint8_t
 static inline size_t xeno_lzp_enc(const uint8_t *in, size_t N, uint8_t *out, uint8_t *esc_out) {
     if(N<64) return 0; uint32_t cnt[256]={0}; for(size_t i=0;i<N;i++) cnt[in[i]]++;
     uint8_t esc=0; for(int s=1;s<256;s++) if(cnt[s]<cnt[esc]) esc=(uint8_t)s; *esc_out=esc;
-    int32_t *ht=malloc(65536*4); memset(ht,-1,65536*4); size_t pos=0;
+    int32_t *ht=malloc(65536*4); if(!ht) return 0; memset(ht,-1,65536*4); size_t pos=0;
     for(size_t i=0;i<4;i++){ uint8_t b=in[i]; out[pos++]=b; if(b==esc) out[pos++]=0; }
     size_t i=4;
     while(i<N){
@@ -147,6 +147,7 @@ static inline size_t xeno_lzp_dec(const uint8_t *in, size_t clen, uint8_t esc, u
 static inline uint32_t xeno_bwt_fwd(const uint8_t *in, size_t N, uint8_t *out) {
     if(N<=1){ if(N==1) out[0]=in[0]; return 0; }
     int32_t *sa=malloc(N*4),*rk=malloc(N*4),*tmp=malloc(N*4),*nrk=malloc(N*4),*cnt=malloc((N>256?N:256)*4);
+    if(!sa||!rk||!tmp||!nrk||!cnt){ free(sa); free(rk); free(tmp); free(nrk); free(cnt); return 0; }
     memset(cnt,0,256*4); for(size_t i=0;i<N;i++){ rk[i]=in[i]; cnt[in[i]]++; }
     for(int i=1;i<256;i++) cnt[i]+=cnt[i-1]; for(int64_t i=(int64_t)N-1;i>=0;i--) sa[--cnt[rk[i]]]=(int32_t)i;
     int32_t cls=256;
@@ -166,13 +167,13 @@ static inline void xeno_bwt_inv(const uint8_t *in, size_t N, uint32_t pidx, uint
     if(N<=1){ if(N==1) out[0]=in[0]; return; }
     uint32_t cnt[256]={0}, base[256], sum=0; for(size_t i=0;i<N;i++) cnt[in[i]]++;
     for(int s=0;s<256;s++){ base[s]=sum; sum+=cnt[s]; }
-    uint32_t *lf=malloc(N*4); for(size_t i=0;i<N;i++) lf[i]=base[in[i]]++;
+    uint32_t *lf=malloc(N*4); if(!lf) return; for(size_t i=0;i<N;i++) lf[i]=base[in[i]]++;
     uint32_t pos=pidx; for(int64_t i=(int64_t)N-1;i>=0;i--){ out[i]=in[pos]; pos=lf[pos]; } free(lf);
 }
 static inline size_t xeno_enc_m4(const uint8_t *in, size_t N, uint8_t *out) {
-    uint8_t *lb=malloc(N*2+64), esc=0; size_t ls=xeno_lzp_enc(in,N,lb,&esc);
+    uint8_t *lb=malloc(N*2+64), esc=0; if(!lb) return 0; size_t ls=xeno_lzp_enc(in,N,lb,&esc);
     const uint8_t *st=in; size_t sn=N; uint8_t ul=0; if(ls>0 && ls*2<N){ st=lb; sn=ls; ul=1; }
-    uint8_t *bwt=malloc(sn+16); uint32_t pidx=xeno_bwt_fwd(st,sn,bwt);
+    uint8_t *bwt=malloc(sn+16); if(!bwt){ free(lb); return 0; } uint32_t pidx=xeno_bwt_fwd(st,sn,bwt);
     size_t hp=0; out[hp++]=ul; if(ul) out[hp++]=esc;
     uint32_t sn32=(uint32_t)sn; memcpy(out+hp,&sn32,4); hp+=4; memcpy(out+hp,&pidx,4); hp+=4;
     uint8_t mtf[256]; for(int i=0;i<256;i++) mtf[i]=(uint8_t)i;
@@ -430,6 +431,7 @@ static inline size_t xeno_compress_auto(const uint8_t *in, size_t N, uint8_t *ou
     uint32_t cnt[256]={0}; size_t asc=0; for(size_t i=0;i<N;i++){ uint8_t b=in[i]; cnt[b]++; if((b>=32&&b<=126)||b=='\n'||b=='\r'||b=='\t') asc++; }
     int K=0; for(int s=0;s<256;s++) if(cnt[s]>0) K++; double H0=0; for(int s=0;s<256;s++) if(cnt[s]>0){ double p=(double)cnt[s]/N; H0-=p*log2(p); }
     uint8_t *cand=malloc(N*2+4096), *wk=malloc(N*6+65536); size_t bsz=N; uint8_t bm=0;
+    if(!cand || !wk){ free(cand); free(wk); return 0; }
     if(K<=16){ size_t s=xeno_enc_m1(in,N,cand); if(s>0&&s<bsz){bsz=s;bm=1;memcpy(out+13,cand,s);} }
     else if((double)asc/N>0.85){ size_t s=xeno_enc_m4(in,N,cand); if(s>0&&s<bsz){bsz=s;bm=4;memcpy(out+13,cand,s);} }
     else {

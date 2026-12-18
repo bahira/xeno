@@ -121,6 +121,84 @@ def main():
             assert r.returncode != 0 and "CHECK FAIL" in r.stdout
             print(f"PASS spot/proof/check-proof chunk {idx} ({len(sibs)} siblings)")
 
+        # Multiproof: one proof for many leaves.
+        def ref_multiproof(leaves, idxs):
+            exp = {}
+            for i in idxs:
+                cur = list(leaves)
+                ci, lv = i, 0
+                while len(cur) > 1:
+                    sib = ci ^ 1
+                    if sib < len(cur):
+                        exp[(lv, sib)] = cur[sib]
+                    cur = [node(cur[j], cur[j + 1]) if j + 1 < len(cur) else cur[j]
+                           for j in range(0, len(cur), 2)]
+                    ci //= 2
+                    lv += 1
+            return exp
+
+        idxs = [0, 12, n - 1]
+        mp = tmp / "weights.xmp"
+        r = run(exe, "multiproof", man, mp, *idxs)
+        assert r.returncode == 0 and "MULTIPROOF PASS" in r.stdout, (r.returncode, r.stderr)
+        pdata = mp.read_bytes()
+        assert pdata[:4] == b"XMP1"
+        ver, leaves, ni, nn, flags, res = struct.unpack_from("<6I", pdata, 4)
+        assert ver == 1 and leaves == n and ni == len(idxs) and flags == 0 and res == 0
+        assert pdata[28:60] == exp_root
+        assert list(struct.unpack_from(f"<{ni}I", pdata, 60)) == idxs
+        assert len(pdata) == 60 + 4 * ni + 40 * nn
+        nodes = {}
+        for i in range(nn):
+            lv, pos = struct.unpack_from("<II", pdata, 60 + 4 * ni + 40 * i)
+            nodes[(lv, pos)] = pdata[60 + 4 * ni + 40 * i + 8:60 + 4 * ni + 40 * i + 40]
+        exp_nodes = ref_multiproof(exp_leaves, idxs)
+        assert nodes == exp_nodes, "multiproof nodes differ from Python reference"
+        # Single index: same node set as the classic proof.
+        r = run(exe, "multiproof", man, tmp / "one.xmp", 7)
+        assert r.returncode == 0
+        odata = (tmp / "one.xmp").read_bytes()
+        onn = struct.unpack_from("<I", odata, 16)[0]
+        onodes = {}
+        for i in range(onn):
+            lv, pos = struct.unpack_from("<II", odata, 64 + 40 * i)
+            onodes[(lv, pos)] = odata[64 + 40 * i + 8:64 + 40 * i + 40]
+        assert onodes == ref_multiproof(exp_leaves, [7])
+        args = [f"{i}:{exp_leaves[i].hex()}" for i in idxs]
+        r = run(exe, "check-multiproof", mp, *args)
+        assert r.returncode == 0 and "CHECK PASS" in r.stdout, (r.returncode, r.stdout)
+        # Wrong leaf, missing leaf, extra leaf: all must fail.
+        bad = f"{idxs[0]}:{(bytes([exp_leaves[idxs[0]][0] ^ 1]) + exp_leaves[idxs[0]][1:]).hex()}"
+        r = run(exe, "check-multiproof", mp, bad, *args[1:])
+        assert r.returncode != 0 and "CHECK FAIL" in r.stdout
+        r = run(exe, "check-multiproof", mp, *args[:-1])
+        assert r.returncode != 0
+        extra = f"5:{exp_leaves[5].hex()}"
+        r = run(exe, "check-multiproof", mp, *args, extra)
+        assert r.returncode != 0
+        # Tampered node, inflated node count, truncated proof.
+        t = bytearray(pdata)
+        t[-1] ^= 0x01
+        (tmp / "tampered.xmp").write_bytes(bytes(t))
+        r = run(exe, "check-multiproof", tmp / "tampered.xmp", *args)
+        assert r.returncode != 0 and "CHECK FAIL" in r.stdout
+        t = bytearray(pdata)
+        struct.pack_into("<I", t, 16, nn + 1)
+        (tmp / "inflated.xmp").write_bytes(bytes(t))
+        r = run(exe, "check-multiproof", tmp / "inflated.xmp", *args)
+        assert r.returncode != 0
+        (tmp / "short.xmp").write_bytes(pdata[:-3])
+        r = run(exe, "check-multiproof", tmp / "short.xmp", *args)
+        assert r.returncode != 0
+        # Creation-side rejects: duplicate index, out of range.
+        r = run(exe, "multiproof", man, tmp / "dup.xmp", 3, 3)
+        assert r.returncode != 0
+        r = run(exe, "multiproof", man, tmp / "oob.xmp", n)
+        assert r.returncode != 0
+        print(f"PASS multiproof {len(idxs)} indices: {nn} shared nodes vs "
+              f"{sum(len(ref_siblings(exp_leaves, i)) for i in idxs)} separate siblings; "
+              "all verifier rejects hold")
+
         # Tamper chunk 7 and chunk 19 -> verify localizes both, spot fails on 7 only.
         tampered = bytearray(payload)
         tampered[7 * cs + 100] ^= 0xFF
