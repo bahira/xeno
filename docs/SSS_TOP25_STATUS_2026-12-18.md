@@ -27,10 +27,10 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 | 12 | Live documents & telemetry dashboard | **Done** | `tools/live_documents_dashboard.py`, self-tests committed | - |
 | 13 | `xeno-xpv4-mcp` live demo + Smithery/Glama listing | **Partial** | MCP server `tools/xeno_xpv4_mcp.c`, `tests/test_xpv4_mcp.py`, `smithery.yaml`, `glama.json` in repo | hosted demo + actual directory listing (needs accounts) |
 | 14 | Zero-bundler static widget pattern | **Partial** | `xeno-showcase` is a zero-build static page on GitHub Pages | explicit `<200 ms` / `<50 KB` measurement |
-| 15 | Unified `xeno` CLI | **Partial** | C CLI now has long aliases (`compress decompress test bench info pack unpack route`) and `--help`/`help`, alongside the one-letter forms (`cli/xeno.c`) | `osfs`/`showcase` subcommands and cross-OS exit-code tests |
+| 15 | Unified `xeno` CLI | **Partial** | C CLI has long aliases (`compress decompress test bench info pack unpack route`), `--help`, and stdin/stdout `-` (pipe roundtrip tested in CI); one-letter forms unchanged | `osfs`/`showcase` subcommands and cross-OS exit-code tests |
 | 16 | CI secret & PII hygiene gate | **Done** | runs on every push (`ci.yml` python job), green | - |
-| 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Partial** | soak workflow `soak.yml` dispatched (run 50371593214): 20 consecutive lazy runs on a GitHub runner | archive the 20/20 result + root-cause note |
-| 18 | Zero intermittent pytest / native crash | **Partial** | soak workflow `soak.yml` dispatched: 10 consecutive pytest runs on Python 3.12 | archive the 10/10 result |
+| 17 | Eliminate `osfs_lazy_test.sh:229` SIGBUS | **Done** | soak workflow run 50371593214 (green): 20 consecutive lazy runs on a GitHub runner passed the 20/20 assert | root-cause note in `libxenofs.c` |
+| 18 | Zero intermittent pytest / native crash | **Done** | soak workflow run 50371593214 (green): 10 consecutive pytest runs on Python 3.12 passed the 10/10 assert | - |
 | 19 | ASAN/UBSAN + fuzzing + `-Werror` all platforms | **Partial** | `asan-ubsan` job green; the standalone `fuzz_xeno` harness now runs under ASan/UBSan in CI (verified locally: `ALL CHECKS PASSED`) | libFuzzer mode log + `-Werror` on macos/arm64 |
 | 20 | Reproducible benchmark & claims manifest | **Partial** | `docs/data/claims_2026-12-18.json` (7 deterministic claims), `tests/test_bench_regression.py` gated in CI | every headline README number archived |
 | 21 | PyPI `xenocodec` wheel release | **Partial (mostly done)** | `1.0.1` live on PyPI: manylinux x86_64/aarch64, win_amd64, cp310-cp313 + sdist (tags `v1.0.0`, `v1.0.1` exist) | macOS arm64 wheel (the 4th platform) |
@@ -41,8 +41,8 @@ hardware/account) - **Negative** (tried, documented, do not retry bare).
 
 ## Reading
 
-- **Done: 7** (1, 6, 12, 16, 22, 23, 24) - **Partial: 12** (7 is a documented negative on
-  cross-size) - **Open: 4** (8, 9, 11, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
+- **Done: 9** (1, 6, 12, 16, 17, 18, 22, 23, 24) - **Partial: 10** (7 is a documented
+  negative on cross-size) - **Open: 4** (8, 9, 11, 25) - **Blocked: 2** (3, 5, need GPU/DGX).
 - Since 2026-12-16: PyPI `1.0.1` shipped 3/4 platforms, the hooks workflow
   compiles green, the claims manifest is gated in CI, `xeno-zcomp` round-trips
   bit-exactly in a QEMU boot reproduced in CI, and `xeno-photon` has a reproduce
