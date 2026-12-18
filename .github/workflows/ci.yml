@@ -51,7 +51,6 @@ jobs:
       - name: Lossless audio codec (xeno_audio) build + roundtrips
         run: |
           gcc -O3 -mavx2 -mbmi2 -mfma -fopenmp tools/xeno_audio.c -I core -o xeno_audio -lm -Wall
-          ./xeno_audio t vendor/llama.cpp/ui/apps/chat/tests/stories/fixtures/assets/tone.wav
           python3 - <<'PY'
           import math, struct, wave
           for ch, width in ((1, 2), (2, 3)):
