@@ -50,11 +50,17 @@ jobs:
             -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF \
             -DCMAKE_CUDA_HOST_COMPILER=$(command -v g++-12)
 
-      - name: Compile ggml-cuda (the XPv4 hook) and llama (the BF16 hook)
+      - name: Compile the XENO hooks only
         run: |
-          set -o pipefail
-          cmake --build /tmp/llama.cpp/build -j"$(nproc)" --target ggml-cuda 2>&1 | tail -60
-          cmake --build /tmp/llama.cpp/build -j"$(nproc)" --target llama 2>&1 | tail -40
+          set -euxo pipefail
+          cd /tmp/llama.cpp
+          # the XPv4 hook: a CUDA translation unit against ggml-cuda headers
+          nvcc -std=c++17 -O3 -arch=sm_75 -c ggml/src/ggml-cuda/xeno_xpv4_cuda.cu \
+            -I ggml/include -I ggml/src -I ggml/src/ggml-cuda -o /tmp/xeno_xpv4_cuda.o
+          # the BF16 hook: a C translation unit against ggml-cpu headers
+          gcc-12 -O3 -mavx2 -mfma -fopenmp -c ggml/src/ggml-cpu/xeno_ggml_hook.c \
+            -I ggml/include -I ggml/src -I ggml/src/ggml-cpu -o /tmp/xeno_ggml_hook.o
+          ls -la /tmp/*.o
 
       - name: Summary
         if: success()
