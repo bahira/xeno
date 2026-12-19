@@ -1,10 +1,10 @@
 /*
- * xeno_t3.c - XENO-T3: ternary entropy codec (static rANS, 3-symbol tables).
+ * xeno_t3.c - XENO-T3: ternary entropy codec (static rANS, 4-symbol tables).
  *
  * Ternary weights {-1, 0, +1} are near-iid: H0 = 1.5553-1.5801 b/w measured on
  * BitNet-style GGUFs, and an order-1 context gains only 0.004-0.007 b/w
  * (docs/goal/ternary-entropy-codec.md). So the codec is a static rANS with a
- * 3-symbol table (L = 2048) per 64 Ki block: it reaches H0 to within the block
+ * 4-symbol table (L = 2048) per 64 Ki block: it reaches H0 to within the block
  * header, and no context model is needed.
  *
  * Symbols are bytes 0..2 (one trit per byte). Layout:
@@ -50,8 +50,9 @@ static void t3_norm(const uint32_t cnt[T3_NS], uint32_t n, uint16_t freq[T3_NS])
         sum += f;
         if (freq[s] > freq[big]) big = s;
     }
-    /* pin the sum to exactly T3_L on the largest symbol: with 3 symbols and a
-     * minimum of 1, the largest is at least T3_L - 2 after the shift */
+    /* pin the sum to exactly T3_L on the largest symbol: the largest is at
+     * least T3_L/4 - 1 after the shift and the correction is a few units, so
+     * it stays positive */
     freq[big] = (uint16_t)((int32_t)freq[big] + ((int32_t)T3_L - (int32_t)sum));
 }
 

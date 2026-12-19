@@ -197,6 +197,14 @@ jobs:
           # The 1M-token benchmarks are slow under ASAN, so only these fast tests run.
           ctest --test-dir build-asan --output-on-failure \
             -R 'xpv4_codex_v8_verification|xpv4_unprecedented_engines|xpv4_topk_i8_exactness|xpv4_mmap_parity|xeno_fuzz_standalone'
+      - name: Ternary entropy codec (xeno_t3) under ASAN/UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 xeno_t3.c -o /tmp/xeno_t3_asan
+          /tmp/xeno_t3_asan
 
   arm64-neon:
     runs-on: ubuntu-24.04-arm
