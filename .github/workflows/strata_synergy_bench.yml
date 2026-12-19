@@ -1,0 +1,23 @@
+name: Strata Synergy C99 Bench CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'benchmarks/bench_progressive_kv_synergy.c'
+      - '.github/workflows/strata_synergy_bench.yml'
+
+jobs:
+  synergy-c99:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile strict C99 & run parity/pruning verifier
+        run: |
+          gcc -O3 -std=c99 -Wall -Wextra -Werror benchmarks/bench_progressive_kv_synergy.c -o /tmp/bench_prog_kv -lm
+          /tmp/bench_prog_kv | tee /tmp/synergy_c99.json
+          echo "### Strata Synergy C99 Verification" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/synergy_c99.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
