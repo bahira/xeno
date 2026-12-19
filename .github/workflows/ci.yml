@@ -44,6 +44,15 @@ jobs:
           ./xeno c README.md - | ./xeno d - - > rt_pipe.md && cmp README.md rt_pipe.md
           ./xeno test README.md && ./xeno --help
           ./xeno osfs && ./xeno showcase
+          # exit codes (Top 25 #15): success = 0, misuse/missing input = 1
+          rc() { want=$1; shift; "$@" >/dev/null 2>&1; got=$?; echo "rc=$got (want $want): $*"; [ "$got" = "$want" ] || exit 1; }
+          rc 0 ./xeno --help
+          rc 0 ./xeno test README.md
+          rc 0 ./xeno osfs
+          rc 0 ./xeno showcase
+          rc 1 ./xeno
+          rc 1 ./xeno bogus
+          rc 1 ./xeno t does_not_exist.bin
           head -c 3000000 /dev/urandom > rnd.bin
           ./xeno t rnd.bin && ./xeno b rnd.bin && ./xeno b LICENSE
           python3 -c "
@@ -130,6 +139,13 @@ jobs:
           ./xeno.exe t README.md
           head -c 2000000 /dev/urandom > rnd.bin && ./xeno.exe t rnd.bin && ./xeno.exe b rnd.bin
           ./xeno.exe c README.md && ./xeno.exe d README.md.xn27 rt.md && cmp README.md rt.md
+          # stdin/stdout pipe must stay binary on Windows (verified in msys bash locally)
+          cat README.md | ./xeno.exe c - - | ./xeno.exe d - - > rt_pipe.md && cmp README.md rt_pipe.md
+          rc() { want=$1; shift; "$@" >/dev/null 2>&1; got=$?; echo "rc=$got (want $want): $*"; [ "$got" = "$want" ] || exit 1; }
+          rc 0 ./xeno.exe --help
+          rc 0 ./xeno.exe osfs
+          rc 1 ./xeno.exe bogus
+          rc 1 ./xeno.exe t does_not_exist.bin
 
   asan-ubsan:
     runs-on: ubuntu-latest
