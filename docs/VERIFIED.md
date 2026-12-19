@@ -266,6 +266,8 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 
 - bahira/xeno, workflow `integrity.yml`, run 50415159615 (commit efaddf6) : Top 10 #2 - 13 outils verts (normaux + ASAN+UBSAN), 11 variantes d'injection d'echec d'allocation (0 crash, 0 fuite), gate golden XN27 et test hostile du decodeur. Multiproof 11 noeuds pour 3 indices, heal 42/84 K-subsets apres 2 shards corrompus, search exact multi-blocs, patch vdiff de 348 o pour 322 700 o de B (0.11 %), probe conservateur, mini `-std=c99 -pedantic` sans AVX2. Détail : docs/TOP10-MUSTHAVES-2-2026-12-19.md.
 
+- bahira/xeno, nuit du 19/12 (Top 25 partiels, `docs/goal/PLAN.md`) : `integrity.yml` 50425111636 (gc scan parallèle) puis `ci.yml` 50425111526 ; `integrity.yml` 50425256167 (ancrage XLA1) puis `ci.yml` 50425256205 ; `integrity.yml` 50425436000 (probe IC + `--json`) puis `ci.yml` 50425435972 ; `integrity.yml` 50426580931 (crc32c + stream sketch après correction du build glibc) puis `ci.yml` 50426580977 / 50426487905. Le run integrity 50425672168 a échoué sur un vrai défaut de build (`clock_gettime` sans `_POSIX_C_SOURCE` sur glibc), corrigé par 3d6040f ; `ci.yml` du même commit était déjà vert - les deux workflows ne compilent pas les mêmes drapeaux.
+
 ## Verdicts
 
 | Élément | Verdict |
@@ -291,3 +293,8 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 | Démos CPU weird-silicon rejouées (01/02/04/05) | TRUE pour les statistiques de flux (CI 50371242241) ; bit-exactitude inter-décodeurs UNVERIFIABLE (pas de NVDEC en CI) |
 | ASAN rc=0 | UNVERIFIABLE en local (CI) |
 | T4 CUDA, autres blocs XENO | UNVERIFIABLE (source absent / matériel absent) |
+| `crc32c` SSE4.2 == table | TRUE (exhaustif : 256 octets × 256 CRC initiaux, longueurs 0..64 × offsets × chaque point de coupure ; CI 50426580931) |
+| Sketch bottom-k : zéro faux négatif | TRUE par construction (preuve dans `core/bottomk.h`, sketches paddés aux frontières) ; 60 sous-chaînes aléatoires + marqueurs à cheval sur blocs : même premier match filtré/non filtré (CI) |
+| `search --sketch` filtre réellement | TRUE : aiguille absente -> 4/4 blocs sautés, 0 décodé (CI) |
+| Intervalle de confiance du probe | TRUE comme indicateur d'hétérogénéité : fichier mixte -> WIDE, homogène -> étroit ; ce n'est pas une borne garantie |
+| Spec XN27 conforme au code | Partiellement vérifiée : relue contre `core/xeno_core.h` ; aucune implémentation tierce ne l'a encore rejouée (le harnais de conformité est TOP10 #3 item 8) |

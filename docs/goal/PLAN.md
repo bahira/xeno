@@ -39,5 +39,7 @@ the remaining time).
 - [x] M5 - #1 done: core/bottomk.h + SKT1 sidecar + `xeno_stream sketch` and
       `search --sketch` (padded per-block sketches, merged test: provably zero
       false negatives, all blocks skipped for an absent needle).
-- [ ] M6 - #25 XN27 spec
-- [ ] M7 - Top 10 #3 + docs sync + Pages + HF ledger
+- [x] M6 - #25 done: docs/XN27-SPEC.md (container, 6 modes, range coder,
+      tANS engine, limits, determinism, golden vectors, versioning).
+- [ ] M7 - Top 10 #3 + docs sync + Pages + HF ledger (Top 10 #3 written:
+      docs/TOP10-MUSTHAVES-3-2026-12-19.md; VERIFIED updated)
