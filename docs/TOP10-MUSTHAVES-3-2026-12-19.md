@@ -33,7 +33,10 @@ trous restants - sécurité du store, preuve du log, flux borné en mémoire.
   tailles exactes (jamais de ms).
 - #3 livré : `xeno_log compact` (sous-ensemble re-chaîné derrière un enregistrement
   d'ancrage XLC1 qui commet l'ancien head ; source non vérifiée refusée).
-- Reste : #9 (seal en flux borné) - la seule piste non livrée.
+- #9 livré : `xeno_seal verify --stream` (front de Merkle O(log n) mémoire, prouvé
+  égal à `merkle_root` pour n = 0..512 par `xeno_seal selftest`).
+- Les 10 items de cette liste sont livrés ; les suites sont dans
+  `docs/TOP25-NEXT-2026-12-19.md`.
 
 ## Notes
 
