@@ -41,6 +41,7 @@ jobs:
           gcc -O2 -std=c11 -Wall -Wextra -Werror -fopenmp tools/xeno_gc.c -o xeno_gc
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_vdiff.c -o xeno_vdiff
           gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_log.c -o xeno_log
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_crc32c.c -o xeno_crc32c
           gcc -O2 -std=c99 -pedantic -Wall -Wextra -Werror tools/xeno_mini.c -o xeno_mini
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_probe.c -o xeno_probe -lm
@@ -66,6 +67,7 @@ jobs:
           gcc $SAN -fopenmp tools/xeno_gc.c -o xeno_gc_asan
           gcc $SAN tools/xeno_vdiff.c -o xeno_vdiff_asan
           gcc $SAN tools/xeno_log.c -o xeno_log_asan
+          gcc $SAN tools/xeno_crc32c.c -o xeno_crc32c_asan
           gcc $SAN tools/xeno_mini.c -o xeno_mini_asan
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_probe.c -o xeno_probe_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_audio.c -o xeno_audio_asan -lm
@@ -94,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p logs
-          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log audio; do
+          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log audio crc32c; do
             python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
           done
           ./xeno_dec_hostile 2>&1 | tee logs/dec_hostile.log
@@ -104,7 +106,7 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           set -euo pipefail
-          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log audio; do
+          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log audio crc32c; do
             python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
           done
           python3 tests/xeno_determinism_test.py det_asan=./det_asan 2>&1 | tee logs/determinism_asan.log
