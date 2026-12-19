@@ -8,13 +8,17 @@
 // truncation or rollback, which an unanchored log cannot detect by design.
 //
 //   xeno_log append <log> <file>          (creates the log if missing)
-//   xeno_log verify <log> [head_hex]      (head_hex = trusted anchor)
+//   xeno_log verify <log> [head_hex|anchor_file]  (trusted anchor)
+//   xeno_log anchor <log> <anchor_file>   (publishable head anchor, XLA1)
 //   xeno_log get    <log> <index> <out>
 //   xeno_log info   <log>
 //
 // Header (68 B LE): "XLG1" | u32 version=1 | u32 flags=0 | u64 n_entries |
 //   u64 data_off | u8 head[32] | u64 reserved=0.
 // Entry: u32 len | u32 reserved=0 | u8 entry_sha[32] | u8 head[32] | payload.
+// Anchor (60 B LE): "XLA1" | u32 version=1 | u32 flags=0 | u64 n_entries |
+//   u64 data_off | u8 head[32].  Publish it anywhere (release asset, git
+//   commit, paper): verify against it detects truncation and rollback.
 // Limits: entry <= 64 MiB, n_entries <= 2^32-1. Appending is in-place (no full
 // rewrite), so the log stays O(1) per append.
 #define _POSIX_C_SOURCE 200809L
@@ -28,6 +32,7 @@
 #define XLG_HDR 68
 #define XLG_REC 72
 #define XLG_MAX_ENTRY (64ull << 20)
+#define XLA_ANCHOR 60
 
 static double now_s(void) {
     struct timespec ts;
@@ -235,6 +240,31 @@ static void walk(FILE *f, const LogHdr *h, uint8_t final_head[32], int *bad, int
     }
 }
 
+static int cmd_anchor(int argc, char **argv) {
+    if (argc != 4) die("usage: xeno_log anchor <log> <anchor_file>", NULL);
+    FILE *f = fopen(argv[2], "rb");
+    if (!f) die("cannot open log", argv[2]);
+    LogHdr h;
+    read_header(f, &h);
+    fclose(f);
+    uint8_t a[XLA_ANCHOR] = {0};
+    memcpy(a, "XLA1", 4);
+    put_u32(a + 4, 1);
+    put_u64(a + 12, h.n);
+    put_u64(a + 20, h.data_off);
+    memcpy(a + 28, h.head, 32);
+    FILE *fo = fopen(argv[3], "wb");
+    if (!fo) die("cannot create anchor", argv[3]);
+    if (fwrite(a, 1, sizeof a, fo) != sizeof a || fclose(fo) != 0)
+        die("anchor write failed", argv[3]);
+    char hex[65];
+    sha256_hex(h.head, hex);
+    printf("anchored %llu entries at %llu bytes | head %s -> %s\n",
+           (unsigned long long)h.n, (unsigned long long)h.data_off, hex, argv[3]);
+    printf("ANCHOR PASS\n");
+    return 0;
+}
+
 static int cmd_verify(int argc, char **argv) {
     if (argc != 3 && argc != 4) die("usage: xeno_log verify <log> [head_hex]", NULL);
     FILE *f = fopen(argv[2], "rb");
@@ -249,10 +279,25 @@ static int cmd_verify(int argc, char **argv) {
     fclose(f);
     if (!bad && argc == 4) {
         uint8_t want[32];
-        if (!parse_hex32(argv[3], want)) die("bad head hex", argv[3]);
+        int from_file = 0;
+        if (!parse_hex32(argv[3], want)) {
+            FILE *af = fopen(argv[3], "rb");
+            if (!af) die("bad head hex or unreadable anchor", argv[3]);
+            uint8_t a[XLA_ANCHOR];
+            if (fread(a, 1, sizeof a, af) != sizeof a || fgetc(af) != EOF) {
+                fclose(af); die("bad anchor size", argv[3]);
+            }
+            fclose(af);
+            if (memcmp(a, "XLA1", 4) != 0 || get_u32(a + 4) != 1 || get_u32(a + 8) != 0)
+                die("invalid anchor", argv[3]);
+            memcpy(want, a + 28, 32);
+            from_file = 1;
+        }
         if (memcmp(want, head, 32) != 0) {
             printf("verify: anchored head mismatch (log truncated, rolled back or rewritten)\n");
             bad = 1;
+        } else {
+            printf("verify: anchor %s matches\n", from_file ? "file" : "hex");
         }
     }
     char hex[65];
@@ -320,11 +365,12 @@ static int cmd_info(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_log append|verify|get|info ...\n");
+        fprintf(stderr, "usage: xeno_log append|verify|anchor|get|info ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "append")) return cmd_append(argc, argv);
     if (!strcmp(argv[1], "verify")) return cmd_verify(argc, argv);
+    if (!strcmp(argv[1], "anchor")) return cmd_anchor(argc, argv);
     if (!strcmp(argv[1], "get")) return cmd_get(argc, argv);
     if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);
     if (argc == 3) { /* xeno_log <log>: convenience, same as verify */

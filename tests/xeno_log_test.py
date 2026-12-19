@@ -57,6 +57,21 @@ def main():
         early.write_bytes(log.read_bytes())
         print("PASS anchored verify with the published head")
 
+        # Publishable anchor file (XLA1): same trusted head, 60 bytes.
+        anchor = tmp / "head.anchor"
+        r = run(exe, "anchor", log, anchor)
+        assert r.returncode == 0 and "ANCHOR PASS" in r.stdout
+        assert anchor.stat().st_size == 60 and anchor.read_bytes()[:4] == b"XLA1"
+        r = run(exe, "verify", log, anchor)
+        assert r.returncode == 0 and "anchor file matches" in r.stdout
+        # Corrupted / truncated anchor files are rejected, never half-trusted.
+        bad_anchor = tmp / "bad.anchor"
+        bad_anchor.write_bytes(b"XLA2" + anchor.read_bytes()[4:])
+        assert run(exe, "verify", log, bad_anchor).returncode != 0
+        bad_anchor.write_bytes(anchor.read_bytes()[:-1])
+        assert run(exe, "verify", log, bad_anchor).returncode != 0
+        print("PASS anchor file roundtrip, corrupted/truncated anchors rejected")
+
         # Tamper the payload of entry 10: header untouched, content changed.
         blob = bytearray(log.read_bytes())
         off = 68
@@ -112,6 +127,8 @@ def main():
         assert r.returncode == 0
         # ... anchored to the published head it must fail.
         r = run(exe, "verify", rb, final_head)
+        assert r.returncode != 0 and "anchored head mismatch" in r.stdout
+        r = run(exe, "verify", rb, anchor)
         assert r.returncode != 0 and "anchored head mismatch" in r.stdout
         r = run(exe, "append", rb, tmp / "e0.bin")
         assert r.returncode == 0
