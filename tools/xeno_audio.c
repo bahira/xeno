@@ -1,4 +1,4 @@
-﻿// xeno_audio.c - WAV-aware lossless audio codec: FLAC-style prediction with a
+// xeno_audio.c - WAV-aware lossless audio codec: FLAC-style prediction with a
 // per-block choice between partitioned Rice and the XENO auto-router.
 //
 //   xeno_audio c in.wav out.xna    compress
