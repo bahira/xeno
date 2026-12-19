@@ -9,9 +9,11 @@
 //
 //   xeno_seal seal       <file> <manifest> [chunk_size]   (default 4096)
 //   xeno_seal verify     <file> <manifest>                (all chunks)
+//   xeno_seal verify     --stream <file> <manifest>       (O(log n) memory)
 //   xeno_seal spot       <file> <manifest> <index>        (one chunk + proof)
 //   xeno_seal proof      <manifest> <index>               (prints leaf + siblings)
 //   xeno_seal check-proof <leaf_hex> <index> <leaves> <root_hex> [sibling_hex...]
+//   xeno_seal selftest                                   (frontier == merkle_root)
 //
 // Manifest (LE): header 68 bytes = "XSL1" | u32 version=1 | u32 chunk_size |
 //   u32 leaf_count | u32 flags=0 | u64 reserved=0 | u64 file_size |
@@ -271,8 +273,143 @@ static void file_check_size(FILE *fi, uint64_t expect, const char *path) {
     if (got != expect) die("file size differs from manifest", path);
 }
 
+// Streaming Merkle frontier: O(log n) memory instead of a full level copy.
+// Invariant: after i leaves, present[level] holds the left-complete subtree
+// covering the most recent 2^level leaves, for the levels of the binary
+// decomposition of i (ascending).  finish() folds them right to left, which is
+// exactly the level-by-level tree with odd nodes carried up (proved by the
+// `selftest` command against merkle_root for n = 0..512).
+typedef struct { uint8_t v[64][32]; uint8_t present[64]; } Frontier;
+
+static void frontier_init(Frontier *fr) { memset(fr, 0, sizeof *fr); }
+
+static void frontier_add(Frontier *fr, const uint8_t leaf[32]) {
+    uint8_t cur[32], tmp[32];
+    memcpy(cur, leaf, 32);
+    int level = 0;
+    while (fr->present[level]) {
+        node_hash(fr->v[level], cur, tmp);   // earlier leaves are on the left
+        memcpy(cur, tmp, 32);
+        fr->present[level] = 0;
+        level++;
+    }
+    memcpy(fr->v[level], cur, 32);
+    fr->present[level] = 1;
+}
+
+static void frontier_root(Frontier *fr, uint32_t n, uint8_t out[32]) {
+    if (n == 0) { merkle_root(NULL, 0, out); return; }
+    uint8_t cur[32], tmp[32];
+    int have = 0;
+    for (int level = 0; level < 64; level++) {
+        if (!fr->present[level]) continue;
+        if (!have) { memcpy(cur, fr->v[level], 32); have = 1; }
+        else { node_hash(fr->v[level], cur, tmp); memcpy(cur, tmp, 32); }
+    }
+    memcpy(out, cur, 32);
+}
+
+// Exhaustive proof that the streaming frontier equals the level-by-level root.
+static int cmd_selftest(void) {
+    for (uint32_t n = 0; n <= 512; n++) {
+        uint8_t *leaves = xmalloc((size_t)(n ? n : 1) * 32);
+        memset(leaves, 0, (size_t)(n ? n : 1) * 32);
+        Frontier fr;
+        frontier_init(&fr);
+        uint64_t s = 0x1234567890ABCDEFULL;
+        for (uint32_t i = 0; i < n; i++) {
+            for (int b = 0; b < 32; b++) {
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                leaves[(size_t)i * 32 + b] = (uint8_t)s;
+            }
+            frontier_add(&fr, leaves + (size_t)i * 32);
+        }
+        uint8_t a[32], b[32];
+        merkle_root(leaves, n, a);
+        frontier_root(&fr, n, b);
+        free(leaves);
+        if (memcmp(a, b, 32) != 0) {
+            printf("selftest: frontier root differs at n=%u\n", n);
+            printf("SELFTEST FAIL\n");
+            return 1;
+        }
+    }
+    printf("selftest: frontier == merkle_root for n = 0..512\n");
+    printf("SELFTEST PASS\n");
+    return 0;
+}
+
+static int cmd_verify_stream(int argc, char **argv) {
+    if (argc != 4) die("usage: xeno_seal verify --stream <file> <manifest>", NULL);
+    const char *path = argv[2], *mpath = argv[3];
+    FILE *fm = fopen(mpath, "rb");
+    if (!fm) die("cannot open manifest", mpath);
+    uint64_t msz = file_size(fm);
+    uint8_t h[XSL_HDR];
+    if (msz < XSL_HDR || fread(h, 1, XSL_HDR, fm) != XSL_HDR) { fclose(fm); die("manifest too short", mpath); }
+    if (memcmp(h, "XSL1", 4) != 0 || get_u32(h + 4) != 1 ||
+        get_u32(h + 16) != 0 || get_u64(h + 20) != 0) { fclose(fm); die("invalid manifest header", mpath); }
+    uint32_t cs = get_u32(h + 8), n = get_u32(h + 12);
+    uint64_t fsz_man = get_u64(h + 28);
+    uint8_t want_root[32];
+    memcpy(want_root, h + 36, 32);
+    if (cs < XSL_MIN_CHUNK || cs > XSL_MAX_CHUNK || n > XSL_MAX_LEAVES) { fclose(fm); die("manifest limits exceeded", mpath); }
+    uint64_t expect_leaves = fsz_man == 0 ? 0 : (fsz_man + cs - 1) / cs;
+    if (expect_leaves != n || msz != (uint64_t)XSL_HDR + (uint64_t)n * 32) { fclose(fm); die("manifest size/count mismatch", mpath); }
+    FILE *fi = fopen(path, "rb");
+    if (!fi) { fclose(fm); die("cannot open file", path); }
+    file_check_size(fi, fsz_man, path);
+    uint8_t *buf = xmalloc(cs), leaf[32], root[32];
+    Frontier fr;
+    frontier_init(&fr);
+    uint32_t bad = 0, first_bad = 0;
+    double t0 = now_s();
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t off = (uint64_t)i * cs;
+        uint64_t rem = fsz_man - off;
+        size_t rl = (size_t)(rem < cs ? rem : cs);
+        if (fread(buf, 1, rl, fi) != rl) { fclose(fi); fclose(fm); free(buf); die("short read", path); }
+        uint8_t stored[32];
+        if (fread(stored, 1, 32, fm) != 32) { fclose(fi); fclose(fm); free(buf); die("short leaf list", mpath); }
+        leaf_hash(buf, rl, leaf);
+        if (memcmp(leaf, stored, 32) != 0) {
+            if (!bad) first_bad = i;
+            bad++;
+            printf("chunk %u: SHA-256 MISMATCH\n", i);
+        }
+        frontier_add(&fr, stored);
+    }
+    fclose(fi);
+    fclose(fm);
+    double t1 = now_s();
+    free(buf);
+    frontier_root(&fr, n, root);
+    if (bad) {
+        printf("verify --stream: %u/%u chunks damaged, first at %u in %.3f ms\n",
+               bad, n, first_bad, (t1 - t0) * 1e3);
+        printf("VERIFY FAIL\n");
+        return 1;
+    }
+    if (memcmp(root, want_root, 32) != 0) {
+        char a[65], b[65];
+        sha256_hex(want_root, a);
+        sha256_hex(root, b);
+        printf("verify --stream: root mismatch: manifest says %s, leaves give %s\n", a, b);
+        printf("VERIFY FAIL\n");
+        return 1;
+    }
+    printf("verify --stream: %u/%u chunks and the root match, O(log n) memory, in %.3f ms\n",
+           n, n, (t1 - t0) * 1e3);
+    printf("VERIFY PASS\n");
+    return 0;
+}
+
 static int cmd_verify(int argc, char **argv) {
-    if (argc != 4) die("usage: xeno_seal verify <file> <manifest>", NULL);
+    if (argc == 5 && !strcmp(argv[2], "--stream")) {
+        char *a[4] = { argv[0], (char *)"verify", argv[3], argv[4] };
+        return cmd_verify_stream(4, a);
+    }
+    if (argc != 4) die("usage: xeno_seal verify [--stream] <file> <manifest>", NULL);
     SealManifest m;
     load_manifest(argv[3], &m);
     FILE *fi = fopen(argv[2], "rb");
@@ -708,6 +845,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "check-proof")) return cmd_check_proof(argc, argv);
     if (!strcmp(argv[1], "multiproof")) return cmd_multiproof(argc, argv);
     if (!strcmp(argv[1], "check-multiproof")) return cmd_check_multiproof(argc, argv);
+    if (!strcmp(argv[1], "selftest") && argc == 2) return cmd_selftest();
     die("unknown command", argv[1]);
     return 1;
 }

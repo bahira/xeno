@@ -100,6 +100,25 @@ def main():
         assert f"{n}/{n} chunks match" in r.stdout
         print(f"PASS verify all {n}/{n} chunks match")
 
+        # Streaming verify: same verdict with O(log n) memory.
+        r = run(exe, "verify", "--stream", src, man)
+        assert r.returncode == 0 and "VERIFY PASS" in r.stdout
+        assert "O(log n)" in r.stdout
+        bads = tmp / "badstream.bin"
+        bb = bytearray(src.read_bytes())
+        bb[len(bb) // 2] ^= 0xFF
+        bads.write_bytes(bytes(bb))
+        r = run(exe, "verify", "--stream", bads, man)
+        assert r.returncode != 0 and "VERIFY FAIL" in r.stdout and "MISMATCH" in r.stdout
+        # A manifest whose leaves are consistent but whose stored root lies.
+        raw = bytearray(man.read_bytes())
+        raw[36] ^= 0x01
+        lie = tmp / "liar.xsl"
+        lie.write_bytes(bytes(raw))
+        r = run(exe, "verify", "--stream", src, lie)
+        assert r.returncode != 0 and "root mismatch" in r.stdout
+        print("PASS verify --stream: same verdict, damaged chunk and lying root caught")
+
         # spot + inclusion proof for first, middle, last
         for idx in (0, n // 2, n - 1):
             r = run(exe, "spot", src, man, idx)
