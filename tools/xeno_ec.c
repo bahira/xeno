@@ -18,6 +18,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include "../tests/sha256mini.h"
 
 #define EC_HDR 56
@@ -40,6 +43,48 @@ static inline uint8_t gmul(uint8_t a, uint8_t b) {
     return (a && b) ? gf_exp[gf_log[a] + gf_log[b]] : 0;
 }
 static inline uint8_t ginv(uint8_t a) { return gf_exp[255 - gf_log[a]]; }
+
+// --- AVX2 GF(256) multiply-accumulate, runtime-dispatched ---
+// The 16-byte lookup tables are built with the scalar gmul, so the vector path
+// is exact for any field polynomial: dst ^= coef * src, 32 bytes at a time.
+static int g_avx2 = -1;
+static int have_avx2(void) {
+    if (g_avx2 < 0) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_cpu_init();
+        g_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+#else
+        g_avx2 = 0;
+#endif
+    }
+    return g_avx2;
+}
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+__attribute__((target("avx2")))
+static void gmul_xor_avx2(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t n) {
+    uint8_t lo[16], hi[16];
+    for (int i = 0; i < 16; i++) { lo[i] = gmul(coef, (uint8_t)i); hi[i] = gmul(coef, (uint8_t)(i << 4)); }
+    __m256i vlo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lo));
+    __m256i vhi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)hi));
+    __m256i mask = _mm256_set1_epi8(0x0F);
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + j));
+        __m256i l = _mm256_shuffle_epi8(vlo, _mm256_and_si256(v, mask));
+        __m256i h = _mm256_shuffle_epi8(vhi, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
+        __m256i d = _mm256_loadu_si256((__m256i *)(dst + j));
+        _mm256_storeu_si256((__m256i *)(dst + j), _mm256_xor_si256(d, _mm256_xor_si256(l, h)));
+    }
+    for (; j < n; j++) if (src[j]) dst[j] ^= gmul(coef, src[j]);
+}
+#endif
+static void gmul_xor(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t n) {
+    if (!coef || !n) return;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    if (n >= 32 && have_avx2()) { gmul_xor_avx2(dst, src, coef, n); return; }
+#endif
+    for (size_t j = 0; j < n; j++) if (src[j]) dst[j] ^= gmul(coef, src[j]);
+}
 
 static double now_s(void) {
     struct timespec ts;
@@ -134,8 +179,7 @@ static int cmd_encode(int argc, char **argv) {
             uint8_t coef = ginv((uint8_t)(row ^ c));
             if (!coef) continue;
             const uint8_t *d = sh + (size_t)c * (size_t)S;
-            for (size_t j = 0; j < (size_t)S; j++)
-                if (d[j]) p[j] ^= gmul(coef, d[j]);
+            gmul_xor(p, d, coef, (size_t)S);
         }
     }
     double t_enc = now_s();
@@ -266,8 +310,7 @@ static int rebuild(const ShardSet *ss, const int *idx, uint8_t *const *data, uin
             uint8_t coef = inv[(size_t)c * K + r];
             if (!coef) continue;
             uint8_t *dst = outbuf + (size_t)c * (size_t)S;
-            for (size_t j = 0; j < (size_t)S; j++)
-                if (src[j]) dst[j] ^= gmul(coef, src[j]);
+            gmul_xor(dst, src, coef, (size_t)S);
         }
     }
     free(inv);
@@ -337,8 +380,7 @@ static int cmd_regen(int argc, char **argv) {
     for (int r = 0; r < K; r++) {
         if (!w[r]) continue;
         const uint8_t *src = ss.data_sel[r];
-        for (size_t j = 0; j < (size_t)ss.S; j++)
-            if (src[j]) out[j] ^= gmul(w[r], src[j]);
+        gmul_xor(out, src, w[r], (size_t)ss.S);
     }
     uint8_t *file = xmalloc(EC_HDR + (size_t)ss.S);
     make_header(file, K, ss.M, (int)target, ss.orig, ss.S, ss.sha);
@@ -401,6 +443,30 @@ static int cmd_heal(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_selfcheck(int argc, char **argv) {
+    (void)argc; (void)argv;
+    if (!have_avx2()) { printf("selfcheck: AVX2 not available, scalar path only (SKIP)\n"); return 0; }
+    enum { MAXN = 1 << 16 };
+    uint8_t *src = xmalloc(MAXN), *ref = xmalloc(MAXN), *got = xmalloc(MAXN);
+    for (size_t i = 0; i < MAXN; i++) src[i] = (uint8_t)(i * 131 + (i >> 8) * 17);
+    for (int coef = 0; coef < 256; coef++) {
+        for (size_t n = 0; n <= 300; n++) {
+            for (size_t j = 0; j < n; j++) { ref[j] = (uint8_t)(j * 7 + 3); got[j] = ref[j]; }
+            for (size_t j = 0; j < n; j++) if (src[j]) ref[j] ^= gmul((uint8_t)coef, src[j]);
+            gmul_xor(got, src, (uint8_t)coef, n);
+            if (n && memcmp(ref, got, n) != 0) die("AVX2 gmul differs from scalar", NULL);
+        }
+        for (size_t j = 0; j < MAXN; j++) { ref[j] = (uint8_t)(j >> 3); got[j] = ref[j]; }
+        for (size_t j = 0; j < MAXN; j++) if (src[j]) ref[j] ^= gmul((uint8_t)coef, src[j]);
+        gmul_xor(got, src, (uint8_t)coef, MAXN);
+        if (memcmp(ref, got, MAXN) != 0) die("AVX2 gmul differs from scalar (large)", NULL);
+    }
+    printf("selfcheck: 256 coefficients x (301 lengths + %d) AVX2 == scalar\n", MAXN);
+    printf("GMUL PASS\n");
+    free(src); free(ref); free(got);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     gf_init();
     if (argc < 2) {
@@ -416,6 +482,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "heal")) return cmd_heal(argc, argv);
     if (!strcmp(argv[1], "regen")) return cmd_regen(argc, argv);
+    if (!strcmp(argv[1], "selfcheck")) return cmd_selfcheck(argc, argv);
     die("unknown command", argv[1]);
     return 1;
 }

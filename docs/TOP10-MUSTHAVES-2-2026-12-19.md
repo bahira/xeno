@@ -153,6 +153,12 @@ artefacts du run.
   reconstruire le fichier. Mesuré : shards 0 (donnée), 3 (donnée) et 5
   (parité) reconstruits bit-identiques depuis les 5 autres ; index hors borne
   et < K shards rejetés.
+- **#15 multiplication GF(256) AVX2** : `pshufb` avec tables construites par le
+  `gmul` scalaire (exact pour tout polynôme de corps), dispatch runtime
+  (`__builtin_cpu_supports`), utilisée par encode/rebuild/regen. `xeno_ec
+  selfcheck` compare exhaustivement les deux chemins : 256 coefficients ×
+  (301 longueurs + 65 536) - identiques. Aucun gain de vitesse revendiqué
+  sans mesure stable.
 
 ## Parkés (avec la raison et l'endroit où ils revivent)
 

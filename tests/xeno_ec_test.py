@@ -155,6 +155,9 @@ def main():
         hostile_header_case(exe, tmp)
         heal_case(exe, tmp)
         regen_case(exe, tmp)
+        r = run(exe, "selfcheck")
+        assert r.returncode == 0 and "GMUL PASS" in r.stdout
+        print("PASS selfcheck: AVX2 GF(256) multiply-accumulate equals the scalar table")
     print("ALL ERASURE-CODING TESTS PASS")
 
 
