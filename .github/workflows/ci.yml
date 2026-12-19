@@ -85,6 +85,14 @@ jobs:
         run: |
           python3 tests/test_bench_regression.py
           python3 docs/data/gen_claims_md.py --check
+      - name: Trust ledger (claims replayed by the real CLI)
+        run: |
+          python3 tools/trust_ledger.py --xeno-bin ./xeno --out trust_ledger.html
+          test -s trust_ledger.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trust-ledger
+          path: trust_ledger.html
       - name: Fuzz harness (ASan/UBSan, standalone deterministic)
         run: |
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -mavx2 -mbmi2 -mfma -fopenmp \
