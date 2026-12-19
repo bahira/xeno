@@ -1,0 +1,13 @@
+2540bea87e00eb94a37f4ab8376f3daf1aedc1b4d3165dc6b806462b57b95be1          5312  tests/vectors/ascii_text.in
+b72148ca845e929ce25ff0fe1c9dbced7289325fcd04f6531e5bdae54897942b           111  tests/vectors/ascii_text.xn27
+93e15bd6b6ce09019f5ec655bb2ab93710d761822c706396e55c1d8ce1bf62e3         16384  tests/vectors/float_ramp.in
+75b2d67362bbd5cac8bf21af445e7cdb091d12633101cda5b9f94d4c7aec2f75            57  tests/vectors/float_ramp.xn27
+874012ff243d2943d5ba65155cd751e61cff254d22a36bc77a1efb9dd44211bb         16384  tests/vectors/int32_ramp.in
+ddccc9a47192a63dfc7ab893e0f1019cf92d0df22a39421d7a205865265d7cd1           121  tests/vectors/int32_ramp.xn27
+df2167d85321ec1439436fceda4626994b7e94626eeb8315208d3bac0f31d0a9          8192  tests/vectors/raw_random.in
+11ec13cfd97a288458a7a73e9e52bdeaea1e322d6e7fc56479fdc0198448503e          8205  tests/vectors/raw_random.xn27
+64304258b0dd8aa3d9b739185dc6fba11399750687a84ff6ca7f2f3a3d8987e2          3072  tests/vectors/rgb_gradient.in
+9e15173065027e75796fc0563b35a54c49eb04cb7193bbe00314c516c769c793           401  tests/vectors/rgb_gradient.xn27
+621c9b6899d5ff02d42dd97d96683d7cb186545e3ff83acd204d1f59735a30c9          4096  tests/vectors/small_alphabet.in
+a41e23863db849d44b8e2ab349e02f2d960d73614cd926d3e76decf28eccd603          1524  tests/vectors/small_alphabet.xn27
+57051b6a5add2f84d6df2c992ac90e990815a72a21f3f93d1e19d2df6e4d7739          1041  tests/xeno_golden_vectors.json
