@@ -7,6 +7,7 @@
 // 1-byte input and every initial CRC, for every length 0..64 of a deterministic
 // pseudo-random buffer, and at every unaligned offset 0..7. SHA-256 stays the
 // cryptographic proof elsewhere; CRC32C is only a fast corruption pre-filter.
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 on glibc */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
