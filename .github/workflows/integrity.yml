@@ -135,6 +135,10 @@ jobs:
             echo "clang not installed on runner; gcc-only determinism gate"
           fi
           python3 tests/xeno_determinism_test.py $ARGS 2>&1 | tee logs/determinism.log
+          # Real (input, XN27) vector files must stay in sync with the driver.
+          mkdir -p /tmp/vectors
+          ./det_gcc_O2 --dump /tmp/vectors > /dev/null
+          diff -r /tmp/vectors tests/vectors
       - name: Differential fuzz (seeded, gcc vs clang must agree byte for byte)
         run: |
           set -euo pipefail

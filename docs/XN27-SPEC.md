@@ -234,6 +234,10 @@ Une implémentation tierce est conforme si elle décode ces vecteurs à l'octet
 près et si son encodeur produit, pour ces entrées, les mêmes octets (le second
 point est plus strict que le format : un encodeur différent reste valide).
 
+Les paires réelles (entrée, XN27) sont dans `tests/vectors/` : 12 fichiers
+(`<cas>.in` + `<cas>.xn27`), générés par `xeno_det_driver --dump tests/vectors`
+et re-diffés à chaque CI, donc jamais désynchronisés du code.
+
 ## 12. Versionnement
 
 Le conteneur ne porte pas de numéro de version : la compatibilité est

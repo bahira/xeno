@@ -21,13 +21,25 @@ static uint64_t next_u64(void) {
     return x * 0x2545F4914F6CDD1DULL;
 }
 
-static int run_case(const char *name, const uint8_t *in, size_t n) {    uint8_t *comp = malloc(n * 2 + 4096);
+static const char *dump_dir = NULL;
+static int run_case(const char *name, const uint8_t *in, size_t n) {
+    uint8_t *comp = malloc(n * 2 + 4096);
     uint8_t *dec = malloc(n + 1);
     if (!comp || !dec) { fprintf(stderr, "oom\n"); return 1; }
     uint8_t mode = 0;
     size_t clen = xeno_compress_auto(in, n, comp, &mode);
     size_t dlen = xeno_decompress_auto(comp, clen, dec);
     int ok = (dlen == n) && (n == 0 || memcmp(in, dec, n) == 0);
+    if (dump_dir) {
+        // Real (input, XN27) pairs for third-party conformance (docs/XN27-SPEC.md).
+        char p[512];
+        snprintf(p, sizeof p, "%s/%s.in", dump_dir, name);
+        FILE *f = fopen(p, "wb");
+        if (!f || (n && fwrite(in, 1, n, f) != n) || fclose(f) != 0) return 1;
+        snprintf(p, sizeof p, "%s/%s.xn27", dump_dir, name);
+        f = fopen(p, "wb");
+        if (!f || (clen && fwrite(comp, 1, clen, f) != clen) || fclose(f) != 0) return 1;
+    }
     uint8_t h[32];
     sha256_ctx c;
     sha256_init(&c);
@@ -99,6 +111,7 @@ static int fuzz_one(uint64_t seed) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--dump")) { dump_dir = argv[2]; argc = 1; }
     if (argc == 3 && !strcmp(argv[1], "--fuzz")) {
         long cnt = strtol(argv[2], NULL, 10);
         if (cnt < 1 || cnt > 100000) { fprintf(stderr, "bad fuzz count\n"); return 2; }
@@ -107,7 +120,7 @@ int main(int argc, char **argv) {
         printf("DET DRIVER %s\n", fail ? "FAIL" : "OK");
         return fail;
     }
-    if (argc != 1) { fprintf(stderr, "usage: xeno_det_driver [--fuzz <count>]\n"); return 2; }
+    if (argc != 1) { fprintf(stderr, "usage: xeno_det_driver [--fuzz <count> | --dump <dir>]\n"); return 2; }
     int fail = 0;
     // mode 0: high-entropy bytes.
     {
