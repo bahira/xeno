@@ -63,6 +63,7 @@ static int fuzz_one(uint64_t seed) {
     if (kind == 5) { n -= n % 3; if (!n) n = 3 * 1024; }
     uint8_t *b = malloc(n ? n : 1);
     if (!b) { fprintf(stderr, "oom\n"); return 1; }
+    memset(b, 0, n);   // the image shape does not fill every byte: never read uninitialised
     switch (kind) {
     case 0:
         for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(next_u64() >> 32);
