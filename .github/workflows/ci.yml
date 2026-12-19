@@ -103,6 +103,13 @@ jobs:
           gcc -O3 -c -Dmain=t3_cli_main xeno_t3.c -o /tmp/xeno_t3_bench.o
           gcc -O3 -Wall -Wextra -Werror benchmarks/bench_t3.c /tmp/xeno_t3_bench.o -o /tmp/bench_t3
           /tmp/bench_t3
+      - name: Ternary codec parallel unpack (blocks are independent streams)
+        run: python3 tests/test_t3_parallel.py
+      - name: Base-243 packing in torch (the GPU path of the T4 notebook)
+        run: |
+          python3 -m venv /tmp/tv
+          /tmp/tv/bin/pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+          /tmp/tv/bin/python tests/test_t3_torch_b243.py
       - name: Claims manifest (SSS-D3 - archived numbers self-describing and in range)
         run: |
           python3 tests/test_bench_regression.py
