@@ -26,6 +26,12 @@ the remaining time).
 
 ## Progress
 
+Second stretch (04:07 -> 04:39): differential fuzz (#5) found a real UB (range-coder
+negation) and an uninitialised read in the fuzz generator itself; both fixed, CI now
+proves gcc == clang on 300 seeded cases (integrity 50438643601). XN27 conformance
+vector files committed and drift-checked (#8 partial). `xeno_stream append` (Top 25
+#10) delivered: extending a stream never recompresses the old blocks.
+
 - [x] M1 - #12 done: xeno_gc store scan parallel (OpenMP), identical results
       (test suite green with and without -fopenmp). #11 deliberately not done:
       a store index GC trusts can delete live chunks if it drifts; the

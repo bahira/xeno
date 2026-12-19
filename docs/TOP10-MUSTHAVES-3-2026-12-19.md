@@ -22,15 +22,16 @@ trous restants - sécurité du store, preuve du log, flux borné en mémoire.
 
 ## Statut
 
-- #1 livré la nuit même : `xeno_cdc verify-store` (test CI : store propre PASS,
-  chunk corrompu nommé et FAIL).
-- #2 livré : `xeno_stream search --needles` (Aho-Corasick compact, une passe,
-  mémoire bornée, OOM-clean).
-- #4 livré : mid/side stéréo par bloc, choix exact (stéréo corrélée 2x plus
-  petite, jamais de perte sur la décorrélée).
-- #10 livré : `tests/xeno_ratio_table.py` + `tests/ratio_table.json`, gate CI
-  sur les tailles exactes (jamais de ms).
-- Les 6 autres restent des pistes.
+- #1 livré : `xeno_cdc verify-store` (store propre PASS, chunk corrompu nommé et FAIL).
+- #2 livré : `xeno_stream search --needles` (Aho-Corasick compact, une passe, OOM-clean).
+- #4 livré : mid/side stéréo par bloc, choix exact (corrélé 2x plus petit, jamais de perte).
+- #5 livré : fuzz différentiel semé en CI (300 cas gcc vs clang identiques au bit près).
+- #6 livré : `xeno_stream encode --resume` (journal `.part.idx` vérifié, `--stop-after`).
+- #7 livré : `xeno_log repair` (queue non commitée ou en-tête déchiré reconstruit).
+- #8 livré (partiel) : paires (entrée, XN27) réelles dans `tests/vectors/`, re-diffées en CI.
+- #10 livré : `tests/xeno_ratio_table.py` + `tests/ratio_table.json`, gate CI sur les
+  tailles exactes (jamais de ms).
+- Restent : #3 (compaction du log avec preuve) et #9 (seal en flux borné).
 
 ## Notes
 
