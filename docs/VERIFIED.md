@@ -272,6 +272,8 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 
 - 2026-12-19 (local, un seul shard) : `xnt.py pack --shards 1 --verify` sur `mistralai/Mistral-Multimodal-Embed-1B` (famille Mistral sortie en décembre 2026, shard de 2.31 GiB, 418 tenseurs BF16+F32) : `2,483,290,508 → 1,805,266,633` octets (`72.70 %`), 418/418 tenseurs re-lus et SHA-256 OK. Le packer générique fonctionne sur une nouvelle famille sans modification ; le ratio est plus haut que Qwen4 (`66.32 %`) car les tenseurs non-BF16 (`F32`) sont stockés bruts et la distribution des tenseurs diffère. Publié sur le Hub par `publish-xnt.yml` (run 50483938803) : `ichibanm/Mistral-Multimodal-Embed-1B-XENO` (Apache-2.0, même taille d'octets que le pack local).
 
+- bahira/xeno, workflow `integrity.yml`, run 50487011218 (commit a02a90c) : #85 - `xeno_vdiff merge` (diff3 sur les hashes de chunks, CDC déterministe donc l'égalité de chunks est exacte pour l'égalité de contenu) : merge propre des deux éditions disjointes (hash global honnête, re-vérifié par `hashlib`), changement unilatéral et identique des deux côtés, conflit réel détecté (rien d'écrit, `--prefer ours` résout), et le manifest mergé repasse bit-exact par diff/apply. #86 - extraction de bundle par mmap : entrée raw de 64 MB extraite sous un cap `RLIMIT_DATA` de 16 MiB (le payload n'est jamais matérialisé dans le heap, zéro copie), entrée XN27 de 50 MB (mode 4) extraite sous le même cap. Le gate a trouvé trois vrais défauts avant le vert : un use-after-free (`ent->mode` lu après `free(e)`) refusé par `-Werror`, des fuites LSan dans le chemin merge, et un workspace de décodage de `6N` alloué pour tous les modes - `xeno_decompress_auto` n'alloue plus que pour les modes qui l'utilisent (2/3/5), m1/m4 écrivent directement dans `out`. Runs rouges intermédiaires : 50486224913, 50486574542, 50486807485.
+
 ## Verdicts
 
 | Élément | Verdict |
@@ -302,3 +304,5 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 | `search --sketch` filtre réellement | TRUE : aiguille absente -> 4/4 blocs sautés, 0 décodé (CI) |
 | Intervalle de confiance du probe | TRUE comme indicateur d'hétérogénéité : fichier mixte -> WIDE, homogène -> étroit ; ce n'est pas une borne garantie |
 | Spec XN27 conforme au code | Partiellement vérifiée : relue contre `core/xeno_core.h` ; aucune implémentation tierce ne l'a encore rejouée (le harnais de conformité est TOP10 #3 item 8) |
+| Merge 3-voies `xeno_vdiff merge` | TRUE (CI 50487011218) : exact sur l'égalité de contenu (CDC déterministe), conflits détectés avec plages d'octets, manifest XCM1 au hash global honnête, round-trip diff/apply |
+| Extraction de bundle à heap borné | TRUE pour les entrées raw et les modes 1/4 : 64 MB (raw) et 50 MB (XN27 mode 4) extraits sous un cap de 16 MiB (CI 50487011218) ; les modes 2/3/5 gardent leur workspace de 6N par design |
