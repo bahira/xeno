@@ -212,7 +212,7 @@
       <div class="card">
         <div class="num c-em">66.32%</div>
         <div class="title">Qwen4-35B-A3B (33/33 Shards)</div>
-        <div class="desc"><code>113.65 GB &rarr; 75.38 GB</code> on Hugging Face. Bit-exact SHA-256 across every shard with zero-copy <code>mmap</code> streaming (<code>qwen4_xnt.py</code>).</div>
+        <div class="desc"><code>113.65 GB &rarr; 75.38 GB</code> on Hugging Face. Bit-exact SHA-256 across every shard with zero-copy <code>mmap</code> streaming (<code>xnt.py</code>).</div>
       </div>
       <div class="card">
         <div class="num c-cy">11.12 bpw &middot; &Delta;PPL = 0</div>
@@ -237,7 +237,7 @@
       <div class="card">
         <div class="num c-em">15 tools &middot; ASAN+UBSAN clean</div>
         <div class="title">Integrity Toolkit (<code>integrity.yml</code>)</div>
-        <div class="desc">Erasure coding (<code>K-of-N</code>, <code>heal</code>, <code>regen</code>), self-verifying archive, seekable sealed stream with exact search (<code>bottom-k</code> sketch filter, multi-needle Aho-Corasick), Merkle proofs + <code>multiproof</code>, quota guard, split/join, dedup store + GC + <code>verify-store</code>, byte-shuffle, diff/delta, compressibility probe with a 95% CI, portable verifier, append-only log with anchors and crash repair, hardware CRC-32C, and the written <a href="XN27-SPEC.md">XN27 spec</a>. XN27 bit-identical across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>. <a href="https://github.com/bahira/xeno/actions/runs/50429033441">Run #50429033441</a>.</div>
+        <div class="desc">Erasure coding (<code>K-of-N</code>, <code>heal</code>, <code>regen</code>), self-verifying archive, seekable sealed stream (streaming verify with an <code>O(log n)</code> Merkle frontier) with exact search (<code>bottom-k</code> sketch filter, multi-needle Aho-Corasick), Merkle proofs + <code>multiproof</code>, quota guard, split/join, dedup store + GC + <code>verify-store</code>, byte-shuffle, diff/delta, compressibility probe with a 95% CI, portable verifier, append-only log with anchors, crash repair and anchored compaction, resumable/appendable encode, hardware CRC-32C, and the written <a href="XN27-SPEC.md">XN27 spec</a>. XN27 bit-identical across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>. <a href="https://github.com/bahira/xeno/actions/runs/50479845302">Run #50479845302</a>.</div>
       </div>
       <div class="card">
         <div class="num c-em">Lean v4.36.0</div>
@@ -327,7 +327,7 @@
           <td><strong>CI</strong> (<code>ci.yml</code>)</td>
           <td><code>8/8</code> jobs: Linux GCC/Clang, <code>llm-asm</code> NASM, Windows MSYS2, <code>asan-ubsan</code> (4/4 incl. <code>xpv4_mmap_parity</code>), <code>macos-scalar</code> (<code>4.34&times;</code> @ 1M), Python 3.10–3.12</td>
           <td><span class="tag-pass">PASS</span></td>
-          <td><a href="https://github.com/bahira/xeno/actions/runs/49556611856">Run #49556611856</a></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/50480088596">Run #50480088596</a></td>
         </tr>
         <tr>
           <td><strong>XENO-SPEAR v3–v6 CI</strong> (<code>ci-xeno-spear.yml</code>)</td>
@@ -343,9 +343,9 @@
         </tr>
         <tr>
           <td><strong>Integrity Toolkit</strong> (<code>integrity.yml</code>)</td>
-          <td><code>15</code> tools: <code>-Werror</code> builds, tests + <code>ASAN+UBSAN</code> replays, allocation-failure injection, XN27 golden vectors across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>, hostile decoder sweep, exact ratio-table gate, <code>multiproof</code>/<code>vdiff</code>/<code>probe</code>/<code>mini</code>/<code>log</code> (<code>anchor</code>/<code>repair</code>)/<code>search</code> (<code>sketch</code>, <code>--needles</code>)/<code>heal</code>/<code>regen</code>/<code>verify-store</code>/<code>crc32c</code></td>
+          <td><code>15</code> tools: <code>-Werror</code> builds, tests + <code>ASAN+UBSAN</code> replays, allocation-failure injection, XN27 golden vectors across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>, hostile decoder sweep, exact ratio-table gate, <code>multiproof</code>/<code>vdiff</code>/<code>probe</code>/<code>mini</code>/<code>log</code> (<code>anchor</code>/<code>repair</code>/<code>compact</code>)/<code>search</code> (<code>sketch</code>, <code>--needles</code>)/<code>seal</code> (<code>--stream</code> frontier)/<code>stream</code> (<code>append</code>, <code>--resume</code>)/<code>heal</code>/<code>regen</code>/<code>verify-store</code> (<code>--json</code>)/<code>crc32c</code></td>
           <td><span class="tag-pass">PASS</span></td>
-          <td><a href="https://github.com/bahira/xeno/actions/runs/50429033441">Run #50429033441</a></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/50479845302">Run #50479845302</a></td>
         </tr>
         <tr>
           <td><strong>Lean 4 Proofs</strong> (<code>lean.yml</code>)</td>
@@ -357,7 +357,7 @@
           <td><strong>GitHub Pages</strong> (<code>pages-build-deployment</code>)</td>
           <td>Static publication of <code>/docs</code> at <code>https://bahira.github.io/xeno/</code></td>
           <td><span class="tag-pass">PASS</span></td>
-          <td><a href="https://github.com/bahira/xeno/actions/runs/49535131780">Run #49535131780</a></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/50480087128">Run #50480087128</a></td>
         </tr>
       </tbody>
     </table>
