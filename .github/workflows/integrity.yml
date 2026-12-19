@@ -135,6 +135,25 @@ jobs:
             echo "clang not installed on runner; gcc-only determinism gate"
           fi
           python3 tests/xeno_determinism_test.py $ARGS 2>&1 | tee logs/determinism.log
+      - name: Differential fuzz (seeded, gcc vs clang must agree byte for byte)
+        run: |
+          set -euo pipefail
+          FLAGS="-std=c11 -mavx2 -mbmi2 -mfma -I core -Wno-misleading-indentation"
+          gcc -O2 $FLAGS -fopenmp tests/xeno_det_driver.c -o fuzz_gcc -lm
+          ./fuzz_gcc --fuzz 300 > logs/fuzz_gcc.txt
+          if command -v clang >/dev/null 2>&1; then
+            mkdir -p .ci-ompstub
+            : > .ci-ompstub/omp.h
+            clang -O2 -std=c11 -mavx2 -mbmi2 -mfma -I .ci-ompstub -I core \
+              -Wno-misleading-indentation tests/xeno_det_driver.c -o fuzz_clang -lm
+            ./fuzz_clang --fuzz 300 > logs/fuzz_clang.txt
+            diff -u logs/fuzz_gcc.txt logs/fuzz_clang.txt
+            echo "300 seeded cases: gcc and clang byte-identical"
+          else
+            echo "clang not installed; gcc-only fuzz roundtrip"
+          fi
+          test "$(grep -c 'roundtrip=OK' logs/fuzz_gcc.txt)" -eq 300
+          ! grep -q 'roundtrip=FAIL' logs/fuzz_gcc.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
