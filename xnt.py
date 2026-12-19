@@ -732,6 +732,10 @@ def main():
     ap.add_argument("--sample", type=int, default=0, help="bench only the N largest tensors")
     ap.add_argument("--repo-id", default="ichibanm/Qwen4-35B-A3B-XENO")
     ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--verify", action="store_true",
+                    help="re-read each packed shard and check every tensor sha256 before publishing")
+    ap.add_argument("--cleanup", action="store_true",
+                    help="delete the raw shard and its .xnt after a successful publish (one shard on disk at a time)")
     args = ap.parse_args()
 
     token = os.environ.get("HF_TOKEN")
@@ -755,8 +759,15 @@ def main():
         print(f"[{n}/{TOTAL_SHARDS}] {shard_name(n)}", flush=True)
         if args.cmd == "pack":
             p = pack_shard(n)
+            if args.verify:
+                cnt = sum(1 for _ in iter_xnt_tensors(p, verify=True))
+                print(f"  verified {cnt} tensors, sha256 OK", flush=True)
             if args.publish:
                 publish(p, args.repo_id, token)
+                if args.cleanup:
+                    for f in (WORK / shard_name(n), p):
+                        f.unlink(missing_ok=True)
+                    print(f"  cleaned {shard_name(n)} + {p.name}", flush=True)
                 (WORK / shard_name(n)).unlink(missing_ok=True)
                 p.unlink(missing_ok=True)
         else:  # unpack / export: rebuild plain safetensors

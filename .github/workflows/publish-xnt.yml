@@ -79,11 +79,10 @@ jobs:
           # run from the work dir so the repo's xeno_py does not shadow the wheel
           cp "$GITHUB_WORKSPACE/xnt.py" "$WORK/"
           cd "$WORK"
-          args=""
-          if [ "$PUBLISH" = "true" ]; then args="--publish --repo-id $REPO_ID"; fi
+          args="--verify"
+          if [ "$PUBLISH" = "true" ]; then args="$args --publish --repo-id $REPO_ID --cleanup"; fi
           python xnt.py pack --work "$WORK" --index "$WORK/model.safetensors.index.json" \
             --repo "$MODEL" --shards "$SHARDS" $args
-          ls -l *.xnt
       - uses: actions/upload-artifact@v4
         with:
           name: xnt-model
