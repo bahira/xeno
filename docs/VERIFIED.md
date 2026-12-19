@@ -264,6 +264,8 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 - bahira/xeno, workflow `integrity.yml`, run 50386917681 (commit aa28e31) : Top 10 must-haves inedits - 9 outils (ec, bundle, stream, seal, guard, split, cdc, gc, shuffle) builds -Werror, tests normaux + ASAN+UBSAN, gate golden XN27 gcc -O0/-O2/-O3 + clang -O2 et det driver ASAN, tous verts. Chiffres exacts, gates hostiles et verdicts : docs/TOP10-MUSTHAVES-2026-12-18.md.
 - bahira/xeno, workflow `integrity.yml`, run 50400030796 (commit 7dc8780) : durcissement du decodeur nu (`xeno_decompress_auto`, tANS, BWT/LZP, image, lanes) - `tests/xeno_dec_hostile_test.c` vert en normal et sous ASAN+UBSAN (8 en-tetes forges, roundtrip bit-exact, sweep 122 troncatures + 108 corruptions d'un octet), golden XN27 inchanges, 9 outils verts. Le premier run du test (50399395603) a expose un vrai UB de decalage sur flux corrompu, corrige par 7dc8780. Runs CI 50400030865, XENO-SPEAR 50400030847 et silicon 50400030836 verts sur le meme commit.
 
+- bahira/xeno, workflow `integrity.yml`, run 50415159615 (commit efaddf6) : Top 10 #2 - 13 outils verts (normaux + ASAN+UBSAN), 11 variantes d'injection d'echec d'allocation (0 crash, 0 fuite), gate golden XN27 et test hostile du decodeur. Multiproof 11 noeuds pour 3 indices, heal 42/84 K-subsets apres 2 shards corrompus, search exact multi-blocs, patch vdiff de 348 o pour 322 700 o de B (0.11 %), probe conservateur, mini `-std=c99 -pedantic` sans AVX2. Détail : docs/TOP10-MUSTHAVES-2-2026-12-19.md.
+
 ## Verdicts
 
 | Élément | Verdict |

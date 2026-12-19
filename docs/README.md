@@ -27,6 +27,10 @@ Every number in these notes comes from a module under `usecases/`, `osfs/`, `ben
 | [research/FRONTIER_ARCHITECTURES_2026.md](research/FRONTIER_ARCHITECTURES_2026.md) | Frontier 2026 architecture analysis (NF12 Mode `0x06`, DeepSeek mHC Sinkhorn, LoopKV/LoopMax, real `Qwen2.5-0.5B` benchmarks) |
 | [CPU_OPTIMAL_MASTER_PLAN.md](CPU_OPTIMAL_MASTER_PLAN.md) | Unified CPU-optimal architecture & 36-paper synthesis (`XENO` × `XPv4` × `GROUNDED/OMEGA` × `SPEAR`) |
 | [COMPATIBILITY.md](COMPATIBILITY.md) | What is demonstrated vs not: models, CPU (`x86`/`Arm64` scalar), GPU (`sm_75`/`sm_121`), formats (`.xnt`, safetensors, GGUF, EXL3) |
+| [TOP10-MUSTHAVES-2026-12-18.md](TOP10-MUSTHAVES-2026-12-18.md) | First inedits Top 10 (integrity tools: ec, bundle, stream, seal, guard, split, cdc, gc, shuffle) + hostile decoder hardening, with CI numbers |
+| [TOP10-MUSTHAVES-2-2026-12-19.md](TOP10-MUSTHAVES-2-2026-12-19.md) | Second inedits Top 10: multiproof, vdiff, probe, mini, log, OOM injection, stream search, ec heal + the 2 parked items and why |
+| [TOP25-NEXT-2026-12-19.md](TOP25-NEXT-2026-12-19.md) | 25 next ideas, disjoint from every existing list, with lever and effort |
+| [ROADMAP_INNOVATION.md](ROADMAP_INNOVATION.md) | 50-item innovation roadmap (Top 10 / 25 / 50) with status |
 | [../ROADMAP.md](../ROADMAP.md) | Prioritized Top-10 ecosystem plan, blockers, acceptance gates, and non-goals |
 | [PLAN_REMAINING_WORK_2026-12-11.md](PLAN_REMAINING_WORK_2026-12-11.md) | Prioritized plan for the remaining work, with execution status |
 | [IMPROVEMENT_PLAN_2026-12-11.md](IMPROVEMENT_PLAN_2026-12-11.md) | Complete improvement plan (`P0–P5`), each item with effort, acceptance test and T4-validity |
