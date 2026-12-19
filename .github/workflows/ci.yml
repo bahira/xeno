@@ -58,6 +58,9 @@ jobs:
           # certified activation polynomials (kernel-forge Bernstein bounds) must stay inside their proved bounds
           gcc -O2 -Wall -Wextra -Werror -Icore tests/test_act_certified.c -o /tmp/test_act -lm
           /tmp/test_act
+          # the certified silu inside the bench must stay inside its proved bound too
+          gcc -O3 -mavx2 -mfma -Icore benchmarks/bench_silu_kernel.c -o /tmp/bench_silu -lm
+          /tmp/bench_silu
           head -c 3000000 /dev/urandom > rnd.bin
           ./xeno t rnd.bin && ./xeno b rnd.bin && ./xeno b LICENSE
           python3 -c "
