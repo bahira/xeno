@@ -1,0 +1,90 @@
+name: Publish a model as .xnt (Hugging Face)
+
+# Pack any public HF safetensors model into XENO .xnt containers on a runner
+# (fast network, reproducible) and optionally upload it to the Hub.
+# The HF token comes from the HF_TOKEN repository secret - it is never echoed.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "HF model id to compress (public, safetensors)"
+        required: true
+        default: "LiquidAI/LFM2-350M"
+      repo_id:
+        description: "target HF repo id (used when publish is true)"
+        required: true
+        default: "ichibanm/LFM2-350M-XENO"
+      shards:
+        description: "shard range for xnt.py (e.g. 1 or 1-4)"
+        required: true
+        default: "1"
+      publish:
+        description: "upload the .xnt files to the Hugging Face Hub"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (codec from the published wheel)
+        run: |
+          python -m pip install --upgrade pip
+          pip install xenocodec huggingface_hub safetensors numpy
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Download the model
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+          p = snapshot_download(os.environ["MODEL"], local_dir=os.environ["WORK"],
+                                allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
+          print("downloaded to", p)
+          PY
+        env:
+          MODEL: ${{ inputs.model }}
+          WORK: ${{ runner.temp }}/xnt
+      - name: Pack as .xnt
+        env:
+          MODEL: ${{ inputs.model }}
+          REPO_ID: ${{ inputs.repo_id }}
+          PUBLISH: ${{ inputs.publish }}
+          SHARDS: ${{ inputs.shards }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          WORK: ${{ runner.temp }}/xnt
+        run: |
+          set -euo pipefail
+          # an index is required by xnt.py even for a single shard - synthesise it
+          python - <<'PY'
+          import glob, json, os, struct
+          work = os.environ["WORK"]
+          idx = os.path.join(work, "model.safetensors.index.json")
+          if not os.path.exists(idx):
+              st = glob.glob(os.path.join(work, "*.safetensors"))[0]
+              with open(st, "rb") as f:
+                  n = struct.unpack("<Q", f.read(8))[0]
+                  hdr = json.loads(f.read(n))
+              names = [k for k in hdr if k != "__metadata__"]
+              json.dump({"metadata": {"total_size": os.path.getsize(st)},
+                         "weight_map": {k: os.path.basename(st) for k in names}},
+                        open(idx, "w"))
+              print("synthesised", idx, "for", len(names), "tensors")
+          PY
+          # run from the work dir so the repo's xeno_py does not shadow the wheel
+          cp "$GITHUB_WORKSPACE/xnt.py" "$WORK/"
+          cd "$WORK"
+          args=""
+          if [ "$PUBLISH" = "true" ]; then args="--publish --repo-id $REPO_ID"; fi
+          python xnt.py pack --work "$WORK" --index "$WORK/model.safetensors.index.json" \
+            --repo "$MODEL" --shards "$SHARDS" $args
+          ls -l *.xnt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnt-model
+          path: ${{ runner.temp }}/xnt/*.xnt
