@@ -31,7 +31,9 @@ trous restants - sécurité du store, preuve du log, flux borné en mémoire.
 - #8 livré (partiel) : paires (entrée, XN27) réelles dans `tests/vectors/`, re-diffées en CI.
 - #10 livré : `tests/xeno_ratio_table.py` + `tests/ratio_table.json`, gate CI sur les
   tailles exactes (jamais de ms).
-- Restent : #3 (compaction du log avec preuve) et #9 (seal en flux borné).
+- #3 livré : `xeno_log compact` (sous-ensemble re-chaîné derrière un enregistrement
+  d'ancrage XLC1 qui commet l'ancien head ; source non vérifiée refusée).
+- Reste : #9 (seal en flux borné) - la seule piste non livrée.
 
 ## Notes
 
