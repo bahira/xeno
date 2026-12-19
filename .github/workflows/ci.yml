@@ -55,6 +55,9 @@ jobs:
           rc 1 ./xeno t does_not_exist.bin
           # control (Top10 #3): the codec is deterministic - two runs give identical output
           diff <(./xeno t README.md 2>&1) <(./xeno t README.md 2>&1) && echo "control: deterministic OK"
+          # certified activation polynomials (kernel-forge Bernstein bounds) must stay inside their proved bounds
+          gcc -O2 -Wall -Wextra -Werror -Icore tests/test_act_certified.c -o /tmp/test_act -lm
+          /tmp/test_act
           head -c 3000000 /dev/urandom > rnd.bin
           ./xeno t rnd.bin && ./xeno b rnd.bin && ./xeno b LICENSE
           python3 -c "
