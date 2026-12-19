@@ -41,7 +41,8 @@ def main():
     torch.manual_seed(7)
     t = torch.randint(0, 3, (200_000,), dtype=torch.uint8)
     q = b243_pack(t)
-    assert bytes(q.numpy()) == reference(t), "pack differs from the base-243 reference"
+    ref = torch.tensor(list(reference(t)), dtype=torch.uint8)
+    assert torch.equal(q, ref), "pack differs from the base-243 reference"
     assert torch.equal(b243_unpack(q), t[: q.numel() * 5]), "unpack does not roundtrip"
     print(f"torch base-243: pack matches reference, unpack roundtrips {q.numel() * 5} trits")
     print("TORCH B243 TEST PASS")
