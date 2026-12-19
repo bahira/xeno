@@ -351,7 +351,9 @@ static int is_hex64(const char *s) {
 }
 
 static int cmd_verify_store(int argc, char **argv) {
-    if (argc != 3) die("usage: xeno_cdc verify-store <store_dir>", NULL);
+    int json = 0;
+    if (argc == 4 && !strcmp(argv[3], "--json")) { json = 1; argc--; }
+    if (argc != 3) die("usage: xeno_cdc verify-store <store_dir> [--json]", NULL);
     const char *store = argv[2];
     DIR *dp = opendir(store);
     if (!dp) die("cannot open store directory", store);
@@ -387,9 +389,16 @@ static int cmd_verify_store(int argc, char **argv) {
     }
     closedir(dp);
     free(buf);
-    printf("verify-store: %llu chunk(s) (%llu bytes), %llu other entr(ies), %llu corrupt\n",
-           (unsigned long long)n_chunks, (unsigned long long)bytes,
-           (unsigned long long)n_other, (unsigned long long)n_bad);
+    if (json) {
+        printf("{\"tool\":\"cdc_verify_store\",\"chunks\":%llu,\"bytes\":%llu,"
+               "\"other\":%llu,\"corrupt\":%llu}\n",
+               (unsigned long long)n_chunks, (unsigned long long)bytes,
+               (unsigned long long)n_other, (unsigned long long)n_bad);
+    } else {
+        printf("verify-store: %llu chunk(s) (%llu bytes), %llu other entr(ies), %llu corrupt\n",
+               (unsigned long long)n_chunks, (unsigned long long)bytes,
+               (unsigned long long)n_other, (unsigned long long)n_bad);
+    }
     if (n_bad) { printf("VERIFY-STORE FAIL\n"); return 1; }
     printf("VERIFY-STORE PASS\n");
     return 0;

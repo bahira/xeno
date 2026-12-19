@@ -1,6 +1,7 @@
 """Garbage-collector tests for tools/xeno_gc.c against xeno_cdc stores (XCM1)."""
 import hashlib
 import random
+import json
 import re
 import struct
 import subprocess
@@ -75,6 +76,10 @@ def main():
         m = re.search(r"unreferenced (\d+) \((\d+) bytes\) \[dry-run\]", r.stdout)
         assert m and int(m.group(1)) == len(expected_unref), (r.stdout, len(expected_unref))
         assert chunk_files(store) == all_added and keep.exists() and (sub / "nested.bin").exists()
+        r = run(gc_exe, "--json", store, m2)
+        j = json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith("{")))
+        assert j["tool"] == "gc" and j["delete"] is False
+        assert j["unreferenced"] == len(expected_unref) and j["chunks"] == len(all_added)
         print(f"PASS dry-run marks {len(expected_unref)} unreferenced chunks, deletes nothing")
 
         # Invalid/truncated manifest aborts before deleting anything.

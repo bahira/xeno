@@ -1,6 +1,7 @@
 """Content-defined chunking + dedup store tests for tools/xeno_cdc.c (XCM1)."""
 import hashlib
 import random
+import json
 import re
 import struct
 import subprocess
@@ -133,6 +134,9 @@ def main():
         r = run(exe, "verify-store", store)
         assert r.returncode != 0 and "VERIFY-STORE FAIL" in r.stdout
         assert "corrupt chunk" in r.stderr and hv.hex() in r.stderr
+        r = run(exe, "verify-store", store, "--json")
+        j = json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith("{")))
+        assert j["corrupt"] == 1 and j["chunks"] == n_files
         cp.write_bytes(good)
         assert run(exe, "verify-store", store).returncode == 0
         print("PASS verify-store: clean store passes, one corrupted chunk named and rejected")

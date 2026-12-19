@@ -131,15 +131,16 @@ static int cmp_unref(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-    int del = 0, npos = 0;
+    int del = 0, npos = 0, json = 0;
     char **pos = xmalloc((size_t)argc * sizeof *pos);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--delete")) { del = 1; continue; }
+        if (!strcmp(argv[i], "--json")) { json = 1; continue; }
         if (!strncmp(argv[i], "--", 2)) die("unknown option", argv[i]);
         pos[npos++] = argv[i];
     }
     if (npos < 2) {
-        fprintf(stderr, "usage: xeno_gc [--delete] <store_dir> <manifest> [<manifest>...]\n");
+        fprintf(stderr, "usage: xeno_gc [--delete] [--json] <store_dir> <manifest> [<manifest>...]\n");
         return 1;
     }
     const char *store = pos[0];
@@ -233,14 +234,23 @@ int main(int argc, char **argv) {
     uint64_t bytes_un = 0;
     for (size_t i = 0; i < n_un; i++) bytes_un += un[i].size;
     if (!del) {
-        printf("gc: %zu referenced hash(es) from %d manifest(s); store %llu chunks (%llu bytes), other entries %llu; unreferenced %zu (%llu bytes) [dry-run]\n",
-               refs.n, npos - 1, (unsigned long long)n_chunks,
-               (unsigned long long)bytes_chunks, (unsigned long long)n_other,
-               n_un, (unsigned long long)bytes_un);
-        for (size_t i = 0; i < n_un && i < 8; i++)
-            printf("  unreferenced %s (%llu bytes)\n", un[i].name,
-                   (unsigned long long)un[i].size);
-        if (n_un > 8) printf("  ... %zu more unreferenced\n", n_un - 8);
+        if (json) {
+            printf("{\"tool\":\"gc\",\"delete\":false,\"referenced\":%zu,\"manifests\":%d,"
+                   "\"chunks\":%llu,\"chunk_bytes\":%llu,\"other\":%llu,"
+                   "\"unreferenced\":%zu,\"unreferenced_bytes\":%llu}\n",
+                   refs.n, npos - 1, (unsigned long long)n_chunks,
+                   (unsigned long long)bytes_chunks, (unsigned long long)n_other,
+                   n_un, (unsigned long long)bytes_un);
+        } else {
+            printf("gc: %zu referenced hash(es) from %d manifest(s); store %llu chunks (%llu bytes), other entries %llu; unreferenced %zu (%llu bytes) [dry-run]\n",
+                   refs.n, npos - 1, (unsigned long long)n_chunks,
+                   (unsigned long long)bytes_chunks, (unsigned long long)n_other,
+                   n_un, (unsigned long long)bytes_un);
+            for (size_t i = 0; i < n_un && i < 8; i++)
+                printf("  unreferenced %s (%llu bytes)\n", un[i].name,
+                       (unsigned long long)un[i].size);
+            if (n_un > 8) printf("  ... %zu more unreferenced\n", n_un - 8);
+        }
         printf("GC PASS\n");
     } else {
         for (size_t i = 0; i < n_un; i++) {
@@ -249,10 +259,19 @@ int main(int argc, char **argv) {
             if (remove(path) != 0) { free(path); die("cannot remove chunk", un[i].name); }
             free(path);
         }
-        printf("gc: %zu referenced hash(es) from %d manifest(s); store %llu chunks (%llu bytes), other entries %llu; removed %zu unreferenced (%llu bytes)\n",
-               refs.n, npos - 1, (unsigned long long)n_chunks,
-               (unsigned long long)bytes_chunks, (unsigned long long)n_other,
-               n_un, (unsigned long long)bytes_un);
+        if (json) {
+            printf("{\"tool\":\"gc\",\"delete\":true,\"referenced\":%zu,\"manifests\":%d,"
+                   "\"chunks\":%llu,\"chunk_bytes\":%llu,\"other\":%llu,"
+                   "\"removed\":%zu,\"removed_bytes\":%llu}\n",
+                   refs.n, npos - 1, (unsigned long long)n_chunks,
+                   (unsigned long long)bytes_chunks, (unsigned long long)n_other,
+                   n_un, (unsigned long long)bytes_un);
+        } else {
+            printf("gc: %zu referenced hash(es) from %d manifest(s); store %llu chunks (%llu bytes), other entries %llu; removed %zu unreferenced (%llu bytes)\n",
+                   refs.n, npos - 1, (unsigned long long)n_chunks,
+                   (unsigned long long)bytes_chunks, (unsigned long long)n_other,
+                   n_un, (unsigned long long)bytes_un);
+        }
         printf("DELETE PASS\n");
     }
     free(un); free(pos); free(refs.v);
