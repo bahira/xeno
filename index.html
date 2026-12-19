@@ -65,7 +65,7 @@ and Freivalds <code>F<sub>2<sup>61</sup>&minus;1</sub></code> cryptographic veri
 <h2>Scope &amp; compatibility</h2>
 <ul class="links">
   <li><a href="benchmarks/RESULTS_WHT.md">Lossless, not a quantizer</a><span><strong>66.40%</strong> storage &middot; <strong>72.54%</strong> live RAM, BF16 round-trips bit-exactly &middot; no abliteration &middot; no EXL3 <code>mul1</code> codebook</span></li>
-  <li><a href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">Model integrations demonstrated</a><span><code>Qwen2.5-0.5B</code> and <code>Qwen4-35B-A3B</code> &middot; no demonstrated <code>GLM-5.x</code> support</span></li>
+  <li><a href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">Model integrations demonstrated</a><span><code>Qwen2.5-0.5B</code>, <code>Qwen4-35B-A3B</code> and <code>Mistral-Multimodal-Embed-1B</code> &middot; no demonstrated <code>GLM-5.x</code> support</span></li>
   <li><a href="xnt.py">`.xnt` is XENO&rsquo;s own container</a><span>ExLlamaV3 / vLLM cannot read it directly &middot; stream with <code>load_xnt_into_model()</code> or rebuild safetensors with <code>python xnt.py unpack --shards 1-33</code></span></li>
   <li><a href="recipes/dgx-spark/README.md">CPU portability</a><span>x86_64 AVX2/AVX-512 &amp; ARM64 NEON verified in CI (<code>ubuntu-24.04-arm</code> + <code>macos-latest</code> wheels, <code>memcmp == 0</code>)</span></li>
   <li><a href="core/cuda/README.md">GPU portability</a><span>6 CUDA kernels validated on T4 (<code>sm_75</code>) &middot; <code>sm_121</code> (DGX Spark) not yet validated</span></li>
