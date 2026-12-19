@@ -172,7 +172,28 @@ def main():
             r"decoded (\d+) block\(s\), skipped (\d+)/(\d+)", r.stdout).group(1, 2, 3))
         shdr_nb = parse_xbs(sarch.read_bytes())[0]["nb"]
         assert total == shdr_nb and skipped == total, (skipped, total)
-        print(f"PASS sketch filter: all {total} blocks skipped for an absent needle, 0 decoded")
+        print("PASS sketch filter: all %d blocks skipped for an absent needle, 0 decoded" % total)
+
+        # Multi-needle Aho-Corasick: one pass, same first offsets as the
+        # single-needle search, including a cross-block needle, a needle that
+        # is a suffix of another (fail-chain output), and an absent one.
+        needles = [marks[0][1], marks[1][1], marks[2][1], b"NEVER-PRESENT-XYZ", b"ALPHA"]
+        want_first = [1000, 65530, 199000, None, 1007]
+        nfile = tmp / "needles.txt"
+        nfile.write_bytes(b"\n".join(needles) + b"\n")
+        r = run(exe, "search", sarch, "--needles", nfile)
+        assert r.returncode == 0 and "MSEARCH PASS" in r.stdout
+        for i, (nd, wf) in enumerate(zip(needles, want_first)):
+            if wf is None:
+                assert f"needle {i} ({len(nd)} B): never" in r.stdout, (i, r.stdout)
+            else:
+                assert f"needle {i} ({len(nd)} B): first at {wf}," in r.stdout, (i, r.stdout)
+        r = run(exe, "search", sarch, "--needles", nfile, "--json")
+        assert r.returncode == 0
+        j = json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith("{")))
+        assert j["needles"] == len(needles) and j["found"] == sum(w is not None for w in want_first)
+        assert [p["first"] for p in j["patterns"]] == want_first
+        print("PASS multi-needle search: one pass, exact first offsets, absent needle never")
         # Zero false negatives under fuzz: the filtered first match is the
         # unfiltered first match, for many random substrings of the data.
         for _ in range(60):

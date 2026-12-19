@@ -11,6 +11,7 @@
 //   xeno_stream decode <in> <out>
 //   xeno_stream extract <in> <out> <offset> <length>
 //   xeno_stream search <in> <needle> [--count] [--sketch <idx>] [--json]
+//   xeno_stream search <in> --needles <file> [--json]  (Aho-Corasick, 1 pass)
 //   xeno_stream sketch <in> <index.skt>          (bottom-k per-block index)
 //   xeno_stream info <in>
 //
@@ -576,6 +577,218 @@ static BottomK *load_sketch(const char *path, const XbsHdr *h) {
     return sk;
 }
 
+// --- Multi-needle search (Aho-Corasick, compact edges) ---------------------
+// One pass over the stream for up to AC_MAX_PAT needles, bounded memory: a
+// trie with fail links, edges in linked lists (a full 256-way table per node
+// would be 64 MiB for the worst case). Matches ending in a block are reported
+// once, with the same carry rule as the single-needle search.
+#define AC_MAX_PAT 64
+#define AC_MAX_TOTAL (64u << 10)
+
+typedef struct { uint32_t fail, out; int32_t ehead; int16_t pat; } AcNode;
+typedef struct { uint32_t to; int32_t next; uint8_t ch; } AcEdge;
+typedef struct {
+    AcNode *nd; size_t n, cap;
+    AcEdge *ed; size_t ne, cep;
+    uint32_t *pat_node; size_t np;
+} Ac;
+
+static uint32_t ac_new_node(Ac *a) {
+    if(a->n == a->cap){
+        a->cap = a->cap ? a->cap * 2 : 256;
+        a->nd = realloc(a->nd, a->cap * sizeof *a->nd);
+        if(!a->nd){ fprintf(stderr, "OOM\n"); exit(1); }
+    }
+    AcNode *x = &a->nd[a->n];
+    memset(x, 0, sizeof *x);
+    x->ehead = -1;
+    x->pat = -1;
+    return (uint32_t)a->n++;
+}
+static uint32_t ac_child(const Ac *a, uint32_t node, uint8_t c) {
+    for(int32_t e = a->nd[node].ehead; e >= 0; e = a->ed[e].next)
+        if(a->ed[e].ch == c) return a->ed[e].to;
+    return UINT32_MAX;
+}
+static void ac_add_edge(Ac *a, uint32_t from, uint8_t c, uint32_t to) {
+    if(a->ne == a->cep){
+        a->cep = a->cep ? a->cep * 2 : 256;
+        a->ed = realloc(a->ed, a->cep * sizeof *a->ed);
+        if(!a->ed){ fprintf(stderr, "OOM\n"); exit(1); }
+    }
+    a->ed[a->ne].ch = c;
+    a->ed[a->ne].to = to;
+    a->ed[a->ne].next = a->nd[from].ehead;
+    a->nd[from].ehead = (int32_t)a->ne++;
+}
+static void ac_insert(Ac *a, const uint8_t *p, size_t n, size_t pat) {
+    uint32_t cur = 0;
+    for(size_t i = 0; i < n; i++){
+        uint32_t nx = ac_child(a, cur, p[i]);
+        if(nx == UINT32_MAX){ nx = ac_new_node(a); ac_add_edge(a, cur, p[i], nx); }
+        cur = nx;
+    }
+    a->nd[cur].pat = (int16_t)pat;
+    a->pat_node[pat] = cur;
+}
+static void ac_build(Ac *a) {
+    uint32_t *q = xmalloc((a->n ? a->n : 1) * sizeof *q);
+    size_t qh = 0, qt = 0;
+    a->nd[0].fail = 0;
+    a->nd[0].out = 0;
+    for(int32_t e = a->nd[0].ehead; e >= 0; e = a->ed[e].next){
+        uint32_t u = a->ed[e].to;
+        a->nd[u].fail = 0;
+        q[qt++] = u;
+    }
+    while(qh < qt){
+        uint32_t u = q[qh++];
+        a->nd[u].out = a->nd[u].pat >= 0 ? u : a->nd[a->nd[u].fail].out;
+        for(int32_t e = a->nd[u].ehead; e >= 0; e = a->ed[e].next){
+            uint8_t c = a->ed[e].ch;
+            uint32_t to = a->ed[e].to, f = a->nd[u].fail;
+            for(;;){
+                uint32_t g = ac_child(a, f, c);
+                if(g != UINT32_MAX){ a->nd[to].fail = g; break; }
+                if(f == 0){ a->nd[to].fail = 0; break; }
+                f = a->nd[f].fail;
+            }
+            q[qt++] = to;
+        }
+    }
+    free(q);
+}
+static uint32_t ac_step(const Ac *a, uint32_t st, uint8_t c) {
+    for(;;){
+        uint32_t g = ac_child(a, st, c);
+        if(g != UINT32_MAX) return g;
+        if(st == 0) return 0;
+        st = a->nd[st].fail;
+    }
+}
+static void ac_free(Ac *a) { free(a->nd); free(a->ed); free(a->pat_node); }
+
+// Read one needle per line (binary-safe except newline/NUL is not allowed).
+static size_t read_needles(const char *path, uint8_t **out, size_t *lens, size_t max) {
+    FILE *f = fopen(path, "rb");
+    if(!f) die("cannot open needle file", path);
+    if(fseek(f, 0, SEEK_END) != 0) { fclose(f); die("seek failed", path); }
+    long fl = ftell(f);
+    rewind(f);
+    if(fl < 0 || fl > (long)AC_MAX_TOTAL) { fclose(f); die("needle file too large (max 64 KiB)", path); }
+    uint8_t *buf = xmalloc((size_t)fl + 1);
+    if(fl && fread(buf, 1, (size_t)fl, f) != (size_t)fl) { fclose(f); free(buf); die("short read", path); }
+    fclose(f);
+    size_t n = 0, start = 0;
+    for(size_t i = 0; i <= (size_t)fl && n < max; i++){
+        if(i == (size_t)fl || buf[i] == '\n'){
+            size_t end = i;
+            if(end > start && buf[end - 1] == '\r') end--;
+            if(end > start){
+                out[n] = buf + start;
+                lens[n] = end - start;
+                n++;
+            }
+            start = i + 1;
+        }
+    }
+    return n;
+}
+
+// Scan the whole stream once for every needle; the whole-file SHA-256 is
+// checked at the end (every block is decoded anyway).
+static int cmd_msearch(const char *inp, const char *needles_path, int json) {
+    uint8_t *pat[AC_MAX_PAT];
+    size_t plen[AC_MAX_PAT];
+    size_t np = read_needles(needles_path, pat, plen, AC_MAX_PAT);
+    if(np == 0) die("needle file has no needles", needles_path);
+    size_t nlmax = 0, total = 0;
+    for(size_t i = 0; i < np; i++){
+        if(plen[i] > 1024) die("needle longer than 1024 bytes", NULL);
+        if(plen[i] > nlmax) nlmax = plen[i];
+        total += plen[i];
+    }
+    if(total > AC_MAX_TOTAL) die("needles exceed 64 KiB", NULL);
+    Ac ac;
+    memset(&ac, 0, sizeof ac);
+    ac.pat_node = xmalloc(np * sizeof *ac.pat_node);
+    ac_new_node(&ac);
+    for(size_t i = 0; i < np; i++) ac_insert(&ac, pat[i], plen[i], i);
+    ac_build(&ac);
+
+    FILE *fi = fopen(inp, "rb");
+    if(!fi) die("cannot open input", inp);
+    uint64_t fsz = file_size(fi);
+    if(fsz < XBS_HDR) { fclose(fi); die("file too short", inp); }
+    XbsHdr h;
+    read_header_file(fi, fsz, &h);
+    if(h.index_bytes != (uint64_t)h.n_blocks * XBS_ENT) { fclose(fi); die("index size mismatch", NULL); }
+    uint8_t *stored = xmalloc((size_t)h.block_size * 2 + XBS_MAX_STORED_EXTRA);
+    uint8_t *raw = xmalloc(h.block_size);
+    size_t carry_n = 0;
+    uint8_t *carry = xmalloc(nlmax ? nlmax : 1);
+    uint8_t *win = xmalloc((nlmax ? nlmax - 1 : 0) + h.block_size);
+    uint64_t *first = xmalloc(np * sizeof *first), *cnt = calloc(np, sizeof *cnt);
+    if(!first || !cnt){ fprintf(stderr, "OOM\n"); exit(1); }
+    for(size_t i = 0; i < np; i++) first[i] = UINT64_MAX;
+    sha256_ctx whole;
+    sha256_init(&whole);
+    double t0 = now_s();
+    for(uint32_t i = 0; i < h.n_blocks; i++){
+        uint32_t rl = 0;
+        get_block(fi, &h, fsz, i, stored, raw, &rl);
+        sha256_update(&whole, raw, rl);
+        memcpy(win, carry, carry_n);
+        memcpy(win + carry_n, raw, rl);
+        size_t wn = carry_n + rl;
+        uint64_t base = (uint64_t)i * h.block_size - carry_n;
+        uint32_t st = 0;
+        for(size_t p = 0; p < wn; p++){
+            st = ac_step(&ac, st, win[p]);
+            for(uint32_t u = ac.nd[st].out; u; u = ac.nd[ac.nd[u].fail].out){
+                size_t pi = (size_t)ac.nd[u].pat;
+                if(p < carry_n) continue;                 /* ended in the previous block: already reported */
+                cnt[pi]++;
+                if(first[pi] == UINT64_MAX) first[pi] = base + (p + 1 - plen[pi]);
+            }
+        }
+        carry_n = (nlmax - 1) < wn ? nlmax - 1 : wn;
+        memcpy(carry, win + wn - carry_n, carry_n);
+    }
+    double t1 = now_s();
+    fclose(fi);
+    uint8_t got_sha[32];
+    sha256_final(&whole, got_sha);
+    if(memcmp(got_sha, h.sha_orig, 32) != 0) die("whole-file SHA-256 mismatch", NULL);
+    size_t found = 0;
+    for(size_t i = 0; i < np; i++) if(cnt[i]) found++;
+    if(json){
+        printf("{\"tool\":\"stream_msearch\",\"needles\":%zu,\"found\":%zu,\"blocks\":%u,\"ms\":%.3f,\"patterns\":[",
+               np, found, h.n_blocks, (t1 - t0) * 1e3);
+        for(size_t i = 0; i < np; i++){
+            printf("%s{\"first\":", i ? "," : "");
+            if(first[i] == UINT64_MAX) printf("null");
+            else printf("%llu", (unsigned long long)first[i]);
+            printf(",\"count\":%llu}", (unsigned long long)cnt[i]);
+        }
+        printf("]}\n");
+    } else {
+        printf("msearch: %zu needle(s), %llu bytes (whole sha256 OK) | %u blocks in %.3f ms\n",
+               np, (unsigned long long)h.orig_size, h.n_blocks, (t1 - t0) * 1e3);
+        for(size_t i = 0; i < np; i++){
+            if(cnt[i]) printf("  needle %zu (%zu B): first at %llu, %llu match(es)\n",
+                              i, plen[i], (unsigned long long)first[i], (unsigned long long)cnt[i]);
+            else printf("  needle %zu (%zu B): never\n", i, plen[i]);
+        }
+        printf("%zu/%zu needle(s) found\n", found, np);
+    }
+    printf("MSEARCH PASS\n");
+    free(carry); free(win); free(first); free(cnt);
+    free(stored); free(raw);
+    ac_free(&ac);
+    return 0;
+}
+
 // Exact in-stream search: decodes one block at a time (bounded memory), keeps
 // the last needle_len-1 bytes so matches spanning block boundaries are found,
 // and verifies every block SHA before using it. With --count it scans the whole
@@ -587,16 +800,23 @@ static BottomK *load_sketch(const char *path, const XbsHdr *h) {
 // filter is off for --count, which must hash every block for the whole-file SHA.
 static int cmd_search(int argc, char **argv) {
     int count_only = 0, json = 0;
-    const char *sketch_path = NULL, *inp = NULL, *needle_s = NULL;
+    const char *sketch_path = NULL, *inp = NULL, *needle_s = NULL, *needles_path = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--sketch")) {
             if (++i >= argc) die("--sketch needs a file", NULL);
             sketch_path = argv[i];
+        } else if (!strcmp(argv[i], "--needles")) {
+            if (++i >= argc) die("--needles needs a file", NULL);
+            needles_path = argv[i];
         } else if (!inp) inp = argv[i];
         else if (!needle_s) needle_s = argv[i];
         else die("unexpected argument", argv[i]);
+    }
+    if (needles_path) {
+        if (!inp || needle_s) die("usage: xeno_stream search <in> --needles <file> [--json]", NULL);
+        return cmd_msearch(inp, needles_path, json);
     }
     if (!inp || !needle_s)
         die("usage: xeno_stream search <in> <needle> [--count] [--sketch <idx>] [--json]", NULL);

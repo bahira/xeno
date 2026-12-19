@@ -62,9 +62,12 @@ def make_workload(name: str, tmp: Path, exe: Path):
                 ["verify", tmp / "ar.xnb"],
                 ["extract", tmp / "ar.xnb", "b.bin", tmp / "b.out"]]
     if name == "stream":
+        nd = tmp / "nd.txt"
+        nd.write_bytes(b"AAAA\n")
         return [["encode", blob, tmp / "s.xbs", 4096],
                 ["sketch", tmp / "s.xbs", tmp / "s.skt"],
                 ["search", tmp / "s.xbs", "AAAA", "--sketch", tmp / "s.skt"],
+                ["search", tmp / "s.xbs", "--needles", nd],
                 ["extract", tmp / "s.xbs", tmp / "part", 1000, 4000],
                 ["decode", tmp / "s.xbs", tmp / "full"],
                 ["info", tmp / "s.xbs"]]
