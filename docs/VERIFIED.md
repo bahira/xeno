@@ -274,10 +274,13 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 
 - bahira/xeno, workflow `integrity.yml`, run 50487011218 (commit a02a90c) : #85 - `xeno_vdiff merge` (diff3 sur les hashes de chunks, CDC déterministe donc l'égalité de chunks est exacte pour l'égalité de contenu) : merge propre des deux éditions disjointes (hash global honnête, re-vérifié par `hashlib`), changement unilatéral et identique des deux côtés, conflit réel détecté (rien d'écrit, `--prefer ours` résout), et le manifest mergé repasse bit-exact par diff/apply. #86 - extraction de bundle par mmap : entrée raw de 64 MB extraite sous un cap `RLIMIT_DATA` de 16 MiB (le payload n'est jamais matérialisé dans le heap, zéro copie), entrée XN27 de 50 MB (mode 4) extraite sous le même cap. Le gate a trouvé trois vrais défauts avant le vert : un use-after-free (`ent->mode` lu après `free(e)`) refusé par `-Werror`, des fuites LSan dans le chemin merge, et un workspace de décodage de `6N` alloué pour tous les modes - `xeno_decompress_auto` n'alloue plus que pour les modes qui l'utilisent (2/3/5), m1/m4 écrivent directement dans `out`. Runs rouges intermédiaires : 50486224913, 50486574542, 50486807485.
 
+- bahira/xeno, workflow `attest.yml`, run 50534136636 (commit 6dc50f6) : #87 - manifeste déterministe des vecteurs golden (13 fichiers, 1431 octets LF, sha256 e6167ebe...), signé keyless par sigstore en CI avec l'OIDC GitHub (audience sigstore), vérifié dans le même run avec la policy consommateur (`ATTEST PASS`, identité `https://github.com/bahira/xeno/.github/workflows/attest.yml@refs/heads/main`, issuer `https://token.actions.githubusercontent.com`), bundle de 10558 octets committé dans `attestations/`. Re-vérifié en local sur le bundle réel : PASS avec la bonne identité, FAIL avec une identité SAN erronée ou un issuer erroné. `attestations/* -text` garde le manifeste byte-exact sous Windows (core.autocrlf le convertirait sinon).
+
 ## Verdicts
 
 | Élément | Verdict |
 |---|---|
+| Vecteurs golden signés (sigstore) | TRUE : bundle keyless vérifié en CI et en local ; un bundle falsifié, une mauvaise identité ou un mauvais issuer sont rejetés |
 | Top7-3Bit sans perte (parité, queue) | TRUE (data-dependent) |
 | Top7-3Bit sur poids réels Qwen lm_head (76.74 %, parité) | TRUE (ratio de taille seulement) |
 | Freivalds F(2^61-1) détecte 1 bit | TRUE (probabiliste) |

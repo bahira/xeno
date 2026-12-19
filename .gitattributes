@@ -8,3 +8,4 @@
 
 # XN27 conformance vectors are binary: never let git translate line endings.
 tests/vectors/* -text
+attestations/* -text
