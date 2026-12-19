@@ -493,7 +493,9 @@ static int decode_plane(const uint8_t *in, size_t n, size_t *offp, size_t bn,
         off += rb;
     }
     restore_block(r, x, bn, k, lpc, coef);
-    if(t) for(size_t i = 0; i < bn; i++) x[i] <<= t;
+    // Shifting a negative value left is UB in C: multiply instead (the encoder
+    // only shifted out trailing zero bits, so the value is exact).
+    if(t) for(size_t i = 0; i < bn; i++) x[i] = (int32_t)((int64_t)x[i] * ((int64_t)1 << t));
     *offp = off;
 #undef NEED
     return ms;
