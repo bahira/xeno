@@ -74,6 +74,10 @@ size_t xeno_t3_pack(const uint8_t *trits, size_t n, uint8_t *out) {
         uint32_t cum[T3_NS];
         cum[0] = 0;
         for (uint32_t s = 1; s < T3_NS; s++) cum[s] = cum[s - 1] + freq[s - 1];
+        /* Reciprocal per symbol: 4 divisions per block instead of one per trit.
+         * Exact for x < BL and freq <= L (the rANS invariant). */
+        uint64_t rcp[T3_NS];
+        for (uint32_t s = 0; s < T3_NS; s++) rcp[s] = (0x100000000ULL + freq[s] - 1) / freq[s];
         uint8_t *sc = malloc(bn * 2 + 8);
         if (!sc) return 0;
         size_t sp = bn * 2 + 8; /* bytes are written backwards, then copied forward */
@@ -81,7 +85,8 @@ size_t xeno_t3_pack(const uint8_t *trits, size_t n, uint8_t *out) {
         for (size_t i = bn; i-- > 0;) {
             uint32_t s = trits[b0 + i], f = freq[s], c = cum[s];
             while (x >= (f << T3_RB)) { sc[--sp] = (uint8_t)(x & 0xFF); x >>= 8; }
-            x = (x / f) * T3_L + (x % f) + c;
+            uint32_t q = (uint32_t)(((uint64_t)x * rcp[s]) >> 32);
+            x = q * T3_L + (x - q * f) + c;
         }
         size_t plen = (bn * 2 + 8) - sp;
         t3_put_u32(out + o, (uint32_t)bn); o += 4;
@@ -116,9 +121,12 @@ int xeno_t3_unpack(const uint8_t *in, size_t in_len, uint8_t *trits, size_t n) {
         uint32_t plen = t3_get_u32(in + o); o += 4;
         if (x < T3_L || x >= T3_BL || plen > in_len - o) return -5;
         const uint8_t *p = in + o, *end = p + plen;
+        /* slot -> symbol table: one lookup instead of the 4-way scan */
+        uint8_t sym[T3_L];
+        for (uint32_t s = 0, k = 0; s < T3_NS; s++)
+            for (uint32_t j = 0; j < freq[s]; j++) sym[k++] = (uint8_t)s;
         for (uint32_t i = 0; i < bn; i++) {
-            uint32_t slot = x & T3_MASK, s = 0;
-            while (slot >= cum[s] + freq[s]) s++;
+            uint32_t slot = x & T3_MASK, s = sym[slot];
             x = freq[s] * (x >> T3_K) + slot - cum[s];
             while (x < T3_L) {
                 if (p >= end) return -6;
