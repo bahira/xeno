@@ -62,7 +62,8 @@ jobs:
       - name: Publish the attestation in the repository
         run: |
           set -euo pipefail
-          if git diff --quiet -- attestations/; then echo "attestation unchanged"; exit 0; fi
+          # git diff misses untracked files: the first bundle is untracked.
+          if [ -z "$(git status --porcelain -- attestations/)" ]; then echo "attestation unchanged"; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add attestations/
