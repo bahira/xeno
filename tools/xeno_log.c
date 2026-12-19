@@ -1,0 +1,336 @@
+// xeno_log - append-only, tamper-evident log (XLG1).
+//
+// Each entry is sealed into a hash chain: entry_sha = SHA-256(0x00 || payload)
+// and head_i = SHA-256(0x01 || head_{i-1} || entry_sha). Appending writes the
+// entry first and commits the header (count, end offset, head) last, so a crash
+// leaves an uncommitted tail that the next append overwrites. verify re-hashes
+// every entry and the chain; given a previously published head it also detects
+// truncation or rollback, which an unanchored log cannot detect by design.
+//
+//   xeno_log append <log> <file>          (creates the log if missing)
+//   xeno_log verify <log> [head_hex]      (head_hex = trusted anchor)
+//   xeno_log get    <log> <index> <out>
+//   xeno_log info   <log>
+//
+// Header (68 B LE): "XLG1" | u32 version=1 | u32 flags=0 | u64 n_entries |
+//   u64 data_off | u8 head[32] | u64 reserved=0.
+// Entry: u32 len | u32 reserved=0 | u8 entry_sha[32] | u8 head[32] | payload.
+// Limits: entry <= 64 MiB, n_entries <= 2^32-1. Appending is in-place (no full
+// rewrite), so the log stays O(1) per append.
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include "../tests/sha256mini.h"
+
+#define XLG_HDR 68
+#define XLG_REC 72
+#define XLG_MAX_ENTRY (64ull << 20)
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+static void die(const char *msg, const char *arg) {
+    if (arg) fprintf(stderr, "xeno_log: %s: %s\n", msg, arg);
+    else fprintf(stderr, "xeno_log: %s\n", msg);
+    exit(1);
+}
+static void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) die("out of memory", NULL);
+    return p;
+}
+static void put_u32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static void put_u64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static uint32_t get_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t get_u64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+static void seek64(FILE *f, uint64_t off) {
+#ifdef _WIN32
+    if (_fseeki64(f, (long long)off, SEEK_SET) != 0) die("seek failed", NULL);
+#else
+    if (fseeko(f, (off_t)off, SEEK_SET) != 0) die("seek failed", NULL);
+#endif
+}
+static uint64_t ftell64(FILE *f) {
+#ifdef _WIN32
+    return (uint64_t)_ftelli64(f);
+#else
+    return (uint64_t)ftello(f);
+#endif
+}
+static uint64_t file_size(FILE *f) {
+    seek64(f, 0);
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) die("seek failed", NULL);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) die("seek failed", NULL);
+#endif
+    uint64_t n = ftell64(f);
+    seek64(f, 0);
+    return n;
+}
+static int hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int parse_hex32(const char *s, uint8_t out[32]) {
+    if (strlen(s) != 64) return 0;
+    for (int i = 0; i < 32; i++) {
+        int hi = hexval((unsigned char)s[2 * i]), lo = hexval((unsigned char)s[2 * i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 1;
+}
+static void entry_sha(const uint8_t *data, size_t n, uint8_t out[32]) {
+    uint8_t tag = 0;
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, &tag, 1);
+    if (n) sha256_update(&c, data, n);
+    sha256_final(&c, out);
+}
+static void chain_head(const uint8_t prev[32], const uint8_t esha[32], uint8_t out[32]) {
+    uint8_t tag = 1;
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, &tag, 1);
+    sha256_update(&c, prev, 32);
+    sha256_update(&c, esha, 32);
+    sha256_final(&c, out);
+}
+
+typedef struct { uint64_t n, data_off; uint8_t head[32]; } LogHdr;
+
+static void read_header(FILE *f, LogHdr *h) {
+    seek64(f, 0);
+    uint8_t b[XLG_HDR];
+    if (fread(b, 1, XLG_HDR, f) != XLG_HDR) die("short header", NULL);
+    if (memcmp(b, "XLG1", 4) != 0 || get_u32(b + 4) != 1 || get_u32(b + 8) != 0 ||
+        get_u64(b + 60) != 0) die("invalid log header", NULL);
+    h->n = get_u64(b + 12);
+    h->data_off = get_u64(b + 20);
+    memcpy(h->head, b + 28, 32);
+    if (h->data_off < XLG_HDR) die("invalid log header", NULL);
+}
+static void write_commit(FILE *f, uint64_t n, uint64_t data_off, const uint8_t head[32]) {
+    uint8_t b[48];
+    put_u64(b, n);
+    put_u64(b + 8, data_off);
+    memcpy(b + 16, head, 32);
+    seek64(f, 12);
+    if (fwrite(b, 1, sizeof b, f) != sizeof b) die("header commit failed", NULL);
+}
+
+static int cmd_append(int argc, char **argv) {
+    if (argc != 4) die("usage: xeno_log append <log> <file>", NULL);
+    const char *logp = argv[2], *inp = argv[3];
+    FILE *fi = fopen(inp, "rb");
+    if (!fi) die("cannot open input", inp);
+    if (fseek(fi, 0, SEEK_END) != 0) die("seek failed", inp);
+    long fl = ftell(fi);
+    rewind(fi);
+    if (fl < 0 || (unsigned long long)fl > XLG_MAX_ENTRY) { fclose(fi); die("entry exceeds 64 MiB", inp); }
+    size_t len = (size_t)fl;
+    uint8_t *data = xmalloc(len);
+    if (len && fread(data, 1, len, fi) != len) { fclose(fi); die("short read", inp); }
+    fclose(fi);
+
+    FILE *f = fopen(logp, "r+b");
+    int created = 0;
+    if (!f) {
+        f = fopen(logp, "w+b");
+        if (!f) die("cannot create log", logp);
+        uint8_t h[XLG_HDR] = {0};
+        memcpy(h, "XLG1", 4);
+        put_u32(h + 4, 1);
+        put_u64(h + 20, XLG_HDR);
+        if (fwrite(h, 1, XLG_HDR, f) != XLG_HDR) die("header write failed", logp);
+        created = 1;
+    }
+    LogHdr h;
+    read_header(f, &h);
+    uint8_t esha[32], nhead[32];
+    entry_sha(data, len, esha);
+    chain_head(h.head, esha, nhead);
+    seek64(f, h.data_off);
+    uint8_t rec[XLG_REC] = {0};
+    put_u32(rec, (uint32_t)len);
+    memcpy(rec + 8, esha, 32);
+    memcpy(rec + 40, nhead, 32);
+    if (fwrite(rec, 1, XLG_REC, f) != XLG_REC ||
+        (len && fwrite(data, 1, len, f) != len))
+        die("entry write failed", logp);
+    if (fflush(f) != 0) die("flush failed", logp);
+    write_commit(f, h.n + 1, h.data_off + XLG_REC + len, nhead);
+    if (fflush(f) != 0) die("flush failed", logp);
+    fclose(f);
+    char hex[65];
+    sha256_hex(nhead, hex);
+    printf("appended entry %llu (%zu B)%s | head %s\n",
+           (unsigned long long)(h.n + 1), len, created ? " (new log)" : "", hex);
+    printf("APPEND PASS\n");
+    free(data);
+    return 0;
+}
+
+// Walk and verify every committed entry; returns the final head.
+static void walk(FILE *f, const LogHdr *h, uint8_t final_head[32], int *bad, int verbose) {
+    uint8_t prev[32] = {0};
+    uint64_t pos = XLG_HDR;
+    *bad = 0;
+    uint8_t *buf = xmalloc(1u << 20);
+    for (uint64_t i = 0; i < h->n; i++) {
+        seek64(f, pos);
+        uint8_t rec[XLG_REC];
+        if (fread(rec, 1, XLG_REC, f) != XLG_REC) { if (verbose) printf("entry %llu: truncated\n", (unsigned long long)i); *bad = 1; break; }
+        uint32_t len = get_u32(rec);
+        if (get_u32(rec + 4) != 0 || len > XLG_MAX_ENTRY || pos + XLG_REC + len > h->data_off) {
+            if (verbose) printf("entry %llu: invalid length\n", (unsigned long long)i);
+            *bad = 1; break;
+        }
+        sha256_ctx c;
+        uint8_t tag = 0;
+        sha256_init(&c);
+        sha256_update(&c, &tag, 1);
+        uint32_t left = len;
+        while (left) {
+            size_t want = left < (1u << 20) ? left : (1u << 20);
+            if (fread(buf, 1, want, f) != want) { *bad = 2; break; }
+            sha256_update(&c, buf, want);
+            left -= (uint32_t)want;
+        }
+        if (*bad) { if (verbose) printf("entry %llu: truncated payload\n", (unsigned long long)i); *bad = 1; break; }
+        uint8_t esha[32], chk[32];
+        sha256_final(&c, esha);
+        chain_head(prev, esha, chk);
+        if (memcmp(esha, rec + 8, 32) != 0 || memcmp(chk, rec + 40, 32) != 0) {
+            if (verbose) printf("entry %llu: SHA-256/chain mismatch\n", (unsigned long long)i);
+            *bad = 1; break;
+        }
+        memcpy(prev, chk, 32);
+        pos += XLG_REC + len;
+    }
+    free(buf);
+    memcpy(final_head, prev, 32);
+    if (!*bad && (pos != h->data_off || memcmp(prev, h->head, 32) != 0)) {
+        if (verbose) printf("header does not match the entry chain\n");
+        *bad = 1;
+    }
+}
+
+static int cmd_verify(int argc, char **argv) {
+    if (argc != 3 && argc != 4) die("usage: xeno_log verify <log> [head_hex]", NULL);
+    FILE *f = fopen(argv[2], "rb");
+    if (!f) die("cannot open log", argv[2]);
+    LogHdr h;
+    read_header(f, &h);
+    double t0 = now_s();
+    uint8_t head[32];
+    int bad;
+    walk(f, &h, head, &bad, 1);
+    uint64_t fsz = file_size(f);
+    fclose(f);
+    if (!bad && argc == 4) {
+        uint8_t want[32];
+        if (!parse_hex32(argv[3], want)) die("bad head hex", argv[3]);
+        if (memcmp(want, head, 32) != 0) {
+            printf("verify: anchored head mismatch (log truncated, rolled back or rewritten)\n");
+            bad = 1;
+        }
+    }
+    char hex[65];
+    sha256_hex(head, hex);
+    if (bad) { printf("VERIFY FAIL\n"); return 1; }
+    printf("verify: %llu entries, head %s, %llu bytes in %.3f ms%s\n",
+           (unsigned long long)h.n, hex, (unsigned long long)fsz, (now_s() - t0) * 1e3,
+           argc == 4 ? " (anchored)" : " (unanchored: truncation not detectable)");
+    printf("VERIFY PASS\n");
+    return 0;
+}
+
+static int cmd_get(int argc, char **argv) {
+    if (argc != 5) die("usage: xeno_log get <log> <index> <out>", NULL);
+    FILE *f = fopen(argv[2], "rb");
+    if (!f) die("cannot open log", argv[2]);
+    LogHdr h;
+    read_header(f, &h);
+    char *end = NULL;
+    unsigned long long idx = strtoull(argv[3], &end, 10);
+    if (!end || *end || idx >= h.n) { fclose(f); die("index out of range", argv[3]); }
+    uint64_t pos = XLG_HDR;
+    for (unsigned long long i = 0; i < idx; i++) {
+        seek64(f, pos);
+        uint8_t rec[XLG_REC];
+        if (fread(rec, 1, XLG_REC, f) != XLG_REC) { fclose(f); die("truncated log", argv[2]); }
+        pos += XLG_REC + get_u32(rec);
+    }
+    seek64(f, pos);
+    uint8_t rec[XLG_REC];
+    if (fread(rec, 1, XLG_REC, f) != XLG_REC) { fclose(f); die("truncated log", argv[2]); }
+    uint32_t len = get_u32(rec);
+    uint8_t *data = xmalloc(len);
+    if (fread(data, 1, len, f) != len) { fclose(f); die("truncated entry", argv[2]); }
+    fclose(f);
+    uint8_t esha[32];
+    entry_sha(data, len, esha);
+    if (memcmp(esha, rec + 8, 32) != 0) { free(data); die("entry SHA-256 mismatch", argv[3]); }
+    FILE *fo = fopen(argv[4], "wb");
+    if (!fo) die("cannot create output", argv[4]);
+    if (len && fwrite(data, 1, len, fo) != len) { fclose(fo); die("write failed", argv[4]); }
+    fclose(fo);
+    printf("got entry %llu (%u B) -> %s | entry sha256 OK\n", idx, len, argv[4]);
+    printf("GET PASS\n");
+    free(data);
+    return 0;
+}
+
+static int cmd_info(int argc, char **argv) {
+    if (argc != 3) die("usage: xeno_log info <log>", NULL);
+    FILE *f = fopen(argv[2], "rb");
+    if (!f) die("cannot open log", argv[2]);
+    LogHdr h;
+    read_header(f, &h);
+    uint64_t fsz = file_size(f);
+    fclose(f);
+    char hex[65];
+    sha256_hex(h.head, hex);
+    printf("log: %llu entries, data %llu bytes, file %llu bytes, head %s\n",
+           (unsigned long long)h.n, (unsigned long long)(h.data_off - XLG_HDR),
+           (unsigned long long)fsz, hex);
+    printf("INFO PASS\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: xeno_log append|verify|get|info ...\n");
+        return 1;
+    }
+    if (!strcmp(argv[1], "append")) return cmd_append(argc, argv);
+    if (!strcmp(argv[1], "verify")) return cmd_verify(argc, argv);
+    if (!strcmp(argv[1], "get")) return cmd_get(argc, argv);
+    if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);
+    if (argc == 3) { /* xeno_log <log>: convenience, same as verify */
+        char *a[3] = {argv[0], (char *)"verify", argv[2]};
+        return cmd_verify(3, a);
+    }
+    die("unknown command", argv[1]);
+    return 1;
+}

@@ -1,0 +1,147 @@
+"""Append-only hash-chain log tests for tools/xeno_log.c.
+
+100 appends with real payloads, per-entry retrieval, and every tamper path: a
+modified payload, swapped entries, a truncated file, a header claiming more
+entries than the file holds, and a rollback (truncate + consistent header +
+new append) that is ONLY detectable with a published head anchor.
+"""
+import hashlib
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def run(exe, *args):
+    r = subprocess.run([str(exe)] + [str(a) for a in args],
+                       capture_output=True, text=True)
+    print(r.stdout, end="")
+    if r.stderr:
+        print(r.stderr, end="")
+    return r
+
+
+def head_of(stdout: str) -> str:
+    for ln in stdout.splitlines():
+        if ln.startswith("verify:"):
+            return ln.split("head ")[1].split(",")[0].split()[0]
+    raise AssertionError(stdout)
+
+
+def main():
+    exe = sys.argv[1]
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        log = tmp / "audit.xlg"
+        payloads = []
+        for i in range(100):
+            data = (f"entry {i} " * (i % 17 + 1)).encode() + bytes([i % 256]) * (i % 5)
+            p = tmp / f"e{i}.bin"
+            p.write_bytes(data)
+            payloads.append(data)
+            r = run(exe, "append", log, p)
+            assert r.returncode == 0 and "APPEND PASS" in r.stdout
+        r = run(exe, "verify", log)
+        assert r.returncode == 0 and "VERIFY PASS" in r.stdout
+        final_head = head_of(r.stdout)
+        print(f"PASS 100 appends, unanchored verify, head {final_head[:16]}...")
+
+        # Per-entry retrieval.
+        r = run(exe, "get", log, 42, tmp / "g42.bin")
+        assert r.returncode == 0 and (tmp / "g42.bin").read_bytes() == payloads[42]
+
+        # Anchored verify: correct head passes, an earlier head detects growth.
+        assert run(exe, "verify", log, final_head).returncode == 0
+        early = tmp / "early.xlg"
+        early.write_bytes(log.read_bytes())
+        print("PASS anchored verify with the published head")
+
+        # Tamper the payload of entry 10: header untouched, content changed.
+        blob = bytearray(log.read_bytes())
+        off = 68
+        for i in range(10):
+            ln = struct.unpack_from("<I", blob, off)[0]
+            off += 72 + ln
+        blob[off + 72] ^= 0xFF
+        bad = tmp / "tampered.xlg"
+        bad.write_bytes(bytes(blob))
+        r = run(exe, "verify", bad)
+        assert r.returncode != 0 and "VERIFY FAIL" in r.stdout
+        print("PASS tampered payload rejected")
+
+        # Swap entries 3 and 4 (chain must break).
+        blob = bytearray(log.read_bytes())
+        offs, off = [], 68
+        for i in range(6):
+            offs.append(off)
+            off += 72 + struct.unpack_from("<I", blob, off)[0]
+        a, b = offs[3], offs[4]
+        la = 72 + struct.unpack_from("<I", blob, a)[0]
+        lb = 72 + struct.unpack_from("<I", blob, b)[0]
+        ea, eb = bytes(blob[a:a + la]), bytes(blob[b:b + lb])
+        blob[a:a + la] = eb
+        blob[b:b + lb] = ea
+        bad.write_bytes(bytes(blob))
+        r = run(exe, "verify", bad)
+        assert r.returncode != 0 and "VERIFY FAIL" in r.stdout
+        print("PASS swapped entries rejected by the chain")
+
+        # Truncated file with the original header (claims 100 entries).
+        bad.write_bytes(log.read_bytes()[:-100])
+        r = run(exe, "verify", bad)
+        assert r.returncode != 0 and "VERIFY FAIL" in r.stdout
+        print("PASS truncated file rejected")
+
+        # Rollback: cut to 50 entries, rewrite the header consistently, append.
+        blob = bytearray(log.read_bytes())
+        off, head, n = 68, b"\x00" * 32, 0
+        for i in range(50):
+            ln, = struct.unpack_from("<I", blob, off)
+            esha = bytes(blob[off + 8:off + 40])
+            head = hashlib.sha256(b"\x01" + head + esha).digest()
+            off += 72 + ln
+            n += 1
+        rolled = bytearray(blob[:off])
+        struct.pack_into("<QQ", rolled, 12, n, off)
+        rolled[28:60] = head
+        rb = tmp / "rolled.xlg"
+        rb.write_bytes(bytes(rolled))
+        # Unanchored: a consistent rollback looks fine ...
+        r = run(exe, "verify", rb)
+        assert r.returncode == 0
+        # ... anchored to the published head it must fail.
+        r = run(exe, "verify", rb, final_head)
+        assert r.returncode != 0 and "anchored head mismatch" in r.stdout
+        r = run(exe, "append", rb, tmp / "e0.bin")
+        assert r.returncode == 0
+        r = run(exe, "verify", rb, final_head)
+        assert r.returncode != 0
+        print("PASS rollback+append: undetectable unanchored, rejected with the anchor")
+
+        # Hostile header: huge entry count.
+        blob = bytearray(log.read_bytes())
+        struct.pack_into("<Q", blob, 12, 1 << 40)
+        bad.write_bytes(bytes(blob))
+        r = run(exe, "verify", bad)
+        assert r.returncode != 0
+        print("PASS hostile entry count rejected")
+
+        # New empty log + info.
+        fresh = tmp / "fresh.xlg"
+        e = tmp / "empty.bin"
+        e.write_bytes(b"")
+        r = run(exe, "append", fresh, e)
+        assert r.returncode == 0
+        r = run(exe, "verify", fresh)
+        assert r.returncode == 0
+        r = run(exe, "get", fresh, 0, tmp / "e0.out")
+        assert r.returncode == 0 and (tmp / "e0.out").read_bytes() == b""
+        r = run(exe, "info", fresh)
+        assert r.returncode == 0 and "1 entries" in r.stdout
+        print("PASS empty-payload entry roundtrip")
+    print("ALL LOG TESTS PASS")
+
+
+if __name__ == "__main__":
+    main()

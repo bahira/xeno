@@ -194,58 +194,74 @@ static int invert_matrix(int K, const int *idx, uint8_t *inv) {
     return 1;
 }
 
-static int cmd_decode(int argc, char **argv) {
-    if (argc < 4) die("usage: xeno_ec decode <out> <shard files...>", NULL);
-    const char *out_path = argv[2];
-    int navail = argc - 3;
-    if (navail < 1) die("no shards given", NULL);
-    uint8_t **files = xmalloc((size_t)navail * sizeof *files);
-    size_t *fsize = xmalloc((size_t)navail * sizeof *fsize);
-    int K = -1, M = -1;
-    uint64_t orig = 0, S = 0;
+// --- shared shard gathering and reconstruction (decode + heal) ---
+typedef struct {
+    int K, M, navail;
+    uint64_t orig, S;
     uint8_t sha[32];
     int idx_sel[256];
     uint8_t *data_sel[256];
-    size_t sel_n = 0;
-    double t0 = now_s();
-    for (int a = 0; a < navail; a++) {
-        files[a] = read_all(argv[3 + a], &fsize[a]);
+    size_t sel_n;
+    uint8_t **files;
+    size_t *fsize;
+} ShardSet;
+
+static void gather_shards(int argc, char **argv, ShardSet *ss) {
+    memset(ss, 0, sizeof *ss);
+    ss->K = -1; ss->M = -1;
+    ss->navail = argc - 3;
+    if (ss->navail < 1) die("no shards given", NULL);
+    if (ss->navail > 256) die("too many shards", NULL);
+    ss->files = xmalloc((size_t)ss->navail * sizeof *ss->files);
+    ss->fsize = xmalloc((size_t)ss->navail * sizeof *ss->fsize);
+    for (int a = 0; a < ss->navail; a++) {
+        ss->files[a] = read_all(argv[3 + a], &ss->fsize[a]);
         int k, m, idx;
         uint64_t o, s;
         uint8_t hsha[32];
-        if (!parse_header(files[a], fsize[a], &k, &m, &idx, &o, &s, hsha)) {
+        if (!parse_header(ss->files[a], ss->fsize[a], &k, &m, &idx, &o, &s, hsha)) {
             fprintf(stderr, "xeno_ec: skip %s (bad header)\n", argv[3 + a]);
             continue;
         }
-        if (K < 0) { K = k; M = m; orig = o; S = s; memcpy(sha, hsha, 32); }
-        if (k != K || m != M || o != orig || s != S || memcmp(hsha, sha, 32) != 0) {
+        if (ss->K < 0) { ss->K = k; ss->M = m; ss->orig = o; ss->S = s; memcpy(ss->sha, hsha, 32); }
+        if (k != ss->K || m != ss->M || o != ss->orig || s != ss->S || memcmp(hsha, ss->sha, 32) != 0) {
             fprintf(stderr, "xeno_ec: %s does not belong to the same file\n", argv[3 + a]);
             continue;
         }
-        if (fsize[a] != EC_HDR + (size_t)S) {
+        if (ss->fsize[a] != EC_HDR + (size_t)ss->S) {
             fprintf(stderr, "xeno_ec: %s has wrong length\n", argv[3 + a]);
             continue;
         }
         int dup = 0;
-        for (size_t q = 0; q < sel_n; q++)
-            if (idx_sel[q] == idx) dup = 1;
+        for (size_t q = 0; q < ss->sel_n; q++)
+            if (ss->idx_sel[q] == idx) dup = 1;
         if (dup) continue;
-        if (sel_n < (size_t)K) {
-            idx_sel[sel_n] = idx;
-            data_sel[sel_n] = files[a] + EC_HDR;
-            sel_n++;
+        if (ss->sel_n < 256) {
+            ss->idx_sel[ss->sel_n] = idx;
+            ss->data_sel[ss->sel_n] = ss->files[a] + EC_HDR;
+            ss->sel_n++;
         }
     }
-    if (K < 0) die("no valid shard", NULL);
-    if (sel_n < (size_t)K) die("not enough distinct shards to rebuild", NULL);
-    if (S > SIZE_MAX - EC_HDR || (size_t)S > SIZE_MAX / (size_t)K)
+    if (ss->K < 0) die("no valid shard", NULL);
+    if (ss->S > SIZE_MAX - EC_HDR || (size_t)ss->S > SIZE_MAX / (size_t)ss->K)
         die("shard geometry overflow", NULL);
+}
+
+static void shards_free(ShardSet *ss) {
+    for (int a = 0; a < ss->navail; a++) free(ss->files[a]);
+    free(ss->fsize);
+    free(ss->files);
+}
+
+// Rebuild the original into outbuf from K selected shards; 0 if singular.
+static int rebuild(const ShardSet *ss, const int *idx, uint8_t *const *data, uint8_t *outbuf) {
+    int K = ss->K;
     uint8_t *inv = xmalloc((size_t)K * (size_t)K);
-    if (!invert_matrix(K, idx_sel, inv)) die("singular shard set (corrupt headers?)", NULL);
-    uint8_t *outbuf = xmalloc((size_t)S * (size_t)K);
+    if (!invert_matrix(K, idx, inv)) { free(inv); return 0; }
+    uint64_t S = ss->S;
     memset(outbuf, 0, (size_t)S * (size_t)K);
     for (int r = 0; r < K; r++) {
-        const uint8_t *src = data_sel[r];
+        const uint8_t *src = data[r];
         for (int c = 0; c < K; c++) {
             uint8_t coef = inv[(size_t)c * K + r];
             if (!coef) continue;
@@ -254,21 +270,86 @@ static int cmd_decode(int argc, char **argv) {
                 if (src[j]) dst[j] ^= gmul(coef, src[j]);
         }
     }
-    double t1 = now_s();
-    if (orig > (uint64_t)S * (uint64_t)K) die("corrupt original size", NULL);
+    free(inv);
+    return 1;
+}
+
+static int sha_matches(const ShardSet *ss, const uint8_t *outbuf) {
     uint8_t got[32];
     sha256_ctx sc;
     sha256_init(&sc);
-    sha256_update(&sc, outbuf, (size_t)orig);
+    sha256_update(&sc, outbuf, (size_t)ss->orig);
     sha256_final(&sc, got);
-    int ok = memcmp(got, sha, 32) == 0;
-    if (ok) write_all(out_path, outbuf, (size_t)orig);
-    printf("decoded from %zu shards (K=%d M=%d) in %.3f ms: %s\n", sel_n, K, M,
+    return memcmp(got, ss->sha, 32) == 0;
+}
+
+static int cmd_decode(int argc, char **argv) {
+    if (argc < 4) die("usage: xeno_ec decode <out> <shard files...>", NULL);
+    const char *out_path = argv[2];
+    ShardSet ss;
+    double t0 = now_s();
+    gather_shards(argc, argv, &ss);
+    if (ss.sel_n < (size_t)ss.K) die("not enough distinct shards to rebuild", NULL);
+    uint8_t *outbuf = xmalloc((size_t)ss.S * (size_t)ss.K);
+    if (!rebuild(&ss, ss.idx_sel, ss.data_sel, outbuf)) die("singular shard set (corrupt headers?)", NULL);
+    double t1 = now_s();
+    if (ss.orig > ss.S * (uint64_t)ss.K) die("corrupt original size", NULL);
+    int ok = sha_matches(&ss, outbuf);
+    if (ok) write_all(out_path, outbuf, (size_t)ss.orig);
+    printf("decoded from %zu shards (K=%d M=%d) in %.3f ms: %s\n", ss.sel_n, ss.K, ss.M,
            (t1 - t0) * 1e3, ok ? "sha256 OK, written" : "sha256 MISMATCH, not written");
-    for (int a = 0; a < navail; a++) free(files[a]);
-    free(fsize); free(files); free(inv); free(outbuf);
+    shards_free(&ss);
+    free(outbuf);
     if (!ok) return 1;
     printf("DECODE PASS\n");
+    return 0;
+}
+
+static uint64_t comb_count(uint32_t n, uint32_t k) {
+    uint64_t c = 1;
+    for (uint32_t i = 1; i <= k; i++) {
+        c = c * (n - k + i) / i;
+        if (c > (1ull << 40)) return c;
+    }
+    return c;
+}
+
+static int cmd_heal(int argc, char **argv) {
+    if (argc < 4) die("usage: xeno_ec heal <out> <shard files...>", NULL);
+    const char *out_path = argv[2];
+    ShardSet ss;
+    double t0 = now_s();
+    gather_shards(argc, argv, &ss);
+    int K = ss.K;
+    if (ss.sel_n < (size_t)K) die("not enough distinct shards to rebuild", NULL);
+    uint64_t ncomb = comb_count((uint32_t)ss.sel_n, (uint32_t)K);
+    if (ncomb > 20000) die("too many K-combinations, refusing (would be a brute force)", NULL);
+    uint8_t *outbuf = xmalloc((size_t)ss.S * (size_t)K);
+    int comb[256];
+    for (int i = 0; i < K; i++) comb[i] = i;
+    int idx[256] = {0};
+    uint8_t *data[256] = {0};
+    uint64_t tried = 0;
+    int found = 0;
+    for (;;) {
+        for (int i = 0; i < K; i++) { idx[i] = ss.idx_sel[comb[i]]; data[i] = ss.data_sel[comb[i]]; }
+        tried++;
+        if (rebuild(&ss, idx, data, outbuf) && sha_matches(&ss, outbuf)) { found = 1; break; }
+        int i = K - 1;
+        while (i >= 0 && comb[i] == (int)ss.sel_n - K + i) i--;
+        if (i < 0) break;
+        comb[i]++;
+        for (int j = i + 1; j < K; j++) comb[j] = comb[j - 1] + 1;
+    }
+    double t1 = now_s();
+    if (found) write_all(out_path, outbuf, (size_t)ss.orig);
+    printf("heal from %zu shards (K=%d M=%d): tried %llu of %llu K-subsets in %.3f ms: %s\n",
+           ss.sel_n, K, ss.M, (unsigned long long)tried, (unsigned long long)ncomb,
+           (t1 - t0) * 1e3, found ? "sha256 OK, written" : "no subset reconstructs the original, not written");
+    shards_free(&ss);
+    free(outbuf);
+    if (!found) return 1;
+    printf("HEAL PASS\n");
     return 0;
 }
 
@@ -276,7 +357,8 @@ int main(int argc, char **argv) {
     gf_init();
     if (argc < 2) {
         fprintf(stderr, "usage: xeno_ec encode <in> <K> <M> <outprefix>\n"
-                        "       xeno_ec decode <out> <shard files...>\n");
+                        "       xeno_ec decode <out> <shard files...>\n"
+                        "       xeno_ec heal   <out> <shard files...>\n");
         return 1;
     }
     if (!strcmp(argv[1], "encode")) return cmd_encode(argc, argv);
@@ -284,6 +366,7 @@ int main(int argc, char **argv) {
         // argv[1] is the command; decode signature: xeno_ec decode <out> shards...
         return cmd_decode(argc, argv);
     }
+    if (!strcmp(argv[1], "heal")) return cmd_heal(argc, argv);
     die("unknown command", argv[1]);
     return 1;
 }

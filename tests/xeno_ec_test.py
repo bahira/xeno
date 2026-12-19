@@ -80,6 +80,47 @@ def hostile_header_case(exe, tmp):
     print("PASS hostile header (declared 2^40-byte shards) rejected before allocation")
 
 
+def heal_case(exe, tmp):
+    # 6 data + 3 parity shards, two payloads corrupted: plain decode takes the
+    # first K shards and fails, heal tries K-subsets until SHA-256 matches.
+    rng = random.Random(20261220)
+    original = rng.randbytes(300000)
+    src = tmp / "heal.bin"
+    src.write_bytes(original)
+    prefix = tmp / "heal_shard"
+    assert run(exe, "encode", src, 6, 3, prefix).returncode == 0
+    shards = [Path(f"{prefix}.{i}") for i in range(9)]
+    for i in (1, 4):
+        d = bytearray(shards[i].read_bytes())
+        d[-3] ^= 0x80
+        shards[i].write_bytes(bytes(d))
+    out = tmp / "heal_out.bin"
+    r = run(exe, "decode", out, *shards)
+    assert r.returncode != 0 and not out.exists()
+    r = run(exe, "heal", out, *shards)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    assert out.read_bytes() == original, "healed file differs"
+    print("PASS heal: 2 corrupted shards of 9 -> byte-exact after trying K-subsets")
+
+    # A missing shard file is skipped by header validation: heal still works.
+    out2 = tmp / "heal_out2.bin"
+    r = run(exe, "heal", out2, *[p for i, p in enumerate(shards) if i != 0])
+    assert r.returncode == 0
+    assert out2.read_bytes() == original
+    print("PASS heal: one shard missing (8 given) -> byte-exact")
+
+    # Too much loss (4 corrupted of 9, K=6): no K-subset is fully valid.
+    for i in (2, 5, 6, 8):
+        d = bytearray(shards[i].read_bytes())
+        d[-5] ^= 0x11
+        shards[i].write_bytes(bytes(d))
+    out3 = tmp / "heal_out3.bin"
+    r = run(exe, "heal", out3, *shards)
+    assert r.returncode != 0
+    assert not out3.exists()
+    print("PASS heal: 4 corrupted shards (only 5 valid, K=6) -> refused, nothing written")
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as td:
@@ -87,6 +128,7 @@ def main():
         encode_decode_case(exe, tmp, "ec4x2", 1_000_000, 4, 2, {1, 4}, 20261218)
         encode_decode_case(exe, tmp, "ec6x3", 600_001, 6, 3, {2, 4, 7}, 20261219)
         hostile_header_case(exe, tmp)
+        heal_case(exe, tmp)
     print("ALL ERASURE-CODING TESTS PASS")
 
 

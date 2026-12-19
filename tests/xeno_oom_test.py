@@ -68,6 +68,12 @@ def make_workload(name: str, tmp: Path, exe: Path):
     if name == "guard":
         raw_xn27(tmp / "g.xn27", text)
         return [[tmp / "g.xn27"]]
+    if name == "probe":
+        return [["--check", blob]]
+    if name == "log":
+        return [["append", tmp / "audit.xlg", blob],
+                ["verify", tmp / "audit.xlg"],
+                ["get", tmp / "audit.xlg", 0, tmp / "e0.out"]]
     if name == "vdiff":
         return [["diff", tmp / "store", tmp / "m.xcm", tmp / "m2.xcm", "--patch", tmp / "p.xdf"],
                 ["apply", tmp / "store", tmp / "m.xcm", tmp / "p.xdf", tmp / "b2.out"]]

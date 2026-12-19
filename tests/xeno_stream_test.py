@@ -110,6 +110,50 @@ def main():
         assert r.returncode == 0 and good.read_bytes() == original[:1000]
         print("PASS corrupted block 1 detected (stored SHA-256); block 0 still extracts")
 
+        # Exact in-stream search, including across block boundaries.
+        sdata = bytearray((text * 3)[:200000])
+        marks = [(1000, b"MARKER-ALPHA-0123"),
+                 (65530, b"MARKER-BETA-4567"),   # straddles the 65536 boundary
+                 (199000, b"MARKER-GAMMA-89")]
+        for off, mk in marks:
+            sdata[off:off + len(mk)] = mk
+        ssrc = tmp / "search.bin"
+        ssrc.write_bytes(bytes(sdata))
+        sarch = tmp / "search.xbs"
+        r = run(exe, "encode", ssrc, sarch, 65536)
+        assert r.returncode == 0
+        for off, mk in marks:
+            r = run(exe, "search", sarch, mk.decode())
+            assert r.returncode == 0 and "SEARCH PASS" in r.stdout
+            assert f"first match at offset {off}" in r.stdout, (off, r.stdout)
+            r = run(exe, "search", sarch, mk.decode(), "--count")
+            assert r.returncode == 0 and "1 match(es)" in r.stdout
+        print("PASS search: unique needles found at 1000, 65530 (cross-block), 199000; count = 1")
+        # A repeated marker is counted twice.
+        dup = bytearray(sdata)
+        dup[50000:50000 + len(marks[0][1])] = marks[0][1]
+        dsrc = tmp / "dup.bin"
+        dsrc.write_bytes(bytes(dup))
+        darch = tmp / "dup.xbs"
+        assert run(exe, "encode", dsrc, darch, 65536).returncode == 0
+        r = run(exe, "search", darch, marks[0][1].decode(), "--count")
+        assert r.returncode == 0 and "2 match(es)" in r.stdout
+        # Negative and hostile cases.
+        r = run(exe, "search", sarch, "NEVER-PRESENT-XYZ")
+        assert r.returncode == 0 and "no match" in r.stdout
+        r = run(exe, "search", sarch, "")
+        assert r.returncode != 0
+        r = run(exe, "search", sarch, "x" * 2000)
+        assert r.returncode != 0
+        sbad = bytearray(sarch.read_bytes())
+        shdr, sents = parse_xbs(bytes(sbad))
+        sbad[sents[1]["off"] + 5] ^= 0x10
+        sbadf = tmp / "search_bad.xbs"
+        sbadf.write_bytes(bytes(sbad))
+        r = run(exe, "search", sbadf, marks[2][1].decode())
+        assert r.returncode != 0
+        print("PASS search: duplicate counted twice; absent needle, empty/oversized needle, corrupted block rejected")
+
         # Empty file roundtrip.
         empty = tmp / "empty.bin"
         empty.write_bytes(b"")

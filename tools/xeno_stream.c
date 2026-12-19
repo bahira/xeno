@@ -433,6 +433,80 @@ static int cmd_extract(int argc, char **argv) {
     return 0;
 }
 
+// Exact in-stream search: decodes one block at a time (bounded memory), keeps
+// the last needle_len-1 bytes so matches spanning block boundaries are found,
+// and verifies every block SHA before using it. With --count it scans the whole
+// stream and checks the whole-file SHA; otherwise it stops at the first match.
+static int cmd_search(int argc, char **argv) {
+    int count_only = 0;
+    if (argc == 5 && !strcmp(argv[4], "--count")) { count_only = 1; argc--; }
+    if (argc != 4) die("usage: xeno_stream search <in> <needle> [--count]", NULL);
+    const uint8_t *needle = (const uint8_t *)argv[3];
+    size_t nl = strlen(argv[3]);
+    if (nl == 0 || nl > 1024) die("needle must be 1..1024 bytes", NULL);
+    FILE *fi = fopen(argv[2], "rb");
+    if (!fi) die("cannot open input", argv[2]);
+    uint64_t fsz = file_size(fi);
+    if (fsz < XBS_HDR) { fclose(fi); die("file too short", argv[2]); }
+    XbsHdr h;
+    read_header_file(fi, fsz, &h);
+    if (h.index_bytes != (uint64_t)h.n_blocks * XBS_ENT) { fclose(fi); die("index size mismatch", NULL); }
+    uint8_t *stored = xmalloc((size_t)h.block_size * 2 + XBS_MAX_STORED_EXTRA);
+    uint8_t *raw = xmalloc(h.block_size);
+    size_t carry_n = 0;
+    uint8_t *carry = xmalloc(nl); /* at most nl-1 bytes kept */
+    uint8_t *win = xmalloc(nl - 1 + h.block_size);
+    uint8_t eb[XBS_ENT];
+    uint64_t matches = 0, first = 0;
+    sha256_ctx whole;
+    sha256_init(&whole);
+    double t0 = now_s();
+    uint32_t scanned = 0;
+    for (uint32_t i = 0; i < h.n_blocks; i++) {
+        seek64(fi, h.index_off + (uint64_t)i * XBS_ENT);
+        read_exact(fi, eb, XBS_ENT);
+        XbsEnt e;
+        parse_entry(eb, &e);
+        uint32_t got = 0, rl = 0;
+        load_stored_block(fi, &h, fsz, &e, e.raw_len, stored, &got);
+        decode_block(&e, stored, got, raw, &rl);
+        if (rl != e.raw_len) { fclose(fi); die("raw size mismatch", NULL); }
+        if (count_only) sha256_update(&whole, raw, rl);
+        memcpy(win, carry, carry_n);
+        memcpy(win + carry_n, raw, rl);
+        size_t wn = carry_n + rl;
+        uint64_t base = (uint64_t)i * h.block_size - carry_n;
+        for (size_t p = 0; p + nl <= wn; p++) {
+            if (memcmp(win + p, needle, nl) != 0) continue;
+            /* Report only matches ending in this block: no duplicates. */
+            if (p + nl <= carry_n) continue;
+            matches++;
+            if (!count_only) { first = base + p; break; }
+        }
+        if (matches && !count_only) { scanned = i + 1; break; }
+        scanned = i + 1;
+        carry_n = nl - 1 < wn ? nl - 1 : wn;
+        memcpy(carry, win + wn - carry_n, carry_n);
+    }
+    double t1 = now_s();
+    fclose(fi);
+    if (count_only) {
+        uint8_t got_sha[32];
+        sha256_final(&whole, got_sha);
+        if (memcmp(got_sha, h.sha_orig, 32) != 0) { die("whole-file SHA-256 mismatch", NULL); }
+    }
+    if (count_only) printf("search: %llu match(es) of %zu-byte needle in %llu bytes (whole sha256 OK) | %u/%u blocks in %.3f ms\n",
+                           (unsigned long long)matches, nl, (unsigned long long)h.orig_size,
+                           scanned, h.n_blocks, (t1 - t0) * 1e3);
+    else if (matches) printf("search: first match at offset %llu (needle %zu B) after %u/%u blocks in %.3f ms\n",
+                             (unsigned long long)first, nl, scanned, h.n_blocks, (t1 - t0) * 1e3);
+    else printf("search: no match of %zu-byte needle in %llu bytes | %u/%u blocks in %.3f ms\n",
+                nl, (unsigned long long)h.orig_size, scanned, h.n_blocks, (t1 - t0) * 1e3);
+    printf("SEARCH PASS\n");
+    free(win); free(carry); free(stored); free(raw);
+    return 0;
+}
+
 static int cmd_info(int argc, char **argv) {
     if (argc != 3) die("usage: xeno_stream info <in>", NULL);
     FILE *fi = fopen(argv[2], "rb");
@@ -455,12 +529,13 @@ static int cmd_info(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_stream encode|decode|extract|info ...\n");
+        fprintf(stderr, "usage: xeno_stream encode|decode|extract|search|info ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "encode")) return cmd_encode(argc, argv);
     if (!strcmp(argv[1], "decode")) return cmd_decode(argc, argv);
     if (!strcmp(argv[1], "extract")) return cmd_extract(argc, argv);
+    if (!strcmp(argv[1], "search")) return cmd_search(argc, argv);
     if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);
     die("unknown command", argv[1]);
     return 1;
