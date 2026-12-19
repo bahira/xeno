@@ -29,7 +29,9 @@ Every number in these notes comes from a module under `usecases/`, `osfs/`, `ben
 | [COMPATIBILITY.md](COMPATIBILITY.md) | What is demonstrated vs not: models, CPU (`x86`/`Arm64` scalar), GPU (`sm_75`/`sm_121`), formats (`.xnt`, safetensors, GGUF, EXL3) |
 | [TOP10-MUSTHAVES-2026-12-18.md](TOP10-MUSTHAVES-2026-12-18.md) | First inedits Top 10 (integrity tools: ec, bundle, stream, seal, guard, split, cdc, gc, shuffle) + hostile decoder hardening, with CI numbers |
 | [TOP10-MUSTHAVES-2-2026-12-19.md](TOP10-MUSTHAVES-2-2026-12-19.md) | Second inedits Top 10: multiproof, vdiff, probe, mini, log, OOM injection, stream search, ec heal + the 2 parked items and why |
+| [TOP10-MUSTHAVES-3-2026-12-19.md](TOP10-MUSTHAVES-3-2026-12-19.md) | Third inedits Top 10 (store self-audit, multi-needle search, log compaction, stereo mid/side, differential fuzzing, resumable encode, log repair, XN27 conformance, streaming seal, ratio-table gate) - 5 delivered the same night |
 | [TOP25-NEXT-2026-12-19.md](TOP25-NEXT-2026-12-19.md) | 25 next ideas, disjoint from every existing list, with lever and effort |
+| [XN27-SPEC.md](XN27-SPEC.md) | Written XN27 format spec: container, 6 modes, range coder, tANS 8-lane engine, limits, determinism, golden vectors |
 | [ROADMAP_INNOVATION.md](ROADMAP_INNOVATION.md) | 50-item innovation roadmap (Top 10 / 25 / 50) with status |
 | [../ROADMAP.md](../ROADMAP.md) | Prioritized Top-10 ecosystem plan, blockers, acceptance gates, and non-goals |
 | [PLAN_REMAINING_WORK_2026-12-11.md](PLAN_REMAINING_WORK_2026-12-11.md) | Prioritized plan for the remaining work, with execution status |
