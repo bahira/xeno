@@ -52,7 +52,7 @@ typedef struct { uint32_t low, range, code; const uint8_t *buf; size_t pos, len;
 static inline void xrc_enc_init(XenoRangeEnc *rc, uint8_t *out) { rc->low=0; rc->range=0xFFFFFFFFu; rc->buf=out; rc->pos=0; }
 static inline void xrc_enc_norm(XenoRangeEnc *rc) {
     while ((rc->low ^ (rc->low + rc->range)) < XENO_RC_TOP ||
-           (rc->range < XENO_RC_BOT && ((rc->range = (uint32_t)(-(int32_t)rc->low) & (XENO_RC_BOT - 1u)), 1))) {
+           (rc->range < XENO_RC_BOT && ((rc->range = (0u - rc->low) & (XENO_RC_BOT - 1u)), 1))) {
         rc->buf[rc->pos++] = (uint8_t)(rc->low >> 24); rc->range <<= 8; rc->low <<= 8;
     }
 }
@@ -70,7 +70,7 @@ static inline uint32_t xrc_dec_freq(XenoRangeDec *rc, uint32_t total) { rc->rang
 static inline void xrc_dec_upd(XenoRangeDec *rc, uint32_t cum, uint32_t freq) {
     rc->low += cum * rc->range; rc->range *= freq;
     while ((rc->low ^ (rc->low + rc->range)) < XENO_RC_TOP ||
-           (rc->range < XENO_RC_BOT && ((rc->range = (uint32_t)(-(int32_t)rc->low) & (XENO_RC_BOT - 1u)), 1))) {
+           (rc->range < XENO_RC_BOT && ((rc->range = (0u - rc->low) & (XENO_RC_BOT - 1u)), 1))) {
         uint8_t b=(rc->pos<rc->len)?rc->buf[rc->pos++]:0; rc->code=(rc->code<<8)|b; rc->range<<=8; rc->low<<=8;
     }
 }

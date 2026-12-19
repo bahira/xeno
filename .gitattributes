@@ -5,3 +5,6 @@
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.patch text eol=lf
+
+# XN27 conformance vectors are binary: never let git translate line endings.
+tests/vectors/* -text
