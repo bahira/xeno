@@ -268,6 +268,8 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 
 - bahira/xeno, nuit du 19/12 (Top 25 partiels, `docs/goal/PLAN.md`) : `integrity.yml` 50425111636 (gc scan parallèle) puis `ci.yml` 50425111526 ; `integrity.yml` 50425256167 (ancrage XLA1) puis `ci.yml` 50425256205 ; `integrity.yml` 50425436000 (probe IC + `--json`) puis `ci.yml` 50425435972 ; `integrity.yml` 50426580931 (crc32c + stream sketch après correction du build glibc) puis `ci.yml` 50426580977 / 50426487905. Le run integrity 50425672168 a échoué sur un vrai défaut de build (`clock_gettime` sans `_POSIX_C_SOURCE` sur glibc), corrigé par 3d6040f ; `ci.yml` du même commit était déjà vert - les deux workflows ne compilent pas les mêmes drapeaux.
 
+- bahira/xeno, workflow `integrity.yml`, run 50438643601 (commit 55fc867) : fuzz différentiel semé (300 cas générés par `xeno_det_driver --fuzz 300`, gcc vs clang) identique au bit près, vecteurs XN27 réels (`tests/vectors`, 12 fichiers) re-diffés, table de ratios exacte, `xeno_stream append` (append 2x bit-exact, extraction à cheval, base corrompue refusée) et reprise d'encodage. Ce gate a trouvé deux vrais défauts : une négation UB dans la normalisation du range coder (`-(int32_t)low`, corrigée en `0u - low`, vecteurs golden inchangés) et une lecture d'octets non initialisés dans le générateur du fuzz lui-même (corrigée ; c'était la cause de la divergence gcc/clang observée à la seed 137).
+
 ## Verdicts
 
 | Élément | Verdict |
