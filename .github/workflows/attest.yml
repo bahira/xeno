@@ -1,0 +1,71 @@
+name: attest-golden-vectors
+
+# Keyless sigstore attestation of the golden XN27 vectors (TOP25 #22).
+# The manifest is the published hash list; the signed bundle proves who
+# produced it and in which workflow. The bundle is verified in the same run
+# with the exact policy a consumer uses, then committed to attestations/.
+#
+# Verify a bundle yourself (needs the sigstore package):
+#   python tools/attest_vectors.py verify \
+#     --bundle attestations/golden-vectors.sigstore.json \
+#     --manifest attestations/golden-vectors.sha256 \
+#     --identity https://github.com/bahira/xeno/.github/workflows/attest.yml@refs/heads/main \
+#     --issuer https://token.actions.githubusercontent.com
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tests/vectors/**'
+      - 'tests/xeno_golden_vectors.json'
+      - 'tools/attest_vectors.py'
+      - '.github/workflows/attest.yml'
+permissions:
+  contents: write # the verified bundle is committed to attestations/
+  id-token: write # keyless signing: the OIDC token is the signer identity
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install sigstore
+        run: pip install sigstore
+      - name: Manifest of the golden vectors
+        run: |
+          mkdir -p attestations
+          python tools/attest_vectors.py manifest --out attestations/golden-vectors.sha256
+      - name: Sign the manifest (keyless, GitHub OIDC)
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sigstore" | python -c "import json,sys; print(json.load(sys.stdin)['value'])")
+          python -m sigstore sign --bundle attestations/golden-vectors.sigstore.json \
+            --identity-token "$TOKEN" --oidc-issuer https://token.actions.githubusercontent.com \
+            attestations/golden-vectors.sha256
+      - name: Verify the bundle (consumer policy)
+        run: |
+          python tools/attest_vectors.py verify \
+            --bundle attestations/golden-vectors.sigstore.json \
+            --manifest attestations/golden-vectors.sha256 \
+            --identity https://github.com/${{ github.repository }}/.github/workflows/attest.yml@refs/heads/main \
+            --issuer https://token.actions.githubusercontent.com
+      - uses: actions/upload-artifact@v4
+        with:
+          name: golden-vectors-attestation
+          path: |
+            attestations/golden-vectors.sha256
+            attestations/golden-vectors.sigstore.json
+      - name: Publish the attestation in the repository
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- attestations/; then echo "attestation unchanged"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add attestations/
+          git commit -m "attest: signed golden-vector manifest (sigstore bundle from ${{ github.run_id }})"
+          git pull --rebase origin main
+          git push

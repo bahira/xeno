@@ -103,6 +103,11 @@ jobs:
           ./xeno_dec_hostile 2>&1 | tee logs/dec_hostile.log
           # Exact compression ratios (never timings): a stable regression gate.
           python3 tests/xeno_ratio_table.py ./xeno_stream ./xeno_audio 2>&1 | tee logs/ratio_table.log
+      - name: Vault AEAD envelope (python, vetted primitive)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet cryptography
+          python3 tests/xeno_vault_test.py 2>&1 | tee logs/vault.log
       - name: Same tests under ASAN+UBSAN
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
