@@ -224,6 +224,39 @@ def main():
         assert r.returncode != 0 and "SHA-256 mismatch" in r.stderr
         print("PASS sketch index: wrong stream rejected, corrupted index rejected")
 
+        # Resumable encode: a stopped encode resumes to the exact same bytes.
+        ref = tmp / "resume_ref.xbs"
+        assert run(exe, "encode", src, ref, 65536).returncode == 0
+        rr = tmp / "resume_out.xbs"
+        r = run(exe, "encode", src, rr, 65536, "--stop-after", 2)
+        assert r.returncode == 0 and "ENCODE PARTIAL" in r.stdout
+        assert not rr.exists() and (tmp / "resume_out.xbs.part").exists()
+        assert (tmp / "resume_out.xbs.part.idx").exists()
+        r = run(exe, "encode", src, rr, 65536, "--resume")
+        assert r.returncode == 0 and "ENCODE PASS" in r.stdout
+        assert "resuming at block 2" in r.stdout
+        assert rr.read_bytes() == ref.read_bytes()
+        assert not (tmp / "resume_out.xbs.part").exists()
+        assert not (tmp / "resume_out.xbs.part.idx").exists()
+        print("PASS resume: stopped at block 2 then resumed to byte-identical output")
+        # A corrupted partial payload is refused, never silently reused.
+        rr2 = tmp / "resume_bad.xbs"
+        run(exe, "encode", src, rr2, 65536, "--stop-after", 2)
+        pp = tmp / "resume_bad.xbs.part"
+        bb = bytearray(pp.read_bytes())
+        bb[100] ^= 0xFF
+        pp.write_bytes(bytes(bb))
+        r = run(exe, "encode", src, rr2, 65536, "--resume")
+        assert r.returncode != 0 and "corrupt" in r.stderr
+        # A different input of the same size is refused too.
+        rr3 = tmp / "resume_other.xbs"
+        run(exe, "encode", src, rr3, 65536, "--stop-after", 2)
+        other = tmp / "other.bin"
+        other.write_bytes(original[::-1])
+        r = run(exe, "encode", other, rr3, 65536, "--resume")
+        assert r.returncode != 0 and "does not match the input" in r.stderr, (r.returncode, r.stdout, r.stderr)
+        print("PASS resume: corrupted payload and changed input both refused")
+
         # Empty file roundtrip.
         empty = tmp / "empty.bin"
         empty.write_bytes(b"")

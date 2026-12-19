@@ -7,7 +7,9 @@
 // index entries and payload blocks covering the requested byte range, in a
 // fixed working set (one block), not the whole file.
 //
-//   xeno_stream encode <in> <out> [block_size]   (default 65536, 4096..1048576)
+//   xeno_stream encode <in> <out> [block_size] [--resume] [--stop-after N]
+//       (default 65536, 4096..1048576) - the .part + .part.idx journal makes
+//       a crashed encode resumable without recompressing finished blocks
 //   xeno_stream decode <in> <out>
 //   xeno_stream extract <in> <out> <offset> <length>
 //   xeno_stream search <in> <needle> [--count] [--sketch <idx>] [--json]
@@ -38,6 +40,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <time.h>
 #include "../core/xeno_core.h"
 #include "../core/bottomk.h"
@@ -49,6 +56,7 @@
 #define XBS_MIN_BLK 4096u
 #define XBS_MAX_BLK 1048576u
 #define XBS_MAX_STORED_EXTRA 65536u
+#define XBI_HDR 24   // journal header: "XBI1" | u32 ver | u32 block | u64 orig
 #define SKT_HDR 60
 #define SKT_ENT (4u + BK_K * 8u)
 
@@ -115,6 +123,17 @@ static uint64_t file_size(FILE *f) {
     uint64_t n = ftell64(f);
     seek64(f, 0);
     return n;
+}
+static int truncate_file(const char *path, uint64_t len) {
+    FILE *f = fopen(path, "r+b");
+    if (!f) return -1;
+#ifdef _WIN32
+    int rc = _chsize_s(_fileno(f), (long long)len) == 0 ? 0 : -1;
+#else
+    int rc = ftruncate(fileno(f), (off_t)len) == 0 ? 0 : -1;
+#endif
+    fclose(f);
+    return rc;
 }
 static void sha_buf(const uint8_t *p, size_t n, uint8_t out[32]) {
     sha256_ctx c;
@@ -195,10 +214,21 @@ static char *tmp_name(const char *out) {
 }
 
 static int cmd_encode(int argc, char **argv) {
-    if (argc != 4 && argc != 5)
-        die("usage: xeno_stream encode <in> <out> [block_size]", NULL);
-    const char *inp = argv[2], *outp = argv[3];
-    uint32_t bs = argc == 5 ? (uint32_t)strtoul(argv[4], NULL, 10) : 65536u;
+    int resume = 0, stop_after = -1;
+    const char *inp = NULL, *outp = NULL;
+    uint32_t bs = 65536u;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--resume")) resume = 1;
+        else if (!strcmp(argv[i], "--stop-after")) {
+            if (++i >= argc) die("--stop-after needs a count", NULL);
+            stop_after = (int)strtol(argv[i], NULL, 10);
+            if (stop_after < 0) die("--stop-after must be >= 0", NULL);
+        } else if (!inp) inp = argv[i];
+        else if (!outp) outp = argv[i];
+        else bs = (uint32_t)strtoul(argv[i], NULL, 10);
+    }
+    if (!inp || !outp)
+        die("usage: xeno_stream encode <in> <out> [block_size] [--resume] [--stop-after N]", NULL);
     if (bs < XBS_MIN_BLK || bs > XBS_MAX_BLK)
         die("block_size must be 4096..1048576", NULL);
     FILE *fi = fopen(inp, "rb");
@@ -212,20 +242,95 @@ static int cmd_encode(int argc, char **argv) {
     if (!ents) die("out of memory", NULL);
     uint8_t *raw = xmalloc(bs);
     uint8_t *comp = xmalloc((size_t)bs * 2 + XBS_MAX_STORED_EXTRA);
-    char *tmp = tmp_name(outp);
-    remove(tmp);
-    FILE *fo = fopen(tmp, "w+b");
-    if (!fo) { free(tmp); fclose(fi); die("cannot create temp output", outp); }
-    uint8_t zero[XBS_HDR];
-    memset(zero, 0, sizeof zero);
-    write_exact(fo, zero, XBS_HDR);
+    size_t lp = strlen(outp);
+    char *part = xmalloc(lp + 6), *jrn = xmalloc(lp + 10);
+    sprintf(part, "%s.part", outp);
+    sprintf(jrn, "%s.part.idx", outp);
+    XbsHdr geo = {.block_size = bs, .n_blocks = nb, .orig_size = orig};
+
+    // Journal: one 80-byte entry per completed block, appended and flushed
+    // after the payload.  A crashed encode resumes from it without
+    // recompressing anything; every reused entry is re-verified against both
+    // the payload on disk and the input before it is trusted.
     sha256_ctx whole;
     sha256_init(&whole);
+    uint32_t done = 0;
     uint64_t off = XBS_HDR;
+    int resuming = 0;
+    FILE *fj = resume ? fopen(jrn, "r+b") : NULL;
+    if (fj) {
+        uint8_t jh[XBI_HDR];
+        seek64(fj, 0);
+        read_exact(fj, jh, XBI_HDR);
+        if (memcmp(jh, "XBI1", 4) != 0 || get_u32(jh + 4) != 1 ||
+            get_u32(jh + 8) != bs || get_u64(jh + 12) != orig)
+            die("partial encode does not match this input/block size", jrn);
+        uint64_t jsz = file_size(fj);
+        if (jsz < XBI_HDR) die("journal too short", jrn);
+        uint32_t nent = (uint32_t)((jsz - XBI_HDR) / XBS_ENT);   // torn tail ignored
+        if (nent > nb) nent = nb;
+        FILE *fp = fopen(part, "rb");
+        if (nent && !fp) die("journal exists but the .part payload is missing", part);
+        for (uint32_t i = 0; i < nent; i++) {
+            uint8_t eb[XBS_ENT];
+            seek64(fj, XBI_HDR + (uint64_t)i * XBS_ENT);
+            read_exact(fj, eb, XBS_ENT);
+            XbsEnt e;
+            parse_entry(eb, &e);
+            uint32_t rl = expected_raw_len(&geo, i);
+            if (e.raw_len != rl || e.stored_len == 0 || e.stored_off != off ||
+                e.stored_len > rl * 2 + XBS_MAX_STORED_EXTRA)
+                die("partial encode journal is corrupt", jrn);
+            seek64(fp, e.stored_off);
+            read_exact(fp, comp, e.stored_len);
+            uint8_t hs[32];
+            sha_buf(comp, e.stored_len, hs);
+            if (memcmp(hs, e.sha_stored, 32) != 0)
+                die("partial encode payload is corrupt (stored SHA mismatch)", part);
+            read_exact(fi, raw, rl);
+            uint8_t hr[32];
+            sha_buf(raw, rl, hr);
+            if (memcmp(hr, e.sha_raw, 32) != 0)
+                die("partial encode does not match the input anymore", inp);
+            sha256_update(&whole, raw, rl);   // restore the whole-file SHA state
+            memcpy(&ents[i], &e, sizeof e);
+            off += e.stored_len;
+        }
+        if (fp) fclose(fp);
+        if (truncate_file(part, off) != 0) die("cannot truncate the partial payload", part);
+        done = nent;
+        resuming = 1;
+        printf("resuming at block %u/%u (%llu bytes already encoded)\n",
+               done, nb, (unsigned long long)(off - XBS_HDR));
+    } else {
+        remove(jrn);
+        remove(part);
+        fj = fopen(jrn, "w+b");
+        if (!fj) die("cannot create journal", jrn);
+        uint8_t jh[XBI_HDR];
+        memset(jh, 0, sizeof jh);
+        memcpy(jh, "XBI1", 4);
+        put_u32(jh + 4, 1);
+        put_u32(jh + 8, bs);
+        put_u64(jh + 12, orig);
+        write_exact(fj, jh, XBI_HDR);
+        if (fflush(fj) != 0) die("journal write failed", NULL);
+    }
+
+    FILE *fo = fopen(part, resuming ? "r+b" : "w+b");
+    if (!fo) { fclose(fj); fclose(fi); die("cannot create partial output", part); }
+    if (!resuming) {
+        uint8_t zero[XBS_HDR];
+        memset(zero, 0, sizeof zero);
+        write_exact(fo, zero, XBS_HDR);
+    } else {
+        seek64(fo, off);
+    }
     double t0 = now_s();
-    for (uint32_t i = 0; i < nb; i++) {
-        uint32_t rl = expected_raw_len(&(XbsHdr){.block_size = bs, .n_blocks = nb,
-                                                   .orig_size = orig}, i);
+    uint32_t i = done;
+    for (; i < nb; i++) {
+        if (stop_after >= 0 && i >= (uint32_t)stop_after) break;
+        uint32_t rl = expected_raw_len(&geo, i);
         read_exact(fi, raw, rl);
         sha256_update(&whole, raw, rl);
         uint8_t mode = 0;
@@ -239,12 +344,26 @@ static int cmd_encode(int argc, char **argv) {
         sha_buf(comp, sl, ents[i].sha_stored);
         sha_buf(raw, rl, ents[i].sha_raw);
         write_exact(fo, comp, sl);
+        uint8_t eb[XBS_ENT];
+        entry_bytes(&ents[i], eb);
+        write_exact(fj, eb, XBS_ENT);   // payload first: a torn state is a longer payload
+        if (fflush(fo) != 0 || fflush(fj) != 0) die("flush failed", NULL);
         off += sl;
+    }
+    if (i < nb) {
+        fclose(fo);
+        fclose(fj);
+        fclose(fi);
+        printf("encode stopped after %u/%u blocks (%llu bytes); resume with --resume\n",
+               i, nb, (unsigned long long)(off - XBS_HDR));
+        printf("ENCODE PARTIAL\n");
+        free(part); free(jrn); free(raw); free(comp); free(ents);
+        return 0;
     }
     uint64_t index_off = off;
     uint8_t eb[XBS_ENT];
-    for (uint32_t i = 0; i < nb; i++) {
-        entry_bytes(&ents[i], eb);
+    for (uint32_t j = 0; j < nb; j++) {
+        entry_bytes(&ents[j], eb);
         write_exact(fo, eb, XBS_ENT);
     }
     uint64_t index_bytes = (uint64_t)nb * XBS_ENT;
@@ -264,11 +383,13 @@ static int cmd_encode(int argc, char **argv) {
     seek64(fo, 0);
     write_exact(fo, hdr, XBS_HDR);
     if (fclose(fo) != 0) die("close failed", NULL);
+    fclose(fj);
     fclose(fi);
+    remove(jrn);
     remove(outp); /* Windows rename does not replace an existing file */
-    if (rename(tmp, outp) != 0) {
-        remove(tmp);
-        free(tmp); free(raw); free(comp); free(ents);
+    if (rename(part, outp) != 0) {
+        remove(part);
+        free(part); free(jrn); free(raw); free(comp); free(ents);
         die("rename failed", outp);
     }
     double t1 = now_s();
@@ -281,7 +402,7 @@ static int cmd_encode(int argc, char **argv) {
            orig ? 100.0 * (double)total / (double)orig : 0.0, nb, bs, hex,
            (t1 - t0) * 1e3);
     printf("ENCODE PASS\n");
-    free(tmp); free(raw); free(comp); free(ents);
+    free(part); free(jrn); free(raw); free(comp); free(ents);
     return 0;
 }
 
