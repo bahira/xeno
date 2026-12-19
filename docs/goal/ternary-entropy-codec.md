@@ -7,6 +7,10 @@ of a fixed radix.
 
 Implementation: [`xeno_t3.c`](../../xeno_t3.c) (`./xeno_t3` runs the self-test).
 
+Le format de vitesse **B243** (5 trits/octet, 1.6000 b/w, dot AVX2 exact) et l'arc ternaire
+complet (sidecar GGUF, hook llama.cpp) vivent dans **xeno-llamacpp** - référence unique,
+commit `648a3f1`. Ici, `xeno` garde le cœur et le codec de stockage T3.
+
 ## Why entropy, not base-243
 
 Fixed-radix packings are blind to the weight distribution:
