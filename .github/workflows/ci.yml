@@ -45,7 +45,7 @@ jobs:
           ./xeno test README.md && ./xeno --help
           ./xeno osfs && ./xeno showcase
           # exit codes (Top 25 #15): success = 0, misuse/missing input = 1
-          rc() { want=$1; shift; "$@" >/dev/null 2>&1; got=$?; echo "rc=$got (want $want): $*"; [ "$got" = "$want" ] || exit 1; }
+          rc() { want=$1; shift; if "$@" >/dev/null 2>&1; then got=0; else got=$?; fi; echo "rc=$got (want $want): $*"; [ "$got" = "$want" ] || exit 1; }
           rc 0 ./xeno --help
           rc 0 ./xeno test README.md
           rc 0 ./xeno osfs
@@ -143,7 +143,7 @@ jobs:
           ./xeno.exe c README.md && ./xeno.exe d README.md.xn27 rt.md && cmp README.md rt.md
           # stdin/stdout pipe must stay binary on Windows (verified in msys bash locally)
           cat README.md | ./xeno.exe c - - | ./xeno.exe d - - > rt_pipe.md && cmp README.md rt_pipe.md
-          rc() { want=$1; shift; "$@" >/dev/null 2>&1; got=$?; echo "rc=$got (want $want): $*"; [ "$got" = "$want" ] || exit 1; }
+          rc() { want=$1; shift; if "$@" >/dev/null 2>&1; then got=0; else got=$?; fi; echo "rc=$got (want $want): $*"; [ "$got" = "$want" ] || exit 1; }
           rc 0 ./xeno.exe --help
           rc 0 ./xeno.exe osfs
           rc 1 ./xeno.exe bogus
