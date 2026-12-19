@@ -12,9 +12,20 @@ xeno_audio t in.wav           # round-trip proof + raw XENO baseline
 xeno_audio i in.xna           # info
 ```
 
+## Integrity (2026-12-19)
+
+Container `XNA3` stores the SHA-256 of the whole original WAV right after the
+kind byte. The decoder bounds-checks every read against the container length
+and verifies the rebuild against that SHA-256 before anything is written, so a
+truncated or corrupted stream is rejected with the expected/actual hashes -
+never silently turned into a wrong WAV. Every allocation failure is handled
+(checked by the allocation-injection harness in `integrity.yml`), and
+`tests/xeno_audio_test.py` covers 8/16/24-bit, mono/stereo, sine, speech-like
+and noise roundtrips in CI under ASAN+UBSAN.
+
 ## How it works
 
-Container `XNA2`. Per channel, per 4096-frame block:
+Container `XNA3`. Per channel, per 4096-frame block:
 
 1. **Wasted bits**: if every sample shares trailing zero bits, shift them out
    and store the count (one byte).

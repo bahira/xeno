@@ -21,9 +21,20 @@
 #include <stdint.h>
 #include <time.h>
 #include "xeno_core.h"
+#include "../tests/sha256mini.h"
 
 #define BLOCK 4096
-static const char MAGIC[4] = {'X','N','A','2'};
+static const char MAGIC[4] = {'X','N','A','3'};
+
+static void sha_buf(const uint8_t *p, size_t n, uint8_t out[32]){
+    sha256_ctx c; sha256_init(&c); if(n) sha256_update(&c, p, n); sha256_final(&c, out);
+}
+static void sha_mismatch(const uint8_t want[32], const uint8_t got[32]){
+    char e[65], g[65];
+    sha256_hex(want, e); sha256_hex(got, g);
+    fprintf(stderr, "xeno_audio: SHA-256 mismatch (corrupted stream): expected %s got %s\n", e, g);
+    exit(1);
+}
 
 static uint16_t rd16(const uint8_t *p){ return (uint16_t)(p[0] | p[1]<<8); }
 static uint32_t rd32(const uint8_t *p){ return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24; }
@@ -34,6 +45,7 @@ static uint8_t *slurp(const char *path, size_t *n){
     FILE *f = fopen(path, "rb"); if(!f){ perror(path); exit(1); }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *b = malloc((size_t)sz + 1);
+ if(!b){ fprintf(stderr, "OOM\n"); exit(1); }
     if(!b || fread(b, 1, (size_t)sz, f) != (size_t)sz){ fprintf(stderr, "read failed: %s\n", path); exit(1); }
     fclose(f); *n = (size_t)sz; return b;
 }
@@ -118,7 +130,7 @@ static int lpc_coeffs(const int32_t *x, size_t n, int order, int32_t *q){
     double ac[MAX_LPC+1] = {0}, a[MAX_LPC+1] = {0}, tmp[MAX_LPC+1], e;
     if(order > MAX_LPC || (size_t)order >= n) return 0;
     // Tukey(0.5) window, as FLAC does: block edges must not skew the LPC fit.
-    double *wx = malloc(n * sizeof *wx);
+    double *wx = malloc(n * sizeof *wx); if(!wx) return 0;
     if(!wx) return 0;
     for(size_t i = 0; i < n; i++){
         double t = (double)i / (double)(n - 1), wv = 1.0;
@@ -289,7 +301,7 @@ static void rice_decode(BitR *r, int32_t *out, size_t n, const int *ks, size_t p
 
 typedef struct { uint8_t *b; size_t n, cap; } Buf;
 static void buf_put(Buf *o, const void *p, size_t n){
-    if(o->n + n > o->cap){ o->cap = (o->n + n) * 2 + 1024; o->b = realloc(o->b, o->cap); }
+    if(o->n + n > o->cap){ o->cap = (o->n + n) * 2 + 1024; o->b = realloc(o->b, o->cap); if(!o->b){ fprintf(stderr, "OOM\n"); exit(1); } }
     memcpy(o->b + o->n, p, n); o->n += n;
 }
 static void buf_u8(Buf *o, uint8_t v){ buf_put(o, &v, 1); }
@@ -308,14 +320,17 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
     Buf o; memset(&o, 0, sizeof o);
     buf_put(&o, MAGIC, 4);
     buf_u8(&o, 0);                                                        // kind 0: audio blocks
+    { uint8_t wsha[32]; sha_buf(wav, n, wsha); buf_put(&o, wsha, 32); }    // SHA-256 of the whole WAV
     buf_u32(&o, (uint32_t)w.data_off); buf_put(&o, wav, w.data_off);       // header verbatim
     buf_u32(&o, (uint32_t)trail);      buf_put(&o, wav + trail_off, trail); // trailer verbatim
     buf_u16(&o, BLOCK); buf_u16(&o, (uint16_t)ch); buf_u32(&o, (uint32_t)nf);
 
     int32_t *x = malloc((nf + 1) * sizeof *x), *r = malloc((nf + 1) * sizeof *r);
     uint32_t *u = malloc((nf + 1) * sizeof *u);
+    if(!x || !r || !u){ fprintf(stderr, "OOM\n"); exit(1); }
     size_t cap = (nf + 1) * 4 * 2 + 65536;
     uint8_t *cb = malloc(cap);
+ if(!cb){ fprintf(stderr, "OOM\n"); exit(1); }
     uint64_t st_rice_bits = 0, st_xeno_bits = 0;
     size_t st_rice = 0, st_xeno = 0;
     for(int c = 0; c < ch; c++){
@@ -364,10 +379,12 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
 
     // Fallback: never lose to the raw codec on the whole file (e.g. synthetic tones).
     uint8_t *rb = malloc(n * 2 + 65536), rmode = 0;
+ if(!rb){ fprintf(stderr, "OOM\n"); exit(1); }
     size_t rs = xeno_compress_auto(wav, n, rb, &rmode);
     if(13 + rs < o.n){
         Buf q; memset(&q, 0, sizeof q);
         buf_put(&q, MAGIC, 4); buf_u8(&q, 1);                              // kind 1: raw XENO
+        { uint8_t wsha[32]; sha_buf(wav, n, wsha); buf_put(&q, wsha, 32); }
         buf_u32(&q, (uint32_t)n); buf_u32(&q, (uint32_t)rs);
         buf_put(&q, rb, rs);
         free(o.b); free(rb); *out = q.b; return q.n;
@@ -380,51 +397,83 @@ static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
     if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "xeno_audio: not an XNA2 stream\n"); exit(1); }
     size_t off = 4;
     uint8_t kind = in[off++];
+    if(n - off < 32){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
+    uint8_t want[32]; memcpy(want, in + off, 32); off += 32;
+    // Every read below is bounds-checked: a truncated or corrupted stream is
+    // rejected, and the SHA-256 of the rebuilt WAV must match the one stored
+    // at encode time before anything is written.
     if(kind == 1){                                                        // whole file, raw XENO
+        if(n - off < 8){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
         uint32_t orig = rd32(in + off); off += 4;
         uint32_t clen = rd32(in + off); off += 4;
+        if(clen > n - off){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
         uint8_t *o = malloc((size_t)orig + 64);
+        if(!o){ fprintf(stderr, "OOM\n"); exit(1); }
         xeno_decompress_auto(in + off, clen, o);
+        uint8_t got[32]; sha_buf(o, orig, got);
+        if(memcmp(got, want, 32)) sha_mismatch(want, got);
         *out = o; return orig;
     }
+#define NEED(k) do{ if((k) > n - off){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); } }while(0)
+    NEED(4);
     uint32_t pre = rd32(in + off); off += 4;
+    NEED(pre);
     const uint8_t *prefix = in + off; off += pre;
+    NEED(4);
     uint32_t trail = rd32(in + off); off += 4;
+    NEED(trail);
     const uint8_t *suffix = in + off; off += trail;
+    NEED(2);
     uint16_t block = rd16(in + off); off += 2;
+    NEED(2);
     uint16_t ch = rd16(in + off); off += 2;
+    NEED(4);
     uint32_t nf = rd32(in + off); off += 4;
 
     Wav w = wav_parse(prefix, pre);
     int bps = w.bits / 8;
     if(!w.ch || w.fmt != 1 || bps < 1 || bps > 4){ fprintf(stderr, "xeno_audio: bad stored WAV header\n"); exit(1); }
+    if(block == 0 || ch == 0 || ch > 8){ fprintf(stderr, "xeno_audio: bad stored geometry\n"); exit(1); }
     size_t data_len = (size_t)nf * ch * bps;
-    uint8_t *o = malloc(pre + data_len + trail);
+    if(nf && data_len / nf != (size_t)ch * (size_t)bps){ fprintf(stderr, "xeno_audio: size overflow\n"); exit(1); }
+    uint8_t *o = malloc(pre + data_len + trail + 1);
+    if(!o){ fprintf(stderr, "OOM\n"); exit(1); }
     memcpy(o, prefix, pre);
     uint8_t *p = o + pre;
 
     int32_t *x = malloc((nf + 1) * sizeof *x), *r = malloc((nf + 1) * sizeof *r);
     uint8_t *cb = malloc((size_t)block * 4 * 2 + 65536);
+    if(!x || !r || !cb){ fprintf(stderr, "OOM\n"); exit(1); }
     for(int c = 0; c < ch; c++){
         for(size_t b0 = 0; b0 < nf; b0 += block){
             size_t bn = nf - b0 < block ? nf - b0 : block;
+            NEED(2);
             uint8_t code = in[off++];
             int t = in[off++];
             int lpc = code >> 7, k = code & 0x7F;
             int32_t coef[MAX_LPC];
-            if(lpc)
+            if(lpc){
+                if(k > MAX_LPC){ fprintf(stderr, "xeno_audio: bad LPC order\n"); exit(1); }
+                NEED((size_t)k * 4);
                 for(int j = 0; j < k; j++){ coef[j] = (int32_t)rd32(in + off); off += 4; }
+            }
+            NEED(1);
             uint8_t method = in[off++];
             if(method == 0){
+                NEED(4);
                 uint32_t cl = rd32(in + off); off += 4;
+                if(cl > n - off || cl > (size_t)block * 4 * 2 + 65536){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
                 memcpy(cb, in + off, cl); off += cl;
                 xeno_decompress_auto(cb, cl, (uint8_t *)r);
             } else {
+                NEED(1);
                 int np = in[off++];
                 int ks[RMAX];
                 if(np < 1 || np > RMAX){ fprintf(stderr, "xeno_audio: bad rice partition count\n"); exit(1); }
+                NEED((size_t)np + 4);
                 for(int j = 0; j < np; j++) ks[j] = in[off++];
                 uint32_t rb = rd32(in + off); off += 4;
+                if(rb > n - off){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
                 BitR br = { in + off, 0 };
                 rice_decode(&br, r, bn, ks, (size_t)np);
                 off += rb;
@@ -435,9 +484,13 @@ static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
                 put_sample(p + ((b0 + i) * ch + c) * bps, w.bits, x[i]);
         }
     }
+#undef NEED
     memcpy(p + data_len, suffix, trail);
     free(x); free(r); free(cb);
-    *out = o; return pre + data_len + trail;
+    size_t total = pre + data_len + trail;
+    uint8_t got[32]; sha_buf(o, total, got);
+    if(memcmp(got, want, 32)) sha_mismatch(want, got);
+    *out = o; return total;
 }
 
 static double mbps(size_t n, double s){ return s > 0 ? (double)n / 1048576.0 / s : 0; }
@@ -470,6 +523,7 @@ int main(int argc, char **argv){
                mbps(n, (double)(t1 - t0) / CLOCKS_PER_SEC), mbps(n, (double)(t2 - t1) / CLOCKS_PER_SEC));
         if(cmd == 't'){
             uint8_t mode = 0; uint8_t *raw = malloc(n * 2 + 65536);
+ if(!raw){ fprintf(stderr, "OOM\n"); exit(1); }
             size_t rs = xeno_compress_auto(in, n, raw, &mode);
             printf("  basel. XENO brut : %zu o (%.2f%%) mode %u | audio : %.2f%% | gain %.2fx\n",
                    rs, 100.0 * rs / n, mode, 100.0 * cs / n, (double)rs / cs);
@@ -483,19 +537,26 @@ int main(int argc, char **argv){
         printf("%s : %zu -> %zu o\n", argv[2], n, on);
         free(out);
     } else if(cmd == 'i'){
-        if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "not an XNA2 stream\n"); return 1; }
+        if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "not an XNA3 stream\n"); return 1; }
         uint8_t kind = in[4];
         if(kind == 1){
-            printf("XNA2 raw : %zu o, %u o originaux, %u o compresses\n",
-                   n, rd32(in + 5), rd32(in + 9));
+            if(n < 41) { fprintf(stderr, "truncated stream\n"); return 1; }
+            printf("XNA3 raw : %zu o, %u o originaux, %u o compresses\n",
+                   n, rd32(in + 37), rd32(in + 41));
         } else {
-            uint32_t pre = rd32(in + 5);
-            size_t off = 9 + pre;
-            uint32_t trail = rd32(in + off); off += 4 + trail;
+            if(n < 41) { fprintf(stderr, "truncated stream\n"); return 1; }
+            uint32_t pre = rd32(in + 37);
+            if(pre > n - 41) { fprintf(stderr, "truncated stream\n"); return 1; }
+            size_t off = 41 + pre;
+            if(off + 4 > n) { fprintf(stderr, "truncated stream\n"); return 1; }
+            uint32_t trail = rd32(in + off); off += 4;
+            if(trail > n - off) { fprintf(stderr, "truncated stream\n"); return 1; }
+            off += trail;
+            if(off + 8 > n) { fprintf(stderr, "truncated stream\n"); return 1; }
             uint16_t block = rd16(in + off); off += 2;
             uint16_t ch = rd16(in + off); off += 2;
             uint32_t nf = rd32(in + off);
-            printf("XNA2 audio : %zu o, header %u o, %u ch, %u frames, bloc %u\n", n, pre, ch, nf, block);
+            printf("XNA3 audio : %zu o, header %u o, %u ch, %u frames, bloc %u\n", n, pre, ch, nf, block);
         }
     } else {
         fprintf(stderr, "unknown command '%s'\n", argv[1]); return 1;

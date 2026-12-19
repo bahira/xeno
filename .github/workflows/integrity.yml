@@ -45,6 +45,8 @@ jobs:
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_probe.c -o xeno_probe -lm
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
+            -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_audio.c -o xeno_audio -lm
+          gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_shuffle.c -o xeno_shuffle -lm
           gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
             -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream -lm
@@ -66,6 +68,7 @@ jobs:
           gcc $SAN tools/xeno_log.c -o xeno_log_asan
           gcc $SAN tools/xeno_mini.c -o xeno_mini_asan
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_probe.c -o xeno_probe_asan -lm
+          gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_audio.c -o xeno_audio_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_shuffle.c -o xeno_shuffle_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_stream.c -o xeno_stream_asan -lm
           gcc $SAN -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle_asan -lm
@@ -78,9 +81,9 @@ jobs:
           set -e
           SAN="-O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer"
           gcc $SAN -c tests/xeno_malloc_fail.c -o malloc_fail_asan.o
-          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe log; do
+          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe log audio; do
             EXTRA=""
-            case $t in bundle|stream|shuffle|probe) EXTRA="-mavx2 -mbmi2 -mfma -fopenmp -I core";; esac
+            case $t in bundle|stream|shuffle|probe|audio) EXTRA="-mavx2 -mbmi2 -mfma -fopenmp -I core";; esac
             gcc $SAN -Dmalloc=xeno_fail_malloc -Dcalloc=xeno_fail_calloc \
               -Drealloc=xeno_fail_realloc $EXTRA -c tools/xeno_$t.c -o xeno_oom_$t.o
             gcc $SAN $EXTRA xeno_oom_$t.o malloc_fail_asan.o -o xeno_oom_$t -lm
@@ -89,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p logs
-          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log; do
+          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log audio; do
             python3 tests/xeno_${t}_test.py ./xeno_${t} 2>&1 | tee logs/${t}.log
           done
           ./xeno_dec_hostile 2>&1 | tee logs/dec_hostile.log
@@ -99,12 +102,12 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           set -euo pipefail
-          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log; do
+          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe mini log audio; do
             python3 tests/xeno_${t}_test.py ./xeno_${t}_asan 2>&1 | tee logs/${t}_asan.log
           done
           python3 tests/xeno_determinism_test.py det_asan=./det_asan 2>&1 | tee logs/determinism_asan.log
           ./xeno_dec_hostile_asan 2>&1 | tee logs/dec_hostile_asan.log
-          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe log; do
+          for t in ec guard bundle stream seal split cdc gc shuffle vdiff probe log audio; do
             python3 tests/xeno_oom_test.py ./xeno_oom_$t $t 2>&1 | tee logs/oom_$t.log
           done
       - name: Golden vectors + cross-build XN27 determinism (gcc -O0/-O2/-O3, clang)

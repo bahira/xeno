@@ -24,6 +24,27 @@ def run(exe, args, env, cwd):
                           capture_output=True, text=True, env=e, cwd=cwd)
 
 
+def wav_bytes(path: Path, n: int, ch: int = 1, bits: int = 16):
+    """Small canonical PCM WAV with a sine plus a little noise."""
+    import math
+    import struct
+    bps = bits // 8
+    lim = 1 << (bits - 1)
+    data = bytearray()
+    for i in range(n):
+        for c in range(ch):
+            v = int(lim * 0.5 * math.sin(2 * math.pi * (440 + 55 * c) * i / 22050))
+            v = max(-lim, min(lim - 1, v))
+            if bits == 16:
+                data += struct.pack("<h", v)
+            else:
+                data += struct.pack("<i", v)[:bps]
+    block = ch * bps
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, ch, 22050, 22050 * block, block, bits)
+    body = b"WAVE" + fmt + struct.pack("<4sI", b"data", len(data)) + bytes(data)
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+
+
 def raw_xn27(path: Path, payload: bytes):
     """Valid raw-mode XN27 file (the guard accepts it without a codec)."""
     path.write_bytes(b"XN27" + bytes([0x80]) + len(payload).to_bytes(8, "little") + payload)
@@ -70,6 +91,12 @@ def make_workload(name: str, tmp: Path, exe: Path):
         return [[tmp / "g.xn27"]]
     if name == "probe":
         return [["--check", blob]]
+    if name == "audio":
+        wav = tmp / "a.wav"
+        wav_bytes(wav, 2048, 1, 16)
+        return [["t", wav],
+                ["c", wav, tmp / "a.xna"],
+                ["d", tmp / "a.xna", tmp / "a.out.wav"]]
     if name == "log":
         return [["append", tmp / "audit.xlg", blob],
                 ["verify", tmp / "audit.xlg"],
