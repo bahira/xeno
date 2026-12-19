@@ -669,7 +669,7 @@ static uint32_t ac_step(const Ac *a, uint32_t st, uint8_t c) {
 static void ac_free(Ac *a) { free(a->nd); free(a->ed); free(a->pat_node); }
 
 // Read one needle per line (binary-safe except newline/NUL is not allowed).
-static size_t read_needles(const char *path, uint8_t **out, size_t *lens, size_t max) {
+static size_t read_needles(const char *path, uint8_t **out, size_t *lens, size_t max, uint8_t **owns) {
     FILE *f = fopen(path, "rb");
     if(!f) die("cannot open needle file", path);
     if(fseek(f, 0, SEEK_END) != 0) { fclose(f); die("seek failed", path); }
@@ -679,6 +679,7 @@ static size_t read_needles(const char *path, uint8_t **out, size_t *lens, size_t
     uint8_t *buf = xmalloc((size_t)fl + 1);
     if(fl && fread(buf, 1, (size_t)fl, f) != (size_t)fl) { fclose(f); free(buf); die("short read", path); }
     fclose(f);
+    *owns = buf;   // the needle pointers point into this buffer
     size_t n = 0, start = 0;
     for(size_t i = 0; i <= (size_t)fl && n < max; i++){
         if(i == (size_t)fl || buf[i] == '\n'){
@@ -700,7 +701,8 @@ static size_t read_needles(const char *path, uint8_t **out, size_t *lens, size_t
 static int cmd_msearch(const char *inp, const char *needles_path, int json) {
     uint8_t *pat[AC_MAX_PAT];
     size_t plen[AC_MAX_PAT];
-    size_t np = read_needles(needles_path, pat, plen, AC_MAX_PAT);
+    uint8_t *owns = NULL;
+    size_t np = read_needles(needles_path, pat, plen, AC_MAX_PAT, &owns);
     if(np == 0) die("needle file has no needles", needles_path);
     size_t nlmax = 0, total = 0;
     for(size_t i = 0; i < np; i++){
@@ -786,6 +788,7 @@ static int cmd_msearch(const char *inp, const char *needles_path, int json) {
     free(carry); free(win); free(first); free(cnt);
     free(stored); free(raw);
     ac_free(&ac);
+    free(owns);
     return 0;
 }
 
