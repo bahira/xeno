@@ -23,7 +23,14 @@ trous restants - sécurité du store, preuve du log, flux borné en mémoire.
 ## Statut
 
 - #1 livré la nuit même : `xeno_cdc verify-store` (test CI : store propre PASS,
-  chunk corrompu nommé et FAIL). Les 9 autres restent des pistes.
+  chunk corrompu nommé et FAIL).
+- #2 livré : `xeno_stream search --needles` (Aho-Corasick compact, une passe,
+  mémoire bornée, OOM-clean).
+- #4 livré : mid/side stéréo par bloc, choix exact (stéréo corrélée 2x plus
+  petite, jamais de perte sur la décorrélée).
+- #10 livré : `tests/xeno_ratio_table.py` + `tests/ratio_table.json`, gate CI
+  sur les tailles exactes (jamais de ms).
+- Les 6 autres restent des pistes.
 
 ## Notes
 

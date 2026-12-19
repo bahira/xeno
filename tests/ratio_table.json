@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "float_ramp": {
+      "in": 262144,
+      "stream": 15795
+    },
+    "image": {
+      "in": 196608,
+      "stream": 170666
+    },
+    "int_ramp": {
+      "in": 262144,
+      "stream": 628
+    },
+    "random": {
+      "in": 262144,
+      "stream": 262596
+    },
+    "text": {
+      "in": 760000,
+      "stream": 1979
+    },
+    "wav": {
+      "audio": 3458,
+      "in": 16428,
+      "stream": 15901
+    }
+  },
+  "format": 1
+}
