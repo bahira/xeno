@@ -1,0 +1,48 @@
+name: wasm
+
+# xeno_mini as a wasm32-wasi module (TOP25 #17): the portable verifier runs
+# unchanged in a JS WebAssembly runtime. The same artifacts are verified by the
+# native build and by the wasm build, and the verdicts must be identical.
+# zig ships clang + wasm-ld + wasi-libc, so `zig cc` is the whole toolchain.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/xeno_mini.c'
+      - 'tests/sha256mini.h'
+      - 'tests/wasi_run.js'
+      - 'tests/xeno_mini_wasm_test.py'
+      - '.github/workflows/wasm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mini-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install zig 0.17.1 (pinned, sha256-checked)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz" | sha256sum -c
+          tar xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Build the native tools (for the side-by-side comparison)
+        run: |
+          set -e
+          gcc -O2 -std=c99 -pedantic -Wall -Wextra -Werror tools/xeno_mini.c -o xeno_mini
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_seal.c -o xeno_seal
+          gcc -O2 -std=c11 -Wall -Wextra -Wno-misleading-indentation -Werror \
+            -mavx2 -mbmi2 -mfma -fopenmp -I core tools/xeno_bundle.c -o xeno_bundle -lm
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tools/xeno_split.c -o xeno_split
+      - name: Build xeno_mini for wasm32-wasi
+        run: zig cc -target wasm32-wasi -O2 -std=c99 tools/xeno_mini.c -o xeno_mini.wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Native and wasm builds must agree on every artifact
+        run: python3 tests/xeno_mini_wasm_test.py ./xeno_mini ./xeno_mini.wasm

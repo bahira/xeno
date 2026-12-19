@@ -14,8 +14,8 @@ commit and push everything.
 | M4 | CI proof | GitHub Actions `integrity.yml` run on the pushed commit is green (the only accepted proof for numbers we publish) | no | DONE - run 50487011218 on a02a90c, then 50487709572 after the per-mode workspace reduction |
 | M5 | Stretch - #68/#69 review | Read each acceptance criterion and map it to published evidence; close only what is verifiably complete, otherwise leave a status comment | no | DONE - both kept open (real lm_head pruning 7.2-7.7% < 45%; L0-L23 / 16K-64K not evaluated), status comments posted |
 | M6 | Issue #88 - xeno_mini as WASM | a wasm32-wasi build of xeno_mini runs in a JS runtime and gives the same verdicts as the native build on the same artifacts | yes (toolchain = zig, downloadable) |
-| M7 | Issue #87 - sigstore attestation | deterministic manifest of the golden vectors, keyless-signed in CI over OIDC, verified in the same run with the consumer policy, bundle published | yes (signing must be in CI anyway) |
-| M8 | Issue #84 - xeno_vault AEAD | AEAD envelope per chunk with a vetted primitive (Windows CNG locally, OpenSSL in CI), key in the manifest, crypto-shred, tamper tests | no - only if time remains |
+| M7 | Issue #87 - sigstore attestation | deterministic manifest of the golden vectors, keyless-signed in CI over OIDC, verified in the same run with the consumer policy, bundle published | yes (signing must be in CI anyway) | DONE - run 50534136636, bundle committed, local positive+negative verify; #87 closed |
+| M8 | Issue #84 - xeno_vault AEAD | AEAD envelope per chunk with a vetted primitive (OpenSSL via the cryptography package), key in the manifest, crypto-shred, tamper tests | no | DONE - VLT1 AES-256-GCM, keygen/seal/open/check/shred, integrity run 50533825569 green; #84 closed |
 
 ## Execution notes
 
