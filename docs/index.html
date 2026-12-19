@@ -235,9 +235,9 @@
         <div class="desc"><code>Qwen2.5-0.5B &rarr; 0.5B-Instruct</code> on WikiText-2 (2026-12-17): <code>22.96 &rarr; 24.10</code> PPL, <b>0.932</b> cosine, <code>198/256</code> argmax (vs <code>130,900</code> shuffled control).</div>
       </div>
       <div class="card">
-        <div class="num c-em">13 tools &middot; ASAN+UBSAN clean</div>
+        <div class="num c-em">15 tools &middot; ASAN+UBSAN clean</div>
         <div class="title">Integrity Toolkit (<code>integrity.yml</code>)</div>
-        <div class="desc">Erasure coding (<code>K-of-N</code>, <code>heal</code>, <code>regen</code>), self-verifying archive, seekable sealed stream with exact search, Merkle proofs + <code>multiproof</code>, quota guard, split/join, dedup store + GC, byte-shuffle, diff/delta, compressibility probe, portable verifier, append-only log. XN27 bit-identical across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>. <a href="https://github.com/bahira/xeno/actions/runs/50417542456">Run #50417542456</a>.</div>
+        <div class="desc">Erasure coding (<code>K-of-N</code>, <code>heal</code>, <code>regen</code>), self-verifying archive, seekable sealed stream with exact search (<code>bottom-k</code> sketch filter, multi-needle Aho-Corasick), Merkle proofs + <code>multiproof</code>, quota guard, split/join, dedup store + GC + <code>verify-store</code>, byte-shuffle, diff/delta, compressibility probe with a 95% CI, portable verifier, append-only log with anchors and crash repair, hardware CRC-32C, and the written <a href="XN27-SPEC.md">XN27 spec</a>. XN27 bit-identical across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>. <a href="https://github.com/bahira/xeno/actions/runs/50429033441">Run #50429033441</a>.</div>
       </div>
       <div class="card">
         <div class="num c-em">Lean v4.36.0</div>
@@ -343,9 +343,9 @@
         </tr>
         <tr>
           <td><strong>Integrity Toolkit</strong> (<code>integrity.yml</code>)</td>
-          <td><code>13</code> tools: <code>-Werror</code> builds, tests + <code>ASAN+UBSAN</code> replays, allocation-failure injection (<code>11</code> tools), XN27 golden vectors across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>, hostile decoder sweep, <code>multiproof</code>/<code>vdiff</code>/<code>probe</code>/<code>mini</code>/<code>log</code>/<code>search</code>/<code>heal</code>/<code>regen</code></td>
+          <td><code>15</code> tools: <code>-Werror</code> builds, tests + <code>ASAN+UBSAN</code> replays, allocation-failure injection, XN27 golden vectors across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>, hostile decoder sweep, exact ratio-table gate, <code>multiproof</code>/<code>vdiff</code>/<code>probe</code>/<code>mini</code>/<code>log</code> (<code>anchor</code>/<code>repair</code>)/<code>search</code> (<code>sketch</code>, <code>--needles</code>)/<code>heal</code>/<code>regen</code>/<code>verify-store</code>/<code>crc32c</code></td>
           <td><span class="tag-pass">PASS</span></td>
-          <td><a href="https://github.com/bahira/xeno/actions/runs/50417542456">Run #50417542456</a></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/50429033441">Run #50429033441</a></td>
         </tr>
         <tr>
           <td><strong>Lean 4 Proofs</strong> (<code>lean.yml</code>)</td>
