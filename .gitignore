@@ -93,3 +93,6 @@ tools/kernels/*.dll
 tools/kernels/*.so
 tools/kernels/*.dylib
 
+
+# XN27 conformance vectors (tests/vectors) must be tracked.
+!tests/vectors/*.xn27
