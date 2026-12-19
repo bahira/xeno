@@ -521,6 +521,10 @@ static int cmd_merge(int argc, char **argv) {
         printf("merge: base %u | ours %u | theirs %u chunks | %u conflict(s), nothing written\n",
                nb, no, nt, nconf);
         printf("MERGE CONFLICT\n");
+        free(mb); free(mo); free(mt);
+        free(blen); free(olen); free(tlen);
+        free(boff); free(ooff); free(toff);
+        free(mO); free(mT); free(merged.h);
         return 1;
     }
     // Re-read every merged chunk: proves each one exists in the store and
@@ -551,6 +555,10 @@ static int cmd_merge(int argc, char **argv) {
            nb, no, nt, merged.n, (unsigned long long)total, nconf,
            nconf ? (prefer == 1 ? " resolved to ours" : " resolved to theirs") : "");
     printf("MERGE PASS\n");
+    free(mb); free(mo); free(mt);
+    free(blen); free(olen); free(tlen);
+    free(boff); free(ooff); free(toff);
+    free(mO); free(mT); free(merged.h); free(blob);
     return 0;
 }
 
