@@ -237,7 +237,7 @@
       <div class="card">
         <div class="num c-em">15 tools &middot; ASAN+UBSAN clean</div>
         <div class="title">Integrity Toolkit (<code>integrity.yml</code>)</div>
-        <div class="desc">Erasure coding (<code>K-of-N</code>, <code>heal</code>, <code>regen</code>), self-verifying archive, seekable sealed stream (streaming verify with an <code>O(log n)</code> Merkle frontier) with exact search (<code>bottom-k</code> sketch filter, multi-needle Aho-Corasick), Merkle proofs + <code>multiproof</code>, quota guard, split/join, dedup store + GC + <code>verify-store</code>, byte-shuffle, diff/delta, compressibility probe with a 95% CI, portable verifier, append-only log with anchors, crash repair and anchored compaction, resumable/appendable encode, hardware CRC-32C, and the written <a href="XN27-SPEC.md">XN27 spec</a>. XN27 bit-identical across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>. <a href="https://github.com/bahira/xeno/actions/runs/50479845302">Run #50479845302</a>.</div>
+        <div class="desc">Erasure coding (<code>K-of-N</code>, <code>heal</code>, <code>regen</code>), self-verifying archive (zero-copy <code>mmap</code> extraction, heap-capped proof), seekable sealed stream (streaming verify with an <code>O(log n)</code> Merkle frontier) with exact search (<code>bottom-k</code> sketch filter, multi-needle Aho-Corasick), Merkle proofs + <code>multiproof</code>, quota guard, split/join, dedup store + GC + <code>verify-store</code>, byte-shuffle, diff/delta with a three-way <code>merge</code> and conflict detection, compressibility probe with a 95% CI, portable verifier, append-only log with anchors, crash repair and anchored compaction, resumable/appendable encode, hardware CRC-32C, and the written <a href="XN27-SPEC.md">XN27 spec</a>. XN27 bit-identical across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>. <a href="https://github.com/bahira/xeno/actions/runs/50487709572">Run #50487709572</a>.</div>
       </div>
       <div class="card">
         <div class="num c-em">Lean v4.36.0</div>
@@ -343,9 +343,9 @@
         </tr>
         <tr>
           <td><strong>Integrity Toolkit</strong> (<code>integrity.yml</code>)</td>
-          <td><code>15</code> tools: <code>-Werror</code> builds, tests + <code>ASAN+UBSAN</code> replays, allocation-failure injection, XN27 golden vectors across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>, hostile decoder sweep, exact ratio-table gate, <code>multiproof</code>/<code>vdiff</code>/<code>probe</code>/<code>mini</code>/<code>log</code> (<code>anchor</code>/<code>repair</code>/<code>compact</code>)/<code>search</code> (<code>sketch</code>, <code>--needles</code>)/<code>seal</code> (<code>--stream</code> frontier)/<code>stream</code> (<code>append</code>, <code>--resume</code>)/<code>heal</code>/<code>regen</code>/<code>verify-store</code> (<code>--json</code>)/<code>crc32c</code></td>
+          <td><code>15</code> tools: <code>-Werror</code> builds, tests + <code>ASAN+UBSAN</code> replays, allocation-failure injection, XN27 golden vectors across <code>gcc -O0/-O2/-O3</code> + <code>clang</code>, hostile decoder sweep, exact ratio-table gate, <code>multiproof</code>/<code>vdiff</code> (<code>merge</code>)/<code>probe</code>/<code>mini</code>/<code>log</code> (<code>anchor</code>/<code>repair</code>/<code>compact</code>)/<code>search</code> (<code>sketch</code>, <code>--needles</code>)/<code>seal</code> (<code>--stream</code> frontier)/<code>stream</code> (<code>append</code>, <code>--resume</code>)/<code>heal</code>/<code>regen</code>/<code>verify-store</code> (<code>--json</code>)/<code>crc32c</code></td>
           <td><span class="tag-pass">PASS</span></td>
-          <td><a href="https://github.com/bahira/xeno/actions/runs/50479845302">Run #50479845302</a></td>
+          <td><a href="https://github.com/bahira/xeno/actions/runs/50487709572">Run #50487709572</a></td>
         </tr>
         <tr>
           <td><strong>Lean 4 Proofs</strong> (<code>lean.yml</code>)</td>
