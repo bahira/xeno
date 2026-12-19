@@ -33,10 +33,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install (codec from the published wheel)
+      - name: Install (repo codec - setup.py compiles libxeno_core.so from xeno_cross.h)
         run: |
           python -m pip install --upgrade pip
-          pip install xenocodec huggingface_hub safetensors numpy
+          pip install ./xeno_py huggingface_hub safetensors numpy
           pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Download the model
         run: |
