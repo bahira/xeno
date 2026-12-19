@@ -8,6 +8,16 @@
 //
 //   xeno_vdiff diff  <store_dir> <manifest_a> <manifest_b> [--patch <out>]
 //   xeno_vdiff apply <store_dir> <manifest_a> <patch> <out_b>
+//   xeno_vdiff merge <store_dir> <manifest_base> <manifest_ours> <manifest_theirs>
+//                    <out_manifest> [--prefer ours|theirs]
+//
+// `merge` is a diff3 over chunk hashes: regions changed on one side only are
+// applied, regions changed identically on both sides are kept once, and any
+// other region is a conflict (reported with byte ranges; --prefer resolves it).
+// CDC is deterministic on content, so equal bytes give equal chunk sequences
+// and the chunk-level merge is exact for content equality.  The merged XCM1
+// manifest re-reads every chunk once (existence + SHA-256) to store an honest
+// whole-file hash.
 //
 // Patch (LE): 68-byte header "XDF1" | u32 version=1 | u32 flags=0 |
 //   u32 n_ops | u32 reserved=0 | u64 a_size | u64 b_size | u8 sha_b[32];
@@ -388,13 +398,170 @@ static int cmd_apply(int argc, char **argv) {
     return 0;
 }
 
+// ---- three-way merge (diff3 over chunk hashes) ----
+// CDC is deterministic on content, so equal bytes always produce equal chunk
+// sequences: a chunk-level diff3 is exact for content equality.
+static void align_matches(const uint8_t *A, uint32_t na, const uint8_t *B, uint32_t nb,
+                          int32_t *match) {
+    for (uint32_t i = 0; i < na; i++) match[i] = -1;
+    uint32_t i = 0, j = 0;
+    while (j < nb) {
+        if (i < na && memcmp(A + (size_t)i * 32, B + (size_t)j * 32, 32) == 0) {
+            match[i++] = (int32_t)j++;
+            continue;
+        }
+        int skip_a = -1, skip_b = -1;
+        if (i < na) {
+            for (int k = 1; k <= 64 && i + (uint32_t)k < na; k++)
+                if (memcmp(A + (size_t)(i + k) * 32, B + (size_t)j * 32, 32) == 0) { skip_a = k; break; }
+            for (int k = 1; k <= 64 && j + (uint32_t)k < nb; k++)
+                if (memcmp(A + (size_t)i * 32, B + (size_t)(j + k) * 32, 32) == 0) { skip_b = k; break; }
+        }
+        if (skip_b >= 0 && (skip_a < 0 || skip_b <= skip_a)) j += (uint32_t)skip_b;
+        else if (skip_a >= 0) i += (uint32_t)skip_a;
+        else j++;
+    }
+}
+
+static int seq_eq(const uint8_t *a, uint32_t na, const uint8_t *b, uint32_t nb) {
+    return na == nb && (na == 0 || memcmp(a, b, (size_t)na * 32) == 0);
+}
+
+typedef struct { uint8_t *h; uint32_t n, cap; } HashList;
+
+static void hl_push(HashList *l, const uint8_t *h) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 64;
+        l->h = realloc(l->h, (size_t)l->cap * 32);
+        if (!l->h) die("out of memory", NULL);
+    }
+    memcpy(l->h + (size_t)l->n * 32, h, 32);
+    l->n++;
+}
+
+static void hl_push_seq(HashList *l, const uint8_t *h, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) hl_push(l, h + (size_t)i * 32);
+}
+
+static uint64_t *prefix_offsets(uint32_t n, const uint32_t *len) {
+    uint64_t *off = xmalloc((size_t)(n + 1) * sizeof *off);
+    off[0] = 0;
+    for (uint32_t i = 0; i < n; i++) off[i + 1] = off[i] + len[i];
+    return off;
+}
+
+static uint32_t *manifest_chunk_sizes(const char *store, const uint8_t *h, uint32_t n) {
+    uint32_t *len = xmalloc((size_t)(n ? n : 1) * sizeof *len);
+    for (uint32_t i = 0; i < n; i++) len[i] = chunk_size(store, h + (size_t)i * 32);
+    return len;
+}
+
+static int cmd_merge(int argc, char **argv) {
+    int prefer = 0; // 0 = conflicts are fatal, 1 = take ours, 2 = take theirs
+    if (argc == 9) {
+        if (strcmp(argv[7], "--prefer") != 0) die("expected --prefer", argv[7]);
+        if (!strcmp(argv[8], "ours")) prefer = 1;
+        else if (!strcmp(argv[8], "theirs")) prefer = 2;
+        else die("expected ours or theirs", argv[8]);
+        argc = 7;
+    }
+    if (argc != 7)
+        die("usage: xeno_vdiff merge <store_dir> <manifest_base> <manifest_ours> <manifest_theirs> <out_manifest> [--prefer ours|theirs]", NULL);
+    const char *store = argv[2];
+    uint32_t nb = 0, no = 0, nt = 0;
+    uint64_t sb = 0, so = 0, st = 0;
+    uint8_t *mb = load_manifest(argv[3], &nb, &sb);
+    uint8_t *mo = load_manifest(argv[4], &no, &so);
+    uint8_t *mt = load_manifest(argv[5], &nt, &st);
+    const uint8_t *B = mb + CDC_HDR, *O = mo + CDC_HDR, *T = mt + CDC_HDR;
+    uint32_t *blen = manifest_chunk_sizes(store, B, nb);
+    uint32_t *olen = manifest_chunk_sizes(store, O, no);
+    uint32_t *tlen = manifest_chunk_sizes(store, T, nt);
+    uint64_t *boff = prefix_offsets(nb, blen);
+    uint64_t *ooff = prefix_offsets(no, olen);
+    uint64_t *toff = prefix_offsets(nt, tlen);
+    if (boff[nb] != sb) die("manifest base size mismatch", argv[3]);
+    if (ooff[no] != so) die("manifest ours size mismatch", argv[4]);
+    if (toff[nt] != st) die("manifest theirs size mismatch", argv[5]);
+    int32_t *mO = xmalloc((size_t)(nb ? nb : 1) * sizeof *mO);
+    int32_t *mT = xmalloc((size_t)(nb ? nb : 1) * sizeof *mT);
+    align_matches(B, nb, O, no, mO);
+    align_matches(B, nb, T, nt, mT);
+
+    HashList merged = {0};
+    uint32_t nconf = 0;
+    uint32_t i = 0, jo = 0, jt = 0;
+    for (;;) {
+        // Next base chunk unchanged on both sides is a stable anchor.
+        uint32_t i2 = i;
+        while (i2 < nb && !(mO[i2] >= 0 && mT[i2] >= 0)) i2++;
+        uint32_t eo = i2 < nb ? (uint32_t)mO[i2] : no;
+        uint32_t et = i2 < nb ? (uint32_t)mT[i2] : nt;
+        const uint8_t *rb = B + (size_t)i * 32, *ro = O + (size_t)jo * 32, *rt = T + (size_t)jt * 32;
+        uint32_t lb = i2 - i, lo = eo - jo, lt = et - jt;
+        if (seq_eq(ro, lo, rt, lt)) hl_push_seq(&merged, ro, lo);
+        else if (seq_eq(ro, lo, rb, lb)) hl_push_seq(&merged, rt, lt);
+        else if (seq_eq(rt, lt, rb, lb)) hl_push_seq(&merged, ro, lo);
+        else {
+            nconf++;
+            printf("  CONFLICT base [%llu, %llu) | ours [%llu, %llu) (%u chunks) | theirs [%llu, %llu) (%u chunks)\n",
+                   (unsigned long long)boff[i], (unsigned long long)boff[i2],
+                   (unsigned long long)ooff[jo], (unsigned long long)ooff[eo], lo,
+                   (unsigned long long)toff[jt], (unsigned long long)toff[et], lt);
+            if (prefer == 1) hl_push_seq(&merged, ro, lo);
+            else if (prefer == 2) hl_push_seq(&merged, rt, lt);
+        }
+        if (i2 >= nb) break;
+        hl_push(&merged, B + (size_t)i2 * 32);
+        i = i2 + 1;
+        jo = eo + 1;
+        jt = et + 1;
+    }
+    if (nconf && !prefer) {
+        printf("merge: base %u | ours %u | theirs %u chunks | %u conflict(s), nothing written\n",
+               nb, no, nt, nconf);
+        printf("MERGE CONFLICT\n");
+        return 1;
+    }
+    // Re-read every merged chunk: proves each one exists in the store and
+    // matches its SHA-256, and yields the honest whole-file hash XCM1 needs.
+    sha256_ctx whole;
+    sha256_init(&whole);
+    uint64_t total = 0;
+    for (uint32_t k = 0; k < merged.n; k++) {
+        uint32_t cl;
+        uint8_t *cb = chunk_read(store, merged.h + (size_t)k * 32, &cl);
+        sha256_update(&whole, cb, cl);
+        total += cl;
+        free(cb);
+    }
+    uint8_t wh[32];
+    sha256_final(&whole, wh);
+    size_t msz = CDC_HDR + (size_t)merged.n * 32;
+    uint8_t *blob = xmalloc(msz);
+    memset(blob, 0, CDC_HDR);
+    memcpy(blob, "XCM1", 4);
+    put_u32(blob + 4, 1);
+    put_u32(blob + 12, merged.n);
+    put_u64(blob + 20, total);
+    memcpy(blob + 28, wh, 32);
+    if (merged.n) memcpy(blob + CDC_HDR, merged.h, (size_t)merged.n * 32);
+    write_atomic(argv[6], blob, msz);
+    printf("merge: base %u | ours %u | theirs %u chunks -> %u merged (%llu B), %u conflict(s)%s\n",
+           nb, no, nt, merged.n, (unsigned long long)total, nconf,
+           nconf ? (prefer == 1 ? " resolved to ours" : " resolved to theirs") : "");
+    printf("MERGE PASS\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_vdiff diff|apply ...\n");
+        fprintf(stderr, "usage: xeno_vdiff diff|apply|merge ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "diff")) return cmd_diff(argc, argv);
     if (!strcmp(argv[1], "apply")) return cmd_apply(argc, argv);
+    if (!strcmp(argv[1], "merge")) return cmd_merge(argc, argv);
     die("unknown command", argv[1]);
     return 1;
 }

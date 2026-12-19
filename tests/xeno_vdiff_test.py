@@ -3,7 +3,11 @@
 Builds two revisions in one store, checks the changed-range report and the XDF1
 patch layout, applies the patch back to B bit-exactly, and checks every reject
 path (corrupted store chunk, corrupted/truncated patch, wrong base manifest).
+Then exercises the three-way merge: disjoint edits, one-sided change,
+identical both-sided change, a real conflict (and --prefer), and a
+diff/apply round-trip from the merged manifest.
 """
+import hashlib
 import random
 import struct
 import subprocess
@@ -146,6 +150,68 @@ def main():
         assert r.returncode != 0 and not (tmp / "corr.out").exists()
         vpath.write_bytes(saved)
         print("PASS corrupted store chunk rejected by SHA-256")
+
+        # --- three-way merge (diff3 over chunk hashes) ---
+        def edit(src, off, new):
+            return src[:off] + new + src[off + len(new):]
+
+        def manifest_bytes(man):
+            return b"".join((store / h.hex()).read_bytes() for h in man["hashes"])
+
+        base2 = (rng.randbytes(150000) + b"anchor text " * 4000
+                 + rng.randbytes(200000))
+        ours_edit = b"OURS-EDIT-" * 40
+        theirs_edit = b"THEIRS-EDIT-" * 30
+        o2 = edit(base2, 100000, ours_edit)
+        t2 = edit(base2, 300000, theirs_edit)
+        expect2 = edit(edit(base2, 100000, ours_edit), 300000, theirs_edit)
+        mbase, mours, mtheirs = tmp / "b.xcm", tmp / "o.xcm", tmp / "t.xcm"
+        rev = tmp / "rev.bin"
+        for content, man in ((base2, mbase), (o2, mours), (t2, mtheirs)):
+            rev.write_bytes(content)
+            r = run(cdc, "add", store, rev, man)
+            assert r.returncode == 0 and "ADD PASS" in r.stdout
+
+        merged_m = tmp / "merged.xcm"
+        r = run(exe, "merge", store, mbase, mours, mtheirs, merged_m)
+        assert r.returncode == 0 and "MERGE PASS" in r.stdout and "CONFLICT" not in r.stdout
+        mm = parse_manifest(merged_m)
+        assert mm["orig"] == len(expect2)
+        assert mm["whole"] == hashlib.sha256(expect2).digest()
+        assert manifest_bytes(mm) == expect2
+        print("PASS 3-way merge: both disjoint edits applied, whole hash honest")
+
+        r = run(exe, "merge", store, mbase, mbase, mtheirs, tmp / "m_t.xcm")
+        assert r.returncode == 0 and manifest_bytes(parse_manifest(tmp / "m_t.xcm")) == t2
+        r = run(exe, "merge", store, mbase, mours, mours, tmp / "m_same.xcm")
+        assert r.returncode == 0 and manifest_bytes(parse_manifest(tmp / "m_same.xcm")) == o2
+        print("PASS merge: one-sided change and identical both-sided change")
+
+        # Real conflict: the same region changed differently on both sides.
+        o3 = edit(base2, 100000, b"CONFLICTING-OURS-" * 25)
+        p3 = tmp / "o3.bin"
+        p3.write_bytes(o3)
+        m3 = tmp / "o3.xcm"
+        r = run(cdc, "add", store, p3, m3)
+        assert r.returncode == 0 and "ADD PASS" in r.stdout
+        conf_m = tmp / "conf.xcm"
+        r = run(exe, "merge", store, mbase, mours, m3, conf_m)
+        assert r.returncode != 0 and "MERGE CONFLICT" in r.stdout and "CONFLICT base" in r.stdout
+        assert not conf_m.exists()
+        r = run(exe, "merge", store, mbase, mours, m3, conf_m, "--prefer", "ours")
+        assert r.returncode == 0 and "MERGE PASS" in r.stdout and "resolved to ours" in r.stdout
+        assert manifest_bytes(parse_manifest(conf_m)) == o2
+        print("PASS merge conflict detected (nothing written) and --prefer ours resolves")
+
+        # The merged manifest is a first-class XCM1 revision: diff + apply.
+        mpatch = tmp / "merged.xdf"
+        r = run(exe, "diff", store, mbase, merged_m, "--patch", mpatch)
+        assert r.returncode == 0 and "DIFF PASS" in r.stdout
+        mout = tmp / "merged.out"
+        r = run(exe, "apply", store, mbase, mpatch, mout)
+        assert r.returncode == 0 and "APPLY PASS" in r.stdout
+        assert mout.read_bytes() == expect2
+        print("PASS merged manifest round-trips through diff/apply")
     print("ALL VDIFF TESTS PASS")
 
 

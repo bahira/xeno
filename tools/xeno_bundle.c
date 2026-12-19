@@ -3,8 +3,9 @@
 // One file holds N entries, each compressed with the XN27 auto-router (or
 // stored raw when compression would grow it), with its own SHA-256 of the
 // stored bytes and of the decoded bytes.  Extract reads only the selected
-// entry's payload; verify reports per entry which one is damaged.  The entry
-// table is fully validated on open (bounds, quotas, monotone non-overlapping
+// entry's payload - through file mappings (archive read-only, output
+// read-write), so the payload is never materialised in the heap; verify
+// reports per entry which one is damaged.  The entry table is fully validated on open (bounds, quotas, monotone non-overlapping
 // payloads) so hostile archives are rejected before any large allocation.
 //
 //   xeno_bundle pack   <archive> <file> [file...]
@@ -26,6 +27,14 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "../core/xeno_core.h"
 #include "../tests/sha256mini.h"
 
@@ -181,6 +190,93 @@ static uint8_t *read_region(FILE *f, uint64_t off, uint64_t len) {
     if (len && fread(buf, 1, (size_t)len, f) != (size_t)len) die("short read", NULL);
     return buf;
 }
+
+// ---- file mapping: extraction never materialises an entry in the heap ----
+typedef struct {
+#ifdef _WIN32
+    HANDLE fh, mh;
+#else
+    int fd;
+#endif
+    uint8_t *base;
+    uint64_t size;
+} FileMap;
+
+// writable=0 maps an existing file read-only (size comes from the file);
+// writable=1 creates/truncates it to `size` and maps it read-write.
+static int filemap_open(const char *path, int writable, uint64_t size, FileMap *m) {
+    m->base = NULL;
+    m->size = 0;
+#ifdef _WIN32
+    m->fh = m->mh = INVALID_HANDLE_VALUE;
+    HANDLE fh = CreateFileA(path, writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
+                            FILE_SHARE_READ, NULL, writable ? CREATE_ALWAYS : OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+    if (!writable) {
+        LARGE_INTEGER sz;
+        if (!GetFileSizeEx(fh, &sz) || (uint64_t)sz.QuadPart > (uint64_t)SIZE_MAX) {
+            CloseHandle(fh);
+            return 0;
+        }
+        size = (uint64_t)sz.QuadPart;
+    } else if (size) {
+        LARGE_INTEGER p;
+        p.QuadPart = (LONGLONG)size;
+        if (!SetFilePointerEx(fh, p, NULL, FILE_BEGIN) || !SetEndOfFile(fh)) {
+            CloseHandle(fh);
+            return 0;
+        }
+    }
+    if (size == 0) { m->fh = fh; return 1; } /* empty file: nothing to map */
+    HANDLE mh = CreateFileMappingA(fh, NULL, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, NULL);
+    if (!mh) { CloseHandle(fh); return 0; }
+    void *view = MapViewOfFile(mh, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, (SIZE_T)size);
+    if (!view) { CloseHandle(mh); CloseHandle(fh); return 0; }
+    m->fh = fh; m->mh = mh; m->base = (uint8_t *)view; m->size = size;
+    return 1;
+#else
+    m->fd = -1;
+    int fd = open(path, writable ? (O_RDWR | O_CREAT | O_TRUNC) : O_RDONLY, 0644);
+    if (fd < 0) return 0;
+    if (writable) {
+        if (size && ftruncate(fd, (off_t)size) != 0) { close(fd); return 0; }
+    } else {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) { close(fd); return 0; }
+        size = (uint64_t)st.st_size;
+    }
+    if (size) {
+        void *view = mmap(NULL, (size_t)size, writable ? (PROT_READ | PROT_WRITE) : PROT_READ,
+                         writable ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+        if (view == MAP_FAILED) { close(fd); return 0; }
+        m->base = (uint8_t *)view;
+    }
+    m->fd = fd;
+    m->size = size;
+    return 1;
+#endif
+}
+
+static void filemap_close(FileMap *m, int writable) {
+#ifdef _WIN32
+    if (m->base) {
+        if (writable) FlushViewOfFile(m->base, 0);
+        UnmapViewOfFile(m->base);
+    }
+    if (m->mh != INVALID_HANDLE_VALUE) CloseHandle(m->mh);
+    if (m->fh != INVALID_HANDLE_VALUE) CloseHandle(m->fh);
+#else
+    if (m->base) {
+        if (writable && msync(m->base, (size_t)m->size, MS_SYNC) != 0) die("msync failed", NULL);
+        munmap(m->base, (size_t)m->size);
+    }
+    if (m->fd >= 0) close(m->fd);
+#endif
+    m->base = NULL;
+    m->size = 0;
+}
+
 
 // Decode one entry from the archive; returns malloc'd raw bytes (caller frees)
 // or NULL with a printed reason. Sets *ok_raw, *ok_stored.
@@ -398,22 +494,58 @@ static int cmd_extract(int argc, char **argv) {
         unsigned long idx = strtoul(argv[3], &end, 10);
         if (end && *end == 0 && end != argv[3] && idx < n) found = (int)idx;
     }
-    if (found < 0) die("entry not found", argv[3]);
-    int oks = 0, okr = 0;
-    uint8_t *raw = load_entry(argv[2], &e[found], &oks, &okr);
-    if (!raw) {
+    if (found < 0) { free(e); die("entry not found", argv[3]); }
+    const BndEnt *ent = &e[found];
+    double t0 = now_s();
+    // Map the archive: the stored bytes are hashed and copied straight out of
+    // the page cache, never into a heap buffer of stored_size.
+    FileMap am;
+    if (!filemap_open(argv[2], 0, 0, &am)) { free(e); die("cannot map archive", argv[2]); }
+    if (ent->stored_off > am.size || ent->stored_size > am.size - ent->stored_off) {
+        filemap_close(&am, 0);
         free(e);
-        die(oks ? "decoded SHA-256 mismatch" : "stored SHA-256 mismatch", argv[3]);
+        die("entry out of archive bounds", argv[3]);
     }
-    FILE *f = fopen(argv[4], "wb");
-    if (!f) { free(raw); free(e); die("cannot create", argv[4]); }
-    if (e[found].raw_size && fwrite(raw, 1, (size_t)e[found].raw_size, f) != (size_t)e[found].raw_size) {
-        fclose(f); free(raw); free(e); die("write failed", argv[4]);
+    const uint8_t *stored = am.base + ent->stored_off;
+    uint8_t hs[32];
+    sha256_buf(stored, (size_t)ent->stored_size, hs);
+    if (memcmp(hs, ent->sha_stored, 32) != 0) {
+        filemap_close(&am, 0);
+        free(e);
+        die("stored SHA-256 mismatch", argv[3]);
     }
-    if (fclose(f) != 0) { free(raw); free(e); die("close failed", argv[4]); }
-    printf("extracted %s (%llu bytes, mode=%s) -> %s\n", e[found].name,
-           (unsigned long long)e[found].raw_size, mode_name(e[found].mode), argv[4]);
-    free(raw);
+    // Map the output too: a 1 GiB entry is decoded into the file, not the heap.
+    FileMap om;
+    if (!filemap_open(argv[4], 1, ent->raw_size, &om)) {
+        filemap_close(&am, 0);
+        free(e);
+        die("cannot create", argv[4]);
+    }
+    int ok;
+    if (ent->mode == 0) {
+        // raw entry: stored == raw, a straight copy out of the mapping
+        uint8_t hr[32];
+        sha256_buf(stored, (size_t)ent->raw_size, hr);
+        ok = memcmp(hr, ent->sha_raw, 32) == 0;
+        if (ok && ent->raw_size) memcpy(om.base, stored, (size_t)ent->raw_size);
+    } else {
+        size_t got = xeno_decompress_auto(stored, (size_t)ent->stored_size, om.base);
+        uint8_t hr[32];
+        sha256_buf(om.base, (size_t)ent->raw_size, hr);
+        ok = got == (size_t)ent->raw_size && memcmp(hr, ent->sha_raw, 32) == 0;
+    }
+    filemap_close(&am, 0);
+    filemap_close(&om, 1);
+    if (!ok) {
+        remove(argv[4]);
+        int compressed = ent->mode == 1;
+        free(e);
+        die(compressed ? "decoded SHA-256 mismatch" : "stored SHA-256 mismatch", argv[3]);
+    }
+    double t1 = now_s();
+    printf("extracted %s (%llu bytes, mode=%s) -> %s | mmap, no payload heap buffer | %.3f ms\n",
+           ent->name, (unsigned long long)ent->raw_size, mode_name(ent->mode), argv[4],
+           (t1 - t0) * 1e3);
     free(e);
     printf("EXTRACT PASS\n");
     return 0;
