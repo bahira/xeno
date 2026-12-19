@@ -4,7 +4,10 @@
  "entries": [
   {
    "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
-   "expected_range": [30.0, 35.0],
+   "expected_range": [
+    30.0,
+    35.0
+   ],
    "metric": "int8_gemv_ppl_8b",
    "output": "8b : PPL fp32  31.387 -> int8  32.231  ratio 1.027x  top-1 0.891",
    "unit": "PPL",
@@ -12,7 +15,10 @@
   },
   {
    "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
-   "expected_range": [30.0, 35.0],
+   "expected_range": [
+    30.0,
+    35.0
+   ],
    "metric": "int8_gemv_ppl_8bh",
    "output": "8bh: PPL fp32  31.387 -> int8  32.141  ratio 1.024x  top-1 0.914",
    "unit": "PPL",
@@ -20,7 +26,10 @@
   },
   {
    "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
-   "expected_range": [0.85, 0.93],
+   "expected_range": [
+    0.85,
+    0.93
+   ],
    "metric": "int8_gemv_top1_8b",
    "output": "8b : PPL fp32  31.387 -> int8  32.231  ratio 1.027x  top-1 0.891",
    "unit": "fraction",
@@ -28,11 +37,36 @@
   },
   {
    "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
-   "expected_range": [0.88, 0.95],
+   "expected_range": [
+    0.88,
+    0.95
+   ],
    "metric": "int8_gemv_top1_8bh",
    "output": "8bh: PPL fp32  31.387 -> int8  32.141  ratio 1.024x  top-1 0.914",
    "unit": "fraction",
    "value": 0.914
+  },
+  {
+   "command": "xeno r qwen05_bf16.raw (169 BF16 tensors >=4096 from Qwen2.5-0.5B-Instruct, 493,961,216 weights)",
+   "expected_range": [
+    64.0,
+    70.0
+   ],
+   "metric": "xeno_unified4k_weight_ratio_qwen05",
+   "output": "qwen05_bf16.raw : 493961216 poids BF16 -> Unified-4K 67.21% (Top7=0 v7=0 v6=120596) | memcmp=OK",
+   "unit": "%",
+   "value": 67.21
+  },
+  {
+   "command": "xeno r qwen05_bf16.raw (169 BF16 tensors >=4096 from Qwen2.5-0.5B-Instruct, 493,961,216 weights)",
+   "expected_range": [
+    1,
+    1
+   ],
+   "metric": "xeno_unified4k_weight_memcmp_ok",
+   "output": "qwen05_bf16.raw : 493961216 poids BF16 -> Unified-4K 67.21% (Top7=0 v7=0 v6=120596) | memcmp=OK",
+   "unit": "bool",
+   "value": 1
   }
  ]
 }
