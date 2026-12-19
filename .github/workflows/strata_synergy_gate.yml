@@ -1,0 +1,64 @@
+name: Strata Synergy Gate (KL FP64 + cvec + L0-L1 + ptxas)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/strata_synergy_audit.py'
+      - '.github/workflows/strata_synergy_gate.yml'
+      - 'core/cuda/**'
+
+jobs:
+  synergy-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Strata Synergy Self-Test
+        run: |
+          python3 tools/strata_synergy_audit.py --self-test --receipt strata_synergy_receipt.json
+          echo "### Strata Synergy Audit Receipt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat strata_synergy_receipt.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-synergy-receipt
+          path: strata_synergy_receipt.json
+
+  cuda-ptxas-spill-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nvcc if absent
+        run: |
+          if ! command -v nvcc >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+          fi
+          nvcc --version
+      - name: Audit core/cuda/*.cu register spills (sm_75 and sm_86)
+        run: |
+          echo "### CUDA ptxas Spill Audit (core/cuda)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| File | Arch | Exit | Spill Summary |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for f in core/cuda/*.cu; do
+            [ -f "$f" ] || continue
+            for arch in sm_75 sm_86; do
+              log="/tmp/$(basename "$f")_${arch}.log"
+              if nvcc -O3 -arch="$arch" -Xptxas=-v -c "$f" -o "/tmp/out_${arch}.o" >"$log" 2>&1; then
+                rc=0
+              else
+                rc=$?
+              fi
+              spills="$(grep -E 'bytes spill|registers|ptxas info' "$log" | tr '\n' ' ' | sed 's/|/\//g' | cut -c1-240)"
+              [ -n "$spills" ] || spills="$(tail -n 2 "$log" | tr '\n' ' ' | sed 's/|/\//g' | cut -c1-240)"
+              echo "| $f | $arch | $rc | $spills |" >> "$GITHUB_STEP_SUMMARY"
+              cat "$log"
+            done
+          done
