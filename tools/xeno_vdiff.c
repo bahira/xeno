@@ -91,7 +91,7 @@ static void write_atomic(const char *path, const uint8_t *data, size_t n) {
     if (n && fwrite(data, 1, n, f) != n) {
         fclose(f); remove(tmp); free(tmp); die("write failed", path);
     }
-    if (fclose(f) != 0) { fclose(f); remove(tmp); free(tmp); die("close failed", path); }
+    if (fclose(f) != 0) { remove(tmp); free(tmp); die("close failed", path); }
     remove(path); /* Windows rename does not replace an existing file */
     if (rename(tmp, path) != 0) { remove(tmp); free(tmp); die("rename failed", path); }
     free(tmp);
