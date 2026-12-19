@@ -98,6 +98,11 @@ jobs:
           cmp /tmp/t.trits /tmp/t.rt
           python3 -c "d=bytearray(open('/tmp/t.t3','rb').read()); d[len(d)//2]^=0x10; open('/tmp/t.bad','wb').write(d)"
           if ./xeno_t3 unpack /tmp/t.bad /tmp/t.rt2; then echo "corruption accepted"; exit 1; fi
+      - name: Ternary codec throughput (xeno_t3 vs base-243, median of 3)
+        run: |
+          gcc -O3 -c -Dmain=t3_cli_main xeno_t3.c -o /tmp/xeno_t3_bench.o
+          gcc -O3 -Wall -Wextra -Werror benchmarks/bench_t3.c /tmp/xeno_t3_bench.o -o /tmp/bench_t3
+          /tmp/bench_t3
       - name: Claims manifest (SSS-D3 - archived numbers self-describing and in range)
         run: |
           python3 tests/test_bench_regression.py
