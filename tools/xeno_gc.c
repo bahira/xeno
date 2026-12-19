@@ -6,7 +6,11 @@
 // reports (dry-run default) or deletes (--delete) chunk files that no manifest
 // references.  Entries whose names are not 64 lowercase hex chars and
 // subdirectories are never touched.  If any manifest is invalid the command
-// aborts before scanning or deleting anything.
+// aborts before scanning or deleting anything.  The directory snapshot is
+// taken serially (readdir is not thread-safe) and the stat + mark lookup runs
+// in parallel with OpenMP when built with it; the result is identical either
+// way.  There is deliberately no on-disk store index: a drifting index would
+// let gc delete live chunks, while the directory itself is always truthful.
 //
 //   xeno_gc [--delete] <store_dir> <manifest> [<manifest>...]
 //
@@ -155,33 +159,76 @@ int main(int argc, char **argv) {
     DIR *dp = opendir(store);
     if (!dp) die("cannot open store directory", store);
     struct dirent *de;
-    uint64_t n_chunks = 0, bytes_chunks = 0, n_other = 0;
-    Unref *un = NULL;
-    size_t n_un = 0, cap_un = 0;
     size_t slen = strlen(store);
+    /* readdir is not thread-safe: snapshot the names serially, then do the
+       stat + mark lookup in parallel - the scan is the only heavy work. */
+    char **names = NULL;
+    size_t n_names = 0, cap_names = 0;
     while ((de = readdir(dp)) != NULL) {
         const char *name = de->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-        char *path = xmalloc(slen + strlen(name) + 2);
-        sprintf(path, "%s/%s", store, name);
-        struct stat st;
-        if (stat(path, &st) != 0) { free(path); die("stat failed on store entry", name); }
-        if (S_ISDIR(st.st_mode)) { n_other++; free(path); continue; }
-        if (!is_hex64(name)) { n_other++; free(path); continue; }
-        n_chunks++;
-        bytes_chunks += (uint64_t)st.st_size;
-        if (!bsearch(name, refs.v, refs.n, sizeof *refs.v, cmp_hash)) {
-            if (n_un == cap_un) {
-                cap_un = cap_un ? cap_un * 2 : 32;
-                un = xrealloc(un, cap_un * sizeof *un);
-            }
-            memcpy(un[n_un].name, name, 65);
-            un[n_un].size = (uint64_t)st.st_size;
-            n_un++;
+        if (n_names == cap_names) {
+            cap_names = cap_names ? cap_names * 2 : 256;
+            names = xrealloc(names, cap_names * sizeof *names);
         }
-        free(path);
+        names[n_names] = xmalloc(strlen(name) + 1);
+        strcpy(names[n_names], name);
+        n_names++;
     }
     closedir(dp);
+    uint64_t n_chunks = 0, bytes_chunks = 0, n_other = 0;
+    Unref *un = NULL;
+    size_t n_un = 0, cap_un = 0;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        uint64_t l_chunks = 0, l_bytes = 0, l_other = 0;
+        Unref *l_un = NULL;
+        size_t l_n = 0, l_cap = 0;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 64)
+#endif
+        for (size_t i = 0; i < n_names; i++) {
+            const char *name = names[i];
+            char *path = xmalloc(slen + strlen(name) + 2);
+            sprintf(path, "%s/%s", store, name);
+            struct stat st;
+            if (stat(path, &st) != 0) { free(path); die("stat failed on store entry", name); }
+            free(path);
+            if (S_ISDIR(st.st_mode) || !is_hex64(name)) { l_other++; continue; }
+            l_chunks++;
+            l_bytes += (uint64_t)st.st_size;
+            if (!bsearch(name, refs.v, refs.n, sizeof *refs.v, cmp_hash)) {
+                if (l_n == l_cap) {
+                    l_cap = l_cap ? l_cap * 2 : 32;
+                    l_un = xrealloc(l_un, l_cap * sizeof *l_un);
+                }
+                memcpy(l_un[l_n].name, name, 65);
+                l_un[l_n].size = (uint64_t)st.st_size;
+                l_n++;
+            }
+        }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+        {
+            n_chunks += l_chunks;
+            bytes_chunks += l_bytes;
+            n_other += l_other;
+            if (l_n) {
+                while (n_un + l_n > cap_un) {
+                    cap_un = cap_un ? cap_un * 2 : 32;
+                    un = xrealloc(un, cap_un * sizeof *un);
+                }
+                memcpy(un + n_un, l_un, l_n * sizeof *l_un);
+                n_un += l_n;
+            }
+        }
+        free(l_un);
+    }
+    for (size_t i = 0; i < n_names; i++) free(names[i]);
+    free(names);
     if (n_un > 1) qsort(un, n_un, sizeof *un, cmp_unref);
     uint64_t bytes_un = 0;
     for (size_t i = 0; i < n_un; i++) bytes_un += un[i].size;
