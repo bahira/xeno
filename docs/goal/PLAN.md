@@ -41,8 +41,10 @@ the remaining time).
       false negatives, all blocks skipped for an absent needle).
 - [x] M6 - #25 done: docs/XN27-SPEC.md (container, 6 modes, range coder,
       tANS engine, limits, determinism, golden vectors, versioning).
-- [ ] M7 - Top 10 #3 + docs sync + Pages + HF ledger (Top 10 #3 written:
-      docs/TOP10-MUSTHAVES-3-2026-12-19.md; VERIFIED updated)
+- [x] M7 - Top 10 #3 written + 4 items delivered the same night (#1
+      verify-store, #2 multi-needle search, #4 stereo mid/side, #6 resumable
+      encode, #10 ratio-table gate), README/Pages updated, VERIFIED updated.
+      HF ledger sync at the end of the night.
 
 ---
 
