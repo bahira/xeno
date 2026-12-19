@@ -87,6 +87,17 @@ jobs:
           PY
           ./xeno_audio t /tmp/t1_2.wav
           ./xeno_audio t /tmp/t2_3.wav
+      - name: Ternary entropy codec (xeno_t3) build + self-test
+        run: |
+          gcc -O3 -Wall -Wextra -Werror -std=c99 xeno_t3.c -o xeno_t3
+          ./xeno_t3
+          # multi-block CLI roundtrip, then one flipped payload byte must be rejected
+          python3 -c "import random; r=random.Random(7); open('/tmp/t.trits','wb').write(bytes(r.choices((0,1,2), weights=(0.289,0.422,0.289), k=5*65536+12345)))"
+          ./xeno_t3 pack /tmp/t.trits /tmp/t.t3
+          ./xeno_t3 unpack /tmp/t.t3 /tmp/t.rt
+          cmp /tmp/t.trits /tmp/t.rt
+          python3 -c "d=bytearray(open('/tmp/t.t3','rb').read()); d[len(d)//2]^=0x10; open('/tmp/t.bad','wb').write(d)"
+          if ./xeno_t3 unpack /tmp/t.bad /tmp/t.rt2; then echo "corruption accepted"; exit 1; fi
       - name: Claims manifest (SSS-D3 - archived numbers self-describing and in range)
         run: |
           python3 tests/test_bench_regression.py
