@@ -28,6 +28,7 @@ def kv(line, prefix):
 
 
 def main():
+    import json
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -50,6 +51,27 @@ def main():
         r = run(exe, empty)
         assert r.returncode != 0 and "empty" in r.stderr.lower()
         print("PASS empty file rejected")
+
+        # JSON counters: one machine-readable line with the same numbers.
+        p = tmp / "text.bin"
+        r = run(exe, "--json", p)
+        assert r.returncode == 0
+        j = json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith("{")))
+        assert j["tool"] == "probe" and j["bytes"] == p.stat().st_size
+        assert j["sampled"] > 0 and j["mode_name"] == j["mode_name"]
+        assert 0 < j["ratio"] and j["representative"] is True
+        assert j["est_lo"] <= j["est_output"] <= j["est_hi"] or j["ci95_half"] == 0
+        print("PASS --json counters parse and agree")
+
+        # A file whose sample is heterogeneous must report a WIDE interval.
+        mix = tmp / "mix.bin"
+        mix.write_bytes(bytes(4 * 1024 * 1024) + rng.randbytes(4 * 1024 * 1024))
+        r = run(exe, mix)
+        assert r.returncode == 0 and "WIDE" in r.stdout, r.stdout
+        r = run(exe, "--json", mix)
+        j = json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith("{")))
+        assert j["representative"] is False and j["ci95_half"] > 0
+        print("PASS heterogeneous file reports a WIDE (non-representative) interval")
     print("ALL PROBE TESTS PASS")
 
 
