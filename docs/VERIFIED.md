@@ -276,6 +276,10 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 
 - bahira/xeno, workflow `attest.yml`, run 50534136636 (commit 6dc50f6) : #87 - manifeste déterministe des vecteurs golden (13 fichiers, 1431 octets LF, sha256 e6167ebe...), signé keyless par sigstore en CI avec l'OIDC GitHub (audience sigstore), vérifié dans le même run avec la policy consommateur (`ATTEST PASS`, identité `https://github.com/bahira/xeno/.github/workflows/attest.yml@refs/heads/main`, issuer `https://token.actions.githubusercontent.com`), bundle de 10558 octets committé dans `attestations/`. Re-vérifié en local sur le bundle réel : PASS avec la bonne identité, FAIL avec une identité SAN erronée ou un issuer erroné. `attestations/* -text` garde le manifeste byte-exact sous Windows (core.autocrlf le convertirait sinon).
 
+- bahira/xeno, workflow `wasm.yml`, run 50535246157 (commit 7d76b7e) : #88 - `xeno_mini` compilé en wasm32-wasi par `zig cc` (zig 0.17.1 épinglé avec sha256 dans le workflow, il fournit clang + wasm-ld + wasi-libc), exécuté sous node 24 (WASI preview1, `tests/wasi_run.js`, cwd préouvert en `.`). Les 6 cas donnent des verdicts identiques au binaire natif : XSL1 valide et feuille corrompue, XNB1 valide et payload corrompu, XSP1 valide et part manquante (`MINI PASS`/`MINI FAIL` identiques, mêmes codes de sortie). Localement (Windows, zig 0.17.1 + node 24.13.0) : mêmes 6 PASS, module wasm de 1 082 930 octets.
+
+- bahira/xeno, workflow `integrity.yml`, run 50533825569 (commit 6f22805) : #84 - vault AEAD (VLT1) vert en CI : round-trip bit-exact sur 3 chunks (2 109 497 octets), puis rejets exacts du chunk altéré, de la mauvaise KEK, de la liste de chunks réordonnée, de la clé wrappée corrompue et du manifeste shreddé, avec rien d'écrit à chaque échec.
+
 ## Verdicts
 
 | Élément | Verdict |
