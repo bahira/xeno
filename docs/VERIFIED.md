@@ -270,6 +270,8 @@ La machine de dev étant low-end, les runs qui peuvent tourner en CI y tournent,
 
 - bahira/xeno, workflow `integrity.yml`, run 50438643601 (commit 55fc867) : fuzz différentiel semé (300 cas générés par `xeno_det_driver --fuzz 300`, gcc vs clang) identique au bit près, vecteurs XN27 réels (`tests/vectors`, 12 fichiers) re-diffés, table de ratios exacte, `xeno_stream append` (append 2x bit-exact, extraction à cheval, base corrompue refusée) et reprise d'encodage. Ce gate a trouvé deux vrais défauts : une négation UB dans la normalisation du range coder (`-(int32_t)low`, corrigée en `0u - low`, vecteurs golden inchangés) et une lecture d'octets non initialisés dans le générateur du fuzz lui-même (corrigée ; c'était la cause de la divergence gcc/clang observée à la seed 137).
 
+- 2026-12-19 (local, un seul shard) : `xnt.py pack --shards 1 --verify` sur `mistralai/Mistral-Multimodal-Embed-1B` (famille Mistral sortie en décembre 2026, shard de 2.31 GiB, 418 tenseurs BF16+F32) : `2,483,290,508 → 1,805,266,633` octets (`72.70 %`), 418/418 tenseurs re-lus et SHA-256 OK. Le packer générique fonctionne sur une nouvelle famille sans modification ; le ratio est plus haut que Qwen4 (`66.32 %`) car les tenseurs non-BF16 (`F32`) sont stockés bruts et la distribution des tenseurs diffère.
+
 ## Verdicts
 
 | Élément | Verdict |
