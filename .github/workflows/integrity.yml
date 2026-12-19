@@ -17,6 +17,7 @@ on:
       - 'tests/xeno_dec_hostile_test.c'
       - 'tests/xeno_det_driver.c'
       - 'tests/xeno_golden_vectors.json'
+      - 'tests/vectors/**'
       - 'tests/sha256mini.h'
       - 'core/xeno_core.h'
       - '.github/workflows/integrity.yml'
