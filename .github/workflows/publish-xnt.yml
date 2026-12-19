@@ -44,7 +44,7 @@ jobs:
           import os
           from huggingface_hub import snapshot_download
           p = snapshot_download(os.environ["MODEL"], local_dir=os.environ["WORK"],
-                                allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
+                                allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.py", "LICENSE*"])
           print("downloaded to", p)
           PY
         env:
@@ -87,6 +87,71 @@ jobs:
           if [ "$PUBLISH" = "true" ]; then args="$args --publish --repo-id $REPO_ID --cleanup"; fi
           python xnt.py pack --work "$WORK" --index "$WORK/model.safetensors.index.json" \
             --repo "$MODEL" --shards "$SHARDS" $args
+      - name: Model card + config files (publish only)
+        if: ${{ inputs.publish }}
+        env:
+          MODEL: ${{ inputs.model }}
+          REPO_ID: ${{ inputs.repo_id }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          WORK: ${{ runner.temp }}/xnt
+        run: |
+          set -euo pipefail
+          cat > "$WORK/README.md" <<'CARD'
+          ---
+          license: apache-2.0
+          base_model: @@MODEL@@
+          tags:
+          - xeno
+          - lossless-compression
+          - bf16
+          ---
+
+          # XENO lossless `.xnt` weights of @@MODEL@@
+
+          This repository holds the **lossless XENO `.xnt`** container of
+          [`@@MODEL@@`](https://huggingface.co/@@MODEL@@) (`model.safetensors.xnt`),
+          packed tensor by tensor with the BF16 codec from
+          [bahira/xeno](https://github.com/bahira/xeno). Every tensor is re-read and
+          checked against its SHA-256 after packing (`xnt.py pack --verify`).
+
+          - BF16 tensors are compressed losslessly (`memcmp == 0` after decode).
+          - Other dtypes (F32, ...) are stored raw, so their ratio is 100%.
+          - The `.xnt` header is self-describing: per-tensor name, dtype, shape, method, lengths.
+
+          ## Load it
+
+          Stream tensors with zero disk unpacking (`iter_xnt_tensors`, optional `verify=True`),
+          or rebuild the original safetensors:
+
+          ```sh
+          python xnt.py unpack --shards 1
+          ```
+
+          The config, tokenizer and modeling files of the base model are included here so the
+          repository is self-sufficient.
+
+          ## Verify
+
+          Bit-exactness and storage ratios are recorded with their CI runs in
+          [docs/VERIFIED.md](https://github.com/bahira/xeno/blob/main/docs/VERIFIED.md).
+
+          ## License
+
+          The base model is Apache-2.0. This derivative redistribution keeps the base model's
+          LICENSE file and attribution.
+          CARD
+          python - <<'PY'
+          import os, pathlib
+          card = pathlib.Path(os.environ["WORK"]) / "README.md"
+          card.write_text(card.read_text().replace("@@MODEL@@", os.environ["MODEL"]))
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(folder_path=os.environ["WORK"], repo_id=os.environ["REPO_ID"],
+                            repo_type="model",
+                            ignore_patterns=["*.safetensors", "*.xnt", "model.safetensors.index.json"])
+          print("card + companion files uploaded to", os.environ["REPO_ID"])
+          PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: xnt-model
