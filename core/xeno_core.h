@@ -460,11 +460,15 @@ static inline size_t xeno_decompress_auto(const uint8_t *in, size_t clen, uint8_
     if(on>(uint64_t)((SIZE_MAX-65536)/6)) return 0;
     if(mb==0 && on>pln) return 0;
     if((mb==2||mb==5) && (on&3)) return 0;
-    // The 6x workspace is only needed by the modes that take it (2, 3, 5);
-    // modes 1 and 4 decode straight into `out` and must not pay for it.
+    // The workspace is only needed by the modes that take it, and each one
+    // needs exactly its lane buffers: modes 2/5 keep 4 lanes of n/4 bytes
+    // (~on), mode 3 keeps 6 channel/residual planes of ~on/3 pixels (~2*on).
     uint8_t *wk = NULL;
-    if (mb == 2 || mb == 3 || mb == 5) {
-        wk = malloc((size_t)on * 6 + 65536);
+    if (mb == 2 || mb == 5) {
+        wk = malloc((size_t)on + 65536);
+        if (!wk) return 0;
+    } else if (mb == 3) {
+        wk = malloc((size_t)on * 2 + 65536);
         if (!wk) return 0;
     }
     int ok = 1;

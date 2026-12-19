@@ -6,6 +6,7 @@ entry to show damage localization (other entries still extract), and feeds
 hostile headers (huge counts, oversized claims, out-of-bounds offsets,
 overlaps, truncation) that must be rejected cleanly.
 """
+import math
 import random
 import struct
 import subprocess
@@ -67,6 +68,16 @@ def main():
         extra = sub / "extra.dat"
         extra.write_bytes(bytes((i * 11 + 3) & 0xFF for i in range(9000)))
         files["extra.dat"] = extra
+        # Deterministic int32 and float32 shapes exercise the lane modes (2/5)
+        # whose decoder workspace is sized separately.
+        i32 = tmp / "activations.i32"
+        i32.write_bytes(b"".join(struct.pack("<i", int(50 * math.sin(i / 50.0)) + rng.randrange(3))
+                                 for i in range(120000)))
+        files["activations.i32"] = i32
+        f32 = tmp / "activations.f32"
+        f32.write_bytes(b"".join(struct.pack("<f", math.sin(i / 37.0) * 100)
+                                 for i in range(120000)))
+        files["activations.f32"] = f32
         paths = [str(p) for p in files.values()]
         archive = tmp / "bundle.xnb"
 
@@ -96,7 +107,7 @@ def main():
         out_idx = tmp / "x_by_index.bin"
         r = run(exe, "extract", archive, "1", out_idx)
         assert r.returncode == 0 and out_idx.read_bytes() == files["weights.bf16"].read_bytes()
-        print("PASS pack/list/verify/extract bit-exact for all 5 entries (name and index lookup)")
+        print("PASS pack/list/verify/extract bit-exact for all entries (name and index lookup)")
 
         # Corrupt one payload byte of weights.bf16: verify must localize it;
         # the damaged entry fails to extract, the others still extract.
@@ -109,7 +120,7 @@ def main():
         r = run(exe, "verify", bad_arch)
         assert r.returncode != 0 and "VERIFY FAIL" in r.stdout
         lines = [ln for ln in r.stdout.splitlines() if ln.startswith("entry ")]
-        assert len(lines) == 5
+        assert len(lines) == len(files), (len(lines), len(files))
         for ln in lines:
             if "weights.bf16" in ln:
                 assert "DAMAGED" in ln, ln
