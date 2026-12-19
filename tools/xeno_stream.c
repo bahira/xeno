@@ -12,6 +12,7 @@
 //       a crashed encode resumable without recompressing finished blocks
 //   xeno_stream decode <in> <out>
 //   xeno_stream extract <in> <out> <offset> <length>
+//   xeno_stream append <in.xbs> <data> <out.xbs>  (no recompression of old blocks)
 //   xeno_stream search <in> <needle> [--count] [--sketch <idx>] [--json]
 //   xeno_stream search <in> --needles <file> [--json]  (Aho-Corasick, 1 pass)
 //   xeno_stream sketch <in> <index.skt>          (bottom-k per-block index)
@@ -698,6 +699,158 @@ static BottomK *load_sketch(const char *path, const XbsHdr *h) {
     return sk;
 }
 
+// Extend an XBS1 stream with more data without recompressing the existing
+// blocks: every existing block is re-verified, the whole-file SHA state is
+// rebuilt by one decode pass, and a partially filled last block is
+// recompressed together with the new bytes.
+static int cmd_append(int argc, char **argv) {
+    if (argc != 5) die("usage: xeno_stream append <in.xbs> <data> <out.xbs>", NULL);
+    const char *inp = argv[2], *datap = argv[3], *outp = argv[4];
+    if (!strcmp(inp, outp)) die("in and out must differ", NULL);
+    FILE *fi = fopen(inp, "rb");
+    if (!fi) die("cannot open input", inp);
+    uint64_t fsz = file_size(fi);
+    if (fsz < XBS_HDR) { fclose(fi); die("file too short", inp); }
+    XbsHdr h;
+    read_header_file(fi, fsz, &h);
+    if (h.index_bytes != (uint64_t)h.n_blocks * XBS_ENT) { fclose(fi); die("index size mismatch", NULL); }
+    FILE *fd = fopen(datap, "rb");
+    if (!fd) { fclose(fi); die("cannot open data", datap); }
+    uint64_t dsz = file_size(fd);
+    uint64_t orig2 = h.orig_size + dsz;
+    if (orig2 < h.orig_size) { fclose(fi); fclose(fd); die("size overflow", NULL); }
+    uint64_t nb264 = orig2 == 0 ? 0 : (orig2 + h.block_size - 1) / h.block_size;
+    if (nb264 > XBS_MAX_BLOCKS) { fclose(fi); fclose(fd); die("too many blocks (max 262144)", NULL); }
+    uint32_t nb2 = (uint32_t)nb264, bs = h.block_size;
+    XbsEnt *ents = calloc(nb2 ? nb2 : 1, sizeof *ents);
+    uint8_t *stored = xmalloc((size_t)bs * 2 + XBS_MAX_STORED_EXTRA);
+    uint8_t *raw = xmalloc(bs);
+    uint8_t *raw2 = xmalloc(bs);
+    uint8_t *comp = xmalloc((size_t)bs * 2 + XBS_MAX_STORED_EXTRA);
+    if (!ents) die("out of memory", NULL);
+    char *tmp = tmp_name(outp);
+    remove(tmp);
+    FILE *fo = fopen(tmp, "w+b");
+    if (!fo) { fclose(fi); fclose(fd); die("cannot create temp output", outp); }
+    uint8_t zero[XBS_HDR];
+    memset(zero, 0, sizeof zero);
+    write_exact(fo, zero, XBS_HDR);
+    sha256_ctx whole;
+    sha256_init(&whole);
+    uint64_t off = XBS_HDR;
+    uint32_t nfull = h.n_blocks, rem = 0;
+    if (h.n_blocks && (h.orig_size % bs)) {
+        nfull = h.n_blocks - 1;
+        rem = (uint32_t)(h.orig_size % bs);
+    }
+    // 1) copy every complete existing block after re-verifying it.
+    for (uint32_t i = 0; i < nfull; i++) {
+        uint8_t eb[XBS_ENT];
+        seek64(fi, h.index_off + (uint64_t)i * XBS_ENT);
+        read_exact(fi, eb, XBS_ENT);
+        XbsEnt e;
+        parse_entry(eb, &e);
+        uint32_t got = 0, rl = 0;
+        load_stored_block(fi, &h, fsz, &e, expected_raw_len(&h, i), stored, &got);
+        decode_block(&e, stored, got, raw, &rl);
+        sha256_update(&whole, raw, rl);
+        write_exact(fo, stored, got);
+        memcpy(&ents[i], &e, sizeof e);
+        off += got;
+    }
+    // 2) rebuild a partially filled last block with the head of the new data.
+    uint64_t used = 0;
+    if (rem) {
+        uint8_t eb[XBS_ENT];
+        seek64(fi, h.index_off + (uint64_t)(h.n_blocks - 1) * XBS_ENT);
+        read_exact(fi, eb, XBS_ENT);
+        XbsEnt e;
+        parse_entry(eb, &e);
+        uint32_t got = 0, rl = 0;
+        load_stored_block(fi, &h, fsz, &e, rem, stored, &got);
+        decode_block(&e, stored, got, raw, &rl);
+        sha256_update(&whole, raw, rl);
+        uint32_t need = bs - rem;
+        if (need > dsz) need = (uint32_t)dsz;
+        read_exact(fd, raw2, need);
+        memcpy(raw + rem, raw2, need);
+        uint32_t bn = rem + need;
+        uint8_t mode = 0;
+        size_t sl = xeno_compress_auto(raw, bn, comp, &mode);
+        if (sl == 0 || sl > (size_t)bn * 2 + XBS_MAX_STORED_EXTRA)
+            die("encoder produced invalid block size", NULL);
+        XbsEnt *ne = &ents[h.n_blocks - 1];
+        ne->stored_off = off;
+        ne->stored_len = (uint32_t)sl;
+        ne->raw_len = bn;
+        sha_buf(comp, sl, ne->sha_stored);
+        sha_buf(raw, bn, ne->sha_raw);
+        sha256_update(&whole, raw2, need);
+        write_exact(fo, comp, sl);
+        off += sl;
+        used = need;
+    }
+    // 3) compress the rest of the new data.
+    uint32_t i2 = h.n_blocks;
+    while (used < dsz) {
+        size_t bn = dsz - used < bs ? (size_t)(dsz - used) : bs;
+        read_exact(fd, raw, bn);
+        sha256_update(&whole, raw, bn);
+        uint8_t mode = 0;
+        size_t sl = xeno_compress_auto(raw, bn, comp, &mode);
+        if (sl == 0 || sl > bn * 2 + XBS_MAX_STORED_EXTRA || i2 >= nb2)
+            die("encoder produced invalid block size", NULL);
+        XbsEnt *ne = &ents[i2++];
+        ne->stored_off = off;
+        ne->stored_len = (uint32_t)sl;
+        ne->raw_len = (uint32_t)bn;
+        sha_buf(comp, sl, ne->sha_stored);
+        sha_buf(raw, bn, ne->sha_raw);
+        write_exact(fo, comp, sl);
+        off += sl;
+        used += bn;
+    }
+    if (i2 != nb2) die("internal block count mismatch", NULL);
+    uint64_t index_off = off;
+    uint8_t eb[XBS_ENT];
+    for (uint32_t i = 0; i < nb2; i++) {
+        entry_bytes(&ents[i], eb);
+        write_exact(fo, eb, XBS_ENT);
+    }
+    uint64_t index_bytes = (uint64_t)nb2 * XBS_ENT;
+    uint8_t sha_orig[32];
+    sha256_final(&whole, sha_orig);
+    uint8_t hdr[XBS_HDR];
+    memset(hdr, 0, sizeof hdr);
+    memcpy(hdr, "XBS1", 4);
+    put_u32(hdr + 4, 1);
+    put_u32(hdr + 12, bs);
+    put_u32(hdr + 16, nb2);
+    put_u64(hdr + 24, orig2);
+    put_u64(hdr + 32, index_off);
+    put_u64(hdr + 40, index_bytes);
+    memcpy(hdr + 48, sha_orig, 32);
+    seek64(fo, 0);
+    write_exact(fo, hdr, XBS_HDR);
+    if (fclose(fo) != 0) die("close failed", NULL);
+    fclose(fd);
+    fclose(fi);
+    remove(outp);
+    if (rename(tmp, outp) != 0) {
+        remove(tmp);
+        free(tmp); free(ents); free(stored); free(raw); free(raw2); free(comp);
+        die("rename failed", outp);
+    }
+    char hex[65];
+    sha256_hex(sha_orig, hex);
+    printf("appended %llu bytes: %u -> %u blocks, %llu -> %llu bytes | sha256 %s\n",
+           (unsigned long long)dsz, h.n_blocks, nb2,
+           (unsigned long long)(fsz), (unsigned long long)(off + index_bytes), hex);
+    printf("APPEND PASS\n");
+    free(tmp); free(ents); free(stored); free(raw); free(raw2); free(comp);
+    return 0;
+}
+
 // --- Multi-needle search (Aho-Corasick, compact edges) ---------------------
 // One pass over the stream for up to AC_MAX_PAT needles, bounded memory: a
 // trie with fail links, edges in linked lists (a full 256-way table per node
@@ -1067,12 +1220,13 @@ static int cmd_info(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_stream encode|decode|extract|search|sketch|info ...\n");
+        fprintf(stderr, "usage: xeno_stream encode|decode|extract|append|search|sketch|info ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "encode")) return cmd_encode(argc, argv);
     if (!strcmp(argv[1], "decode")) return cmd_decode(argc, argv);
     if (!strcmp(argv[1], "extract")) return cmd_extract(argc, argv);
+    if (!strcmp(argv[1], "append")) return cmd_append(argc, argv);
     if (!strcmp(argv[1], "search")) return cmd_search(argc, argv);
     if (!strcmp(argv[1], "sketch")) return cmd_sketch(argc, argv);
     if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);

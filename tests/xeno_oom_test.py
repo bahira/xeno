@@ -68,6 +68,7 @@ def make_workload(name: str, tmp: Path, exe: Path):
                 ["sketch", tmp / "s.xbs", tmp / "s.skt"],
                 ["search", tmp / "s.xbs", "AAAA", "--sketch", tmp / "s.skt"],
                 ["search", tmp / "s.xbs", "--needles", nd],
+                ["append", tmp / "s.xbs", blob, tmp / "s2.xbs"],
                 ["extract", tmp / "s.xbs", tmp / "part", 1000, 4000],
                 ["decode", tmp / "s.xbs", tmp / "full"],
                 ["info", tmp / "s.xbs"]]

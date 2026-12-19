@@ -257,6 +257,34 @@ def main():
         assert r.returncode != 0 and "does not match the input" in r.stderr, (r.returncode, r.stdout, r.stderr)
         print("PASS resume: corrupted payload and changed input both refused")
 
+        # Append: extend the stream without recompressing the existing blocks.
+        extra = b"MARKER-APPENDED-77" + rng.randbytes(123456)
+        ep = tmp / "extra.bin"
+        ep.write_bytes(extra)
+        base = tmp / "app_base.xbs"
+        assert run(exe, "encode", src, base, 65536).returncode == 0
+        app = tmp / "appended.xbs"
+        r = run(exe, "append", base, ep, app)
+        assert r.returncode == 0 and "APPEND PASS" in r.stdout
+        assert run(exe, "append", app, ep, tmp / "appended2.xbs").returncode == 0
+        aout = tmp / "appended2.out"
+        assert run(exe, "decode", tmp / "appended2.xbs", aout).returncode == 0
+        assert aout.read_bytes() == original + extra + extra
+        r = run(exe, "search", app, "MARKER-APPENDED-77")
+        assert f"first match at offset {len(original)}" in r.stdout, r.stdout
+        r = run(exe, "extract", app, tmp / "app_cross.bin", len(original) - 100, 300)
+        assert r.returncode == 0
+        assert (tmp / "app_cross.bin").read_bytes() == (original + extra)[len(original) - 100:len(original) + 200]
+        badbase = tmp / "app_bad.xbs"
+        bb = bytearray(base.read_bytes())
+        bhdr, bents = parse_xbs(bytes(bb))
+        bb[bents[1]["off"] + 3] ^= 0x01
+        badbase.write_bytes(bytes(bb))
+        r = run(exe, "append", badbase, ep, tmp / "app_bad_out.xbs")
+        assert r.returncode != 0 and not (tmp / "app_bad_out.xbs").exists()
+        assert run(exe, "append", base, ep, base).returncode != 0
+        print("PASS append: 2x append bit-exact, cross-boundary extract, corrupted base refused")
+
         # Empty file roundtrip.
         empty = tmp / "empty.bin"
         empty.write_bytes(b"")
