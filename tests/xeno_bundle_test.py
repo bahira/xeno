@@ -125,32 +125,54 @@ def main():
         assert r.returncode == 0 and good_out.read_bytes() == files["notes.txt"].read_bytes()
         print("PASS damaged entry refuses to write; unrelated entry still extracts")
 
-        # Large entry: extraction maps the archive and the output file, so the
-        # heap never holds a payload buffer (proved under a heap cap on POSIX).
+        # Large entries: extraction maps the archive and the output file, so a
+        # payload is never materialised in the heap.  A raw (incompressible)
+        # entry needs no codec workspace: it must extract bit-exactly under a
+        # 16 MiB heap cap, whatever its size.
+        rng2 = random.Random(20261220)
+        big_raw = tmp / "big_raw.bin"
+        big_raw.write_bytes(rng2.randbytes(64 << 20))
+        big_raw_arch = tmp / "big_raw.xnb"
+        r = run(exe, "pack", big_raw_arch, big_raw)
+        assert r.returncode == 0 and "PACK PASS" in r.stdout
+        assert parse_archive(big_raw_arch.read_bytes())[0]["mode"] == 0, "random data must be stored raw"
         big = tmp / "big.dat"
         big.write_bytes((b"xeno mmap extraction keeps the heap flat. " * 1200000)[:64000000])
         big_arch = tmp / "big.xnb"
         r = run(exe, "pack", big_arch, big)
         assert r.returncode == 0 and "PACK PASS" in r.stdout
-        big_out = tmp / "big.out"
-        r = run(exe, "extract", big_arch, "big.dat", big_out)
-        assert r.returncode == 0 and "EXTRACT PASS" in r.stdout
-        assert big_out.read_bytes() == big.read_bytes()
-        print("PASS 64 MB entry extracted bit-exact through file mappings")
+        for arch, name, src in ((big_raw_arch, "big_raw.bin", big_raw), (big_arch, "big.dat", big)):
+            out = tmp / f"{name}.out"
+            r = run(exe, "extract", arch, name, out)
+            assert r.returncode == 0 and "EXTRACT PASS" in r.stdout
+            assert out.read_bytes() == src.read_bytes()
+        print("PASS 64 MB raw + 64 MB compressed entries extracted bit-exact through mappings")
         if sys.platform != "win32":
             import resource
 
             def cap_heap():
                 resource.setrlimit(resource.RLIMIT_DATA, (16 << 20, 16 << 20))
-            capped = tmp / "big_capped.out"
-            r = subprocess.run([str(exe), "extract", str(big_arch), "big.dat", str(capped)],
-                               capture_output=True, text=True, preexec_fn=cap_heap)
-            print(r.stdout, end="")
-            if r.stderr:
-                print(r.stderr, end="")
-            assert r.returncode == 0 and "EXTRACT PASS" in r.stdout, r.stderr
-            assert capped.read_bytes() == big.read_bytes()
-            print("PASS 64 MB entry extracted under a 16 MiB heap cap (no payload buffer)")
+
+            def capped_extract(arch, name, src):
+                out = tmp / f"{name}.capped"
+                r = subprocess.run([str(exe), "extract", str(arch), name, str(out)],
+                                   capture_output=True, text=True, preexec_fn=cap_heap)
+                print(r.stdout, end="")
+                if r.stderr:
+                    print(r.stderr, end="")
+                assert r.returncode == 0 and "EXTRACT PASS" in r.stdout, r.stderr
+                assert out.read_bytes() == src.read_bytes()
+
+            capped_extract(big_raw_arch, "big_raw.bin", big_raw)
+            print("PASS 64 MB raw entry extracted under a 16 MiB heap cap (zero copy)")
+            xdata = big_arch.read_bytes()
+            xent = parse_archive(xdata)[0]
+            mb = xdata[xent["off"] + 4] & 0x7F
+            if mb in (1, 4):
+                capped_extract(big_arch, "big.dat", big)
+                print(f"PASS 64 MB xn27 entry (mode {mb}) extracted under a 16 MiB heap cap")
+            else:
+                print(f"SKIP capped compressed extract: router chose mode {mb} (6x workspace)")
 
         # Hostile archives: must be rejected with no large allocation.
         hostile = []

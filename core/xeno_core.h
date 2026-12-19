@@ -460,9 +460,14 @@ static inline size_t xeno_decompress_auto(const uint8_t *in, size_t clen, uint8_
     if(on>(uint64_t)((SIZE_MAX-65536)/6)) return 0;
     if(mb==0 && on>pln) return 0;
     if((mb==2||mb==5) && (on&3)) return 0;
-    uint8_t *wk=malloc((size_t)on*6+65536);
-    if(!wk) return 0;
-    int ok=1;
+    // The 6x workspace is only needed by the modes that take it (2, 3, 5);
+    // modes 1 and 4 decode straight into `out` and must not pay for it.
+    uint8_t *wk = NULL;
+    if (mb == 2 || mb == 3 || mb == 5) {
+        wk = malloc((size_t)on * 6 + 65536);
+        if (!wk) return 0;
+    }
+    int ok = 1;
     if(mb==0) memcpy(out,pl,on); else if(mb==1) xeno_dec_m1(pl,pln,on,out); else if(mb==2) ok=xeno_dec_m2_b(pl,pln,on/4,(int32_t*)out,wk);
     else if(mb==3) ok=xeno_dec_m3_b(pl,pln,(size_t)on,out,wk); else if(mb==4) ok=xeno_dec_m4_b(pl,pln,(size_t)on,out); else ok=xeno_dec_m5_b(pl,pln,on/4,(float*)out,wk);
     free(wk); return ok?(size_t)on:0;
