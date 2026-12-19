@@ -1,0 +1,38 @@
+{
+ "date": "2026-12-19",
+ "machine": "local low-end box (saturated) - deterministic claims only; throughput is never claimed from this machine",
+ "entries": [
+  {
+   "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
+   "expected_range": [30.0, 35.0],
+   "metric": "int8_gemv_ppl_8b",
+   "output": "8b : PPL fp32  31.387 -> int8  32.231  ratio 1.027x  top-1 0.891",
+   "unit": "PPL",
+   "value": 32.231
+  },
+  {
+   "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
+   "expected_range": [30.0, 35.0],
+   "metric": "int8_gemv_ppl_8bh",
+   "output": "8bh: PPL fp32  31.387 -> int8  32.141  ratio 1.024x  top-1 0.914",
+   "unit": "PPL",
+   "value": 32.141
+  },
+  {
+   "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
+   "expected_range": [0.85, 0.93],
+   "metric": "int8_gemv_top1_8b",
+   "output": "8b : PPL fp32  31.387 -> int8  32.231  ratio 1.027x  top-1 0.891",
+   "unit": "fraction",
+   "value": 0.891
+  },
+  {
+   "command": "python benchmarks/bench_int8_ppl.py 8b 8bh",
+   "expected_range": [0.88, 0.95],
+   "metric": "int8_gemv_top1_8bh",
+   "output": "8bh: PPL fp32  31.387 -> int8  32.141  ratio 1.024x  top-1 0.914",
+   "unit": "fraction",
+   "value": 0.914
+  }
+ ]
+}
