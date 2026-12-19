@@ -10,6 +10,7 @@
 //   xeno_log append <log> <file>          (creates the log if missing)
 //   xeno_log verify <log> [head_hex|anchor_file]  (trusted anchor)
 //   xeno_log anchor <log> <anchor_file>   (publishable head anchor, XLA1)
+//   xeno_log repair <log> [--apply]      (drop an uncommitted/corrupt tail)
 //   xeno_log get    <log> <index> <out>
 //   xeno_log info   <log>
 //
@@ -27,6 +28,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include "../tests/sha256mini.h"
 
 #define XLG_HDR 68
@@ -195,10 +201,13 @@ static int cmd_append(int argc, char **argv) {
     return 0;
 }
 
-// Walk and verify every committed entry; returns the final head.
-static void walk(FILE *f, const LogHdr *h, uint8_t final_head[32], int *bad, int verbose) {
+// Walk and verify every committed entry; returns the final head and the last
+// valid prefix (n_good entries ending at pos_good).  The header is NOT checked
+// here: callers compare the prefix against it (verify) or rebuild it (repair).
+static void walk(FILE *f, const LogHdr *h, uint8_t final_head[32], int *bad,
+                 int verbose, uint64_t *n_good, uint64_t *pos_good) {
     uint8_t prev[32] = {0};
-    uint64_t pos = XLG_HDR;
+    uint64_t pos = XLG_HDR, good = 0, good_pos = XLG_HDR;
     *bad = 0;
     uint8_t *buf = xmalloc(1u << 20);
     for (uint64_t i = 0; i < h->n; i++) {
@@ -231,13 +240,13 @@ static void walk(FILE *f, const LogHdr *h, uint8_t final_head[32], int *bad, int
         }
         memcpy(prev, chk, 32);
         pos += XLG_REC + len;
+        good++;
+        good_pos = pos;
     }
     free(buf);
     memcpy(final_head, prev, 32);
-    if (!*bad && (pos != h->data_off || memcmp(prev, h->head, 32) != 0)) {
-        if (verbose) printf("header does not match the entry chain\n");
-        *bad = 1;
-    }
+    *n_good = good;
+    *pos_good = good_pos;
 }
 
 static int cmd_anchor(int argc, char **argv) {
@@ -265,6 +274,69 @@ static int cmd_anchor(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_repair(int argc, char **argv) {
+    int apply = 0;
+    if (argc == 4 && !strcmp(argv[3], "--apply")) apply = 1;
+    else if (argc != 3) die("usage: xeno_log repair <log> [--apply]", NULL);
+    FILE *f = fopen(argv[2], "r+b");
+    if (!f) die("cannot open log", argv[2]);
+    uint64_t fsz = file_size(f);
+    if (fsz < XLG_HDR) { fclose(f); die("file too short", argv[2]); }
+    uint8_t hb[XLG_HDR];
+    seek64(f, 0);
+    if (fread(hb, 1, XLG_HDR, f) != XLG_HDR) { fclose(f); die("short header", argv[2]); }
+    if (memcmp(hb, "XLG1", 4) != 0 || get_u32(hb + 4) != 1) { fclose(f); die("not an XLG1 log", argv[2]); }
+    LogHdr h;
+    h.n = get_u64(hb + 12);
+    h.data_off = get_u64(hb + 20);
+    memcpy(h.head, hb + 28, 32);
+    // Walk the whole file, not just what the (possibly torn) header claims:
+    // an entry is valid only if its payload SHA and the chain both match.
+    LogHdr wh = { UINT64_MAX, fsz, {0} };
+    uint8_t head[32];
+    int bad;
+    uint64_t ng = 0, pg = XLG_HDR;
+    walk(f, &wh, head, &bad, 1, &ng, &pg);
+    int hdr_ok = pg == h.data_off && memcmp(head, h.head, 32) == 0;
+    char hex[65];
+    sha256_hex(head, hex);
+    if (hdr_ok && fsz == pg) {
+        fclose(f);
+        printf("repair: log is consistent (%llu entries, head %s); nothing to do\n",
+               (unsigned long long)ng, hex);
+        printf("REPAIR PASS\n");
+        return 0;
+    }
+    if (ng == 0 && h.n > 0) {
+        fclose(f);
+        die("no valid entry prefix - refusing to erase the log (inspect it by hand)", argv[2]);
+    }
+    printf("repair: keep %llu entr%s (through byte %llu), drop %llu byte(s)%s\n",
+           (unsigned long long)ng, ng == 1 ? "y" : "ies", (unsigned long long)pg,
+           (unsigned long long)(fsz > pg ? fsz - pg : 0),
+           hdr_ok ? "" : ", header commit is stale");
+    if (!apply) {
+        fclose(f);
+        printf("repair: dry run, pass --apply to rewrite\n");
+        printf("REPAIR PASS\n");
+        return 0;
+    }
+    // Truncate first, then commit the rebuilt header: a crash in between leaves
+    // a header pointing past EOF, which verify still rejects (fail loud).
+#ifdef _WIN32
+    if (_chsize_s(_fileno(f), (long long)pg) != 0) { fclose(f); die("truncate failed", argv[2]); }
+#else
+    if (ftruncate(fileno(f), (off_t)pg) != 0) { fclose(f); die("truncate failed", argv[2]); }
+#endif
+    write_commit(f, ng, pg, head);
+    if (fflush(f) != 0) { fclose(f); die("flush failed", argv[2]); }
+    if (fclose(f) != 0) die("close failed", argv[2]);
+    printf("repair: %llu entries kept, head %s | verify against the anchor next\n",
+           (unsigned long long)ng, hex);
+    printf("REPAIR PASS\n");
+    return 0;
+}
+
 static int cmd_verify(int argc, char **argv) {
     if (argc != 3 && argc != 4) die("usage: xeno_log verify <log> [head_hex]", NULL);
     FILE *f = fopen(argv[2], "rb");
@@ -274,7 +346,12 @@ static int cmd_verify(int argc, char **argv) {
     double t0 = now_s();
     uint8_t head[32];
     int bad;
-    walk(f, &h, head, &bad, 1);
+    uint64_t ng = 0, pg = XLG_HDR;
+    walk(f, &h, head, &bad, 1, &ng, &pg);
+    if (!bad && (pg != h.data_off || memcmp(head, h.head, 32) != 0)) {
+        printf("header does not match the entry chain\n");
+        bad = 1;
+    }
     uint64_t fsz = file_size(f);
     fclose(f);
     if (!bad && argc == 4) {
@@ -365,12 +442,13 @@ static int cmd_info(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_log append|verify|anchor|get|info ...\n");
+        fprintf(stderr, "usage: xeno_log append|verify|anchor|repair|get|info ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "append")) return cmd_append(argc, argv);
     if (!strcmp(argv[1], "verify")) return cmd_verify(argc, argv);
     if (!strcmp(argv[1], "anchor")) return cmd_anchor(argc, argv);
+    if (!strcmp(argv[1], "repair")) return cmd_repair(argc, argv);
     if (!strcmp(argv[1], "get")) return cmd_get(argc, argv);
     if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);
     if (argc == 3) { /* xeno_log <log>: convenience, same as verify */

@@ -72,6 +72,50 @@ def main():
         assert run(exe, "verify", log, bad_anchor).returncode != 0
         print("PASS anchor file roundtrip, corrupted/truncated anchors rejected")
 
+        # repair: a crash tail (uncommitted garbage) is dropped, head unchanged.
+        crash = tmp / "crash.xlg"
+        crash.write_bytes(log.read_bytes() + b"\xde\xad" * 40)
+        r = run(exe, "repair", crash)
+        assert r.returncode == 0 and "dry run" in r.stdout
+        assert crash.stat().st_size == log.stat().st_size + 80
+        r = run(exe, "repair", crash, "--apply")
+        assert r.returncode == 0 and "REPAIR PASS" in r.stdout
+        r = run(exe, "verify", crash, anchor)
+        assert r.returncode == 0
+        print("PASS repair: crash tail dropped, anchor still matches")
+
+        # repair: torn header commit is rebuilt from the entry chain.
+        torn = tmp / "torn.xlg"
+        tb = bytearray(log.read_bytes())
+        tb[12:60] = b"\x00" * 48
+        torn.write_bytes(bytes(tb))
+        assert run(exe, "verify", torn).returncode != 0
+        r = run(exe, "repair", torn, "--apply")
+        assert r.returncode == 0 and "REPAIR PASS" in r.stdout
+        r = run(exe, "verify", torn, anchor)
+        assert r.returncode == 0
+        print("PASS repair: torn header commit rebuilt, anchor matches")
+
+        # repair: a corrupt entry keeps only the valid prefix; the anchor
+        # proves what was lost.
+        cut = tmp / "cut.xlg"
+        cb = bytearray(log.read_bytes())
+        off = 68
+        for _ in range(10):
+            off += 72 + struct.unpack_from("<I", cb, off)[0]
+        cb[off + 72] ^= 0xFF
+        cut.write_bytes(bytes(cb))
+        r = run(exe, "repair", cut, "--apply")
+        assert r.returncode == 0
+        assert run(exe, "verify", cut).returncode == 0   # internally consistent
+        r = run(exe, "verify", cut, anchor)              # anchor proves the loss
+        assert r.returncode != 0 and "anchored head mismatch" in r.stdout
+        print("PASS repair: corrupt entry -> valid prefix only, anchor detects the loss")
+
+        # repair on a healthy log does nothing.
+        r = run(exe, "repair", log)
+        assert r.returncode == 0 and "nothing to do" in r.stdout
+
         # Tamper the payload of entry 10: header untouched, content changed.
         blob = bytearray(log.read_bytes())
         off = 68
