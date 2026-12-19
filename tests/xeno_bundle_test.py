@@ -147,7 +147,10 @@ def main():
             assert r.returncode == 0 and "EXTRACT PASS" in r.stdout
             assert out.read_bytes() == src.read_bytes()
         print("PASS 64 MB raw + 64 MB compressed entries extracted bit-exact through mappings")
-        if sys.platform != "win32":
+        # The heap-cap proof only makes sense for the plain build: the ASAN
+        # runtime and the OOM-injection variant need their own allocator.
+        plain = Path(exe).name in ("xeno_bundle", "xeno_bundle.exe")
+        if sys.platform != "win32" and plain:
             import resource
 
             def cap_heap():
