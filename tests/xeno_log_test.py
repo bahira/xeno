@@ -116,6 +116,30 @@ def main():
         r = run(exe, "repair", log)
         assert r.returncode == 0 and "nothing to do" in r.stdout
 
+        # Compaction: keep a subset; the first entry is the XLC1 anchor record
+        # that commits the old head, so the lineage is visible to any auditor.
+        comp = tmp / "compacted.xlg"
+        r = run(exe, "compact", log, comp, 2, 5, 9)
+        assert r.returncode == 0 and "COMPACT PASS" in r.stdout
+        assert run(exe, "verify", comp, final_head).returncode != 0  # new head by design
+        assert run(exe, "verify", comp).returncode == 0
+        for j, k in enumerate([2, 5, 9]):
+            r = run(exe, "get", comp, j + 1, tmp / f"c{j}.bin")
+            assert r.returncode == 0 and (tmp / f"c{j}.bin").read_bytes() == payloads[k]
+        blob = comp.read_bytes()
+        assert blob[68 + 72:68 + 72 + 4] == b"XLC1"
+        assert blob[68 + 72 + 12:68 + 72 + 12 + 32] == bytes.fromhex(final_head)
+        # Invalid inputs are refused before anything is written.
+        assert run(exe, "compact", log, tmp / "c2.xlg", 5, 2).returncode != 0
+        assert run(exe, "compact", log, tmp / "c2.xlg", 100).returncode != 0
+        corrupt2 = tmp / "corrupt2.xlg"
+        cb2 = bytearray(log.read_bytes())
+        cb2[68 + 72 + 5] ^= 0xFF
+        corrupt2.write_bytes(bytes(cb2))
+        assert run(exe, "compact", corrupt2, tmp / "c2.xlg", 0).returncode != 0
+        assert not (tmp / "c2.xlg").exists()
+        print("PASS compact: kept entries re-chained after an XLC1 anchor record, corrupt/out-of-range refused")
+
         # Tamper the payload of entry 10: header untouched, content changed.
         blob = bytearray(log.read_bytes())
         off = 68

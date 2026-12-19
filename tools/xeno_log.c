@@ -11,6 +11,7 @@
 //   xeno_log verify <log> [head_hex|anchor_file]  (trusted anchor)
 //   xeno_log anchor <log> <anchor_file>   (publishable head anchor, XLA1)
 //   xeno_log repair <log> [--apply]      (drop an uncommitted/corrupt tail)
+//   xeno_log compact <log> <out> <keep...>  (subset + anchor record XLC1)
 //   xeno_log get    <log> <index> <out>
 //   xeno_log info   <log>
 //
@@ -337,6 +338,108 @@ static int cmd_repair(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_compact(int argc, char **argv) {
+    if (argc < 4) die("usage: xeno_log compact <log> <out> <keep_index...>", NULL);
+    if (!strcmp(argv[2], argv[3])) die("in and out must differ", NULL);
+    FILE *fi = fopen(argv[2], "rb");
+    if (!fi) die("cannot open log", argv[2]);
+    LogHdr h;
+    read_header(fi, &h);
+    // Never compact a log that is not internally consistent.
+    uint8_t head[32];
+    int bad;
+    uint64_t ng = 0, pg = XLG_HDR;
+    walk(fi, &h, head, &bad, 1, &ng, &pg);
+    if (bad || pg != h.data_off || memcmp(head, h.head, 32) != 0)
+        { fclose(fi); die("source log does not verify; refusing to compact", argv[2]); }
+    uint32_t nkeep = (uint32_t)(argc - 4);
+    uint32_t *keep = xmalloc((nkeep ? nkeep : 1) * sizeof *keep);
+    for (uint32_t i = 0; i < nkeep; i++) {
+        char *end = NULL;
+        unsigned long long v = strtoull(argv[4 + i], &end, 10);
+        if (!end || *end || v >= h.n) { fclose(fi); die("keep index out of range", argv[4 + i]); }
+        if (i && v <= keep[i - 1]) { fclose(fi); die("keep indexes must be strictly increasing", NULL); }
+        keep[i] = (uint32_t)v;
+    }
+    FILE *fo = fopen(argv[3], "w+b");
+    if (!fo) { fclose(fi); die("cannot create output", argv[3]); }
+    uint8_t zero_hdr[XLG_HDR];
+    memset(zero_hdr, 0, sizeof zero_hdr);
+    if (fwrite(zero_hdr, 1, XLG_HDR, fo) != XLG_HDR) die("header write failed", argv[3]);
+
+    // Entry 0 of the compacted log is the anchor record: it commits the old
+    // entry count and head, plus which indexes were kept.  It proves the
+    // lineage to anyone holding the old head; it cannot prove the kept
+    // payloads were in the old log without it (that would need the old log).
+    size_t plen = 48 + (size_t)nkeep * 4;
+    uint8_t *pl = xmalloc(plen);
+    memcpy(pl, "XLC1", 4);
+    put_u64(pl + 4, h.n);
+    memcpy(pl + 12, h.head, 32);
+    put_u32(pl + 44, nkeep);
+    for (uint32_t i = 0; i < nkeep; i++) put_u32(pl + 48 + (size_t)i * 4, keep[i]);
+    uint8_t hd[32] = {0}, esha[32], h2[32];
+    entry_sha(pl, plen, esha);
+    chain_head(hd, esha, h2);
+    uint8_t rec[XLG_REC];
+    memset(rec, 0, sizeof rec);
+    put_u32(rec, (uint32_t)plen);
+    memcpy(rec + 8, esha, 32);
+    memcpy(rec + 40, h2, 32);
+    if (fwrite(rec, 1, XLG_REC, fo) != XLG_REC || fwrite(pl, 1, plen, fo) != plen)
+        die("write failed", argv[3]);
+    memcpy(hd, h2, 32);
+    uint64_t count = 1, pos_out = XLG_HDR + XLG_REC + plen;
+
+    // Copy the kept payloads, re-chained in their new order.
+    uint64_t pos_src = XLG_HDR;
+    uint32_t ki = 0;
+    for (uint64_t i = 0; i < h.n && ki < nkeep; i++) {
+        seek64(fi, pos_src);
+        uint8_t srec[XLG_REC];
+        if (fread(srec, 1, XLG_REC, fi) != XLG_REC) die("truncated log", argv[2]);
+        uint32_t len = get_u32(srec);
+        if (i == keep[ki]) {
+            uint8_t *data = xmalloc(len);
+            if (len && fread(data, 1, len, fi) != len) { free(data); die("truncated entry", argv[2]); }
+            chain_head(hd, srec + 8, h2);
+            uint8_t orec[XLG_REC];
+            memset(orec, 0, sizeof orec);
+            put_u32(orec, len);
+            memcpy(orec + 8, srec + 8, 32);
+            memcpy(orec + 40, h2, 32);
+            seek64(fo, pos_out);
+            if (fwrite(orec, 1, XLG_REC, fo) != XLG_REC || (len && fwrite(data, 1, len, fo) != len))
+                { free(data); die("write failed", argv[3]); }
+            pos_out += XLG_REC + len;
+            memcpy(hd, h2, 32);
+            count++;
+            ki++;
+            free(data);
+        }
+        pos_src += XLG_REC + len;
+    }
+    if (ki != nkeep) { fclose(fi); fclose(fo); die("entry copy incomplete", argv[2]); }
+    seek64(fo, 0);
+    uint8_t hb[XLG_HDR];
+    memset(hb, 0, sizeof hb);
+    memcpy(hb, "XLG1", 4);
+    put_u32(hb + 4, 1);
+    put_u64(hb + 12, count);
+    put_u64(hb + 20, pos_out);
+    memcpy(hb + 28, hd, 32);
+    if (fwrite(hb, 1, XLG_HDR, fo) != XLG_HDR || fflush(fo) != 0) die("header write failed", argv[3]);
+    if (fclose(fo) != 0) die("close failed", argv[3]);
+    fclose(fi);
+    char hex[65];
+    sha256_hex(hd, hex);
+    printf("compacted %llu entries -> %llu entries (%u kept + 1 anchor record) | new head %s\n",
+           (unsigned long long)h.n, (unsigned long long)count, nkeep, hex);
+    printf("COMPACT PASS\n");
+    free(keep); free(pl);
+    return 0;
+}
+
 static int cmd_verify(int argc, char **argv) {
     if (argc != 3 && argc != 4) die("usage: xeno_log verify <log> [head_hex]", NULL);
     FILE *f = fopen(argv[2], "rb");
@@ -442,13 +545,14 @@ static int cmd_info(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_log append|verify|anchor|repair|get|info ...\n");
+        fprintf(stderr, "usage: xeno_log append|verify|anchor|repair|compact|get|info ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "append")) return cmd_append(argc, argv);
     if (!strcmp(argv[1], "verify")) return cmd_verify(argc, argv);
     if (!strcmp(argv[1], "anchor")) return cmd_anchor(argc, argv);
     if (!strcmp(argv[1], "repair")) return cmd_repair(argc, argv);
+    if (!strcmp(argv[1], "compact")) return cmd_compact(argc, argv);
     if (!strcmp(argv[1], "get")) return cmd_get(argc, argv);
     if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);
     if (argc == 3) { /* xeno_log <log>: convenience, same as verify */

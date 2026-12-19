@@ -109,7 +109,8 @@ def make_workload(name: str, tmp: Path, exe: Path):
                 ["verify", tmp / "audit.xlg"],
                 ["get", tmp / "audit.xlg", 0, tmp / "e0.out"],
                 ["anchor", tmp / "audit.xlg", tmp / "audit.anchor"],
-                ["repair", tmp / "audit.xlg"]]
+                ["repair", tmp / "audit.xlg"],
+                ["compact", tmp / "audit.xlg", tmp / "audit.c.xlg", 0]]
     if name == "vdiff":
         return [["diff", tmp / "store", tmp / "m.xcm", tmp / "m2.xcm", "--patch", tmp / "p.xdf"],
                 ["apply", tmp / "store", tmp / "m.xcm", tmp / "p.xdf", tmp / "b2.out"]]
