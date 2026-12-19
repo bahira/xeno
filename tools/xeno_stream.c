@@ -10,6 +10,8 @@
 //   xeno_stream encode <in> <out> [block_size]   (default 65536, 4096..1048576)
 //   xeno_stream decode <in> <out>
 //   xeno_stream extract <in> <out> <offset> <length>
+//   xeno_stream search <in> <needle> [--count] [--sketch <idx>] [--json]
+//   xeno_stream sketch <in> <index.skt>          (bottom-k per-block index)
 //   xeno_stream info <in>
 //
 // Header (80 bytes LE): "XBS1" | u32 version=1 | u32 flags=0 | u32 block_size |
@@ -17,6 +19,15 @@
 //   u64 index_bytes | u8 sha256_original[32]
 // Entry (80 bytes LE): u64 stored_off | u32 stored_len | u32 raw_len |
 //   u8 sha256_stored[32] | u8 sha256_raw[32]
+// Sidecar index (SKT1, separate file, never changes the stream format):
+//   60-byte header "SKT1" | u32 version=1 | u32 flags=0 | u32 k | u32 n_blocks |
+//   u32 block_size | u32 reserved=0 | u8 sha256_original[32];
+//   per block u32 n + k * u64 (bottom-k of the 8-byte window hashes, see
+//   core/bottomk.h); trailer u8 sha256[32] over the header and all entries.
+//   A block whose merged sketch (with the previous block)
+//   does not contain the needle's sketch CANNOT contain the needle - a
+//   provable zero-false-negative filter, so search decodes far fewer blocks
+//   without ever missing a match.
 // Limits: <= 262144 blocks, block_size 4 KiB..1 MiB, stored_len <= 2*raw_len+65536,
 // payloads contiguous from offset 80 to index_off.  Output is written through a
 // temporary sibling and renamed only after all checks pass.
@@ -28,6 +39,7 @@
 #include <errno.h>
 #include <time.h>
 #include "../core/xeno_core.h"
+#include "../core/bottomk.h"
 #include "../tests/sha256mini.h"
 
 #define XBS_HDR 80
@@ -36,6 +48,8 @@
 #define XBS_MIN_BLK 4096u
 #define XBS_MAX_BLK 1048576u
 #define XBS_MAX_STORED_EXTRA 65536u
+#define SKT_HDR 60
+#define SKT_ENT (4u + BK_K * 8u)
 
 typedef struct {
     uint64_t stored_off;
@@ -433,17 +447,27 @@ static int cmd_extract(int argc, char **argv) {
     return 0;
 }
 
-// Exact in-stream search: decodes one block at a time (bounded memory), keeps
-// the last needle_len-1 bytes so matches spanning block boundaries are found,
-// and verifies every block SHA before using it. With --count it scans the whole
-// stream and checks the whole-file SHA; otherwise it stops at the first match.
-static int cmd_search(int argc, char **argv) {
-    int count_only = 0;
-    if (argc == 5 && !strcmp(argv[4], "--count")) { count_only = 1; argc--; }
-    if (argc != 4) die("usage: xeno_stream search <in> <needle> [--count]", NULL);
-    const uint8_t *needle = (const uint8_t *)argv[3];
-    size_t nl = strlen(argv[3]);
-    if (nl == 0 || nl > 1024) die("needle must be 1..1024 bytes", NULL);
+// Decode block i (verifies stored and raw SHA-256); raw has block_size bytes.
+static void get_block(FILE *fi, const XbsHdr *h, uint64_t fsz, uint32_t i,
+                      uint8_t *stored, uint8_t *raw, uint32_t *rl) {
+    uint8_t eb[XBS_ENT];
+    seek64(fi, h->index_off + (uint64_t)i * XBS_ENT);
+    read_exact(fi, eb, XBS_ENT);
+    XbsEnt e;
+    parse_entry(eb, &e);
+    uint32_t got = 0;
+    load_stored_block(fi, h, fsz, &e, e.raw_len, stored, &got);
+    decode_block(&e, stored, got, raw, rl);
+    if (*rl != e.raw_len) die("raw size mismatch", NULL);
+}
+
+// --- Bottom-k sidecar index (SKT1) -----------------------------------------
+// Built from decoded blocks; search uses it only as a filter.  Every block's
+// stored payload is verified before its sketch is trusted, and the sidecar is
+// bound to one exact stream by sha_original + geometry.
+
+static int cmd_sketch(int argc, char **argv) {
+    if (argc != 4) die("usage: xeno_stream sketch <in> <index.skt>", NULL);
     FILE *fi = fopen(argv[2], "rb");
     if (!fi) die("cannot open input", argv[2]);
     uint64_t fsz = file_size(fi);
@@ -451,26 +475,184 @@ static int cmd_search(int argc, char **argv) {
     XbsHdr h;
     read_header_file(fi, fsz, &h);
     if (h.index_bytes != (uint64_t)h.n_blocks * XBS_ENT) { fclose(fi); die("index size mismatch", NULL); }
+    char *tmp = tmp_name(argv[3]);
+    remove(tmp);
+    FILE *fo = fopen(tmp, "w+b");
+    if (!fo) { free(tmp); fclose(fi); die("cannot create temp output", argv[3]); }
+    uint8_t hb[SKT_HDR];
+    memset(hb, 0, sizeof hb);
+    memcpy(hb, "SKT1", 4);
+    put_u32(hb + 4, 1);
+    put_u32(hb + 12, BK_K);
+    put_u32(hb + 16, h.n_blocks);
+    put_u32(hb + 20, h.block_size);
+    memcpy(hb + 28, h.sha_orig, 32);
+    write_exact(fo, hb, SKT_HDR);
+    sha256_ctx skc;
+    sha256_init(&skc);
+    sha256_update(&skc, hb, SKT_HDR);
+    uint8_t *stored = xmalloc((size_t)h.block_size * 2 + XBS_MAX_STORED_EXTRA);
+    uint8_t *cur = xmalloc(h.block_size), *nxt = xmalloc(h.block_size);
+    uint8_t *pad = xmalloc((BK_W - 1) + h.block_size + (BK_W - 1));
+    uint8_t prev_tail[BK_W - 1];
+    size_t tail_n = 0;
+    double t0 = now_s();
+    uint32_t rl_cur = 0, rl_nxt = 0;
+    if (h.n_blocks) get_block(fi, &h, fsz, 0, stored, cur, &rl_cur);
+    for (uint32_t i = 0; i < h.n_blocks; i++) {
+        // Padded with the 7 bytes before and after: every 8-byte window of a
+        // needle lying in blocks i-1..i is a window of padded block i-1 or i,
+        // which is what makes the merged containment test exact at boundaries.
+        if (i + 1 < h.n_blocks) get_block(fi, &h, fsz, i + 1, stored, nxt, &rl_nxt);
+        else rl_nxt = 0;
+        memcpy(pad, prev_tail, tail_n);
+        size_t off = tail_n;
+        memcpy(pad + off, cur, rl_cur);
+        off += rl_cur;
+        size_t hn = rl_nxt < BK_W - 1 ? rl_nxt : BK_W - 1;
+        memcpy(pad + off, nxt, hn);
+        off += hn;
+        BottomK s;
+        bk_init(&s);
+        bk_add_bytes(&s, pad, off);
+        tail_n = rl_cur < BK_W - 1 ? rl_cur : BK_W - 1;
+        memcpy(prev_tail, cur + rl_cur - tail_n, tail_n);
+        uint8_t ent[SKT_ENT];
+        put_u32(ent, s.n);
+        for (uint32_t j = 0; j < BK_K; j++) put_u64(ent + 4 + (size_t)j * 8, j < s.n ? s.v[j] : 0);
+        write_exact(fo, ent, SKT_ENT);
+        sha256_update(&skc, ent, SKT_ENT);
+        uint8_t *sw = cur; cur = nxt; nxt = sw;
+        rl_cur = rl_nxt;
+    }
+    uint8_t sk_sha[32];
+    sha256_final(&skc, sk_sha);
+    write_exact(fo, sk_sha, 32);
+    double t1 = now_s();
+    if (fclose(fo) != 0) { remove(tmp); die("close failed", NULL); }
+    fclose(fi);
+    remove(argv[3]); /* Windows rename does not replace an existing file */
+    if (rename(tmp, argv[3]) != 0) {
+        remove(tmp); free(tmp); free(stored); free(cur); free(nxt); free(pad); die("rename failed", argv[3]);
+    }
+    printf("sketch: %u blocks, k=%d, %u bytes -> %s in %.3f ms\n",
+           h.n_blocks, BK_K, h.n_blocks * SKT_ENT, argv[3], (t1 - t0) * 1e3);
+    printf("SKETCH PASS\n");
+    free(tmp); free(stored); free(cur); free(nxt); free(pad);
+    return 0;
+}
+
+// Load and validate a sidecar against the stream header; dies on any mismatch.
+static BottomK *load_sketch(const char *path, const XbsHdr *h) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open sketch index", path);
+    uint8_t hb[SKT_HDR];
+    read_exact(f, hb, SKT_HDR);
+    if (memcmp(hb, "SKT1", 4) != 0 || get_u32(hb + 4) != 1 || get_u32(hb + 8) != 0 ||
+        get_u32(hb + 24) != 0 || get_u32(hb + 12) != BK_K ||
+        get_u32(hb + 16) != h->n_blocks || get_u32(hb + 20) != h->block_size ||
+        memcmp(hb + 28, h->sha_orig, 32) != 0) {
+        fclose(f); die("sketch index does not match this stream", path);
+    }
+    BottomK *sk = xmalloc((h->n_blocks ? h->n_blocks : 1) * sizeof *sk);
+    sha256_ctx skc;
+    sha256_init(&skc);
+    sha256_update(&skc, hb, SKT_HDR);
+    uint8_t ent[SKT_ENT];
+    for (uint32_t i = 0; i < h->n_blocks; i++) {
+        read_exact(f, ent, SKT_ENT);
+        sha256_update(&skc, ent, SKT_ENT);
+        uint32_t n = get_u32(ent);
+        if (n > BK_K) { fclose(f); free(sk); die("invalid sketch entry", path); }
+        sk[i].n = n;
+        for (uint32_t j = 0; j < n; j++) sk[i].v[j] = get_u64(ent + 4 + (size_t)j * 8);
+    }
+    uint8_t want[32], got[32];
+    read_exact(f, want, 32);
+    sha256_final(&skc, got);
+    if (memcmp(want, got, 32) != 0) { fclose(f); free(sk); die("sketch index SHA-256 mismatch (corrupted)", path); }
+    if (fgetc(f) != EOF) { fclose(f); free(sk); die("sketch index has trailing bytes", path); }
+    fclose(f);
+    return sk;
+}
+
+// Exact in-stream search: decodes one block at a time (bounded memory), keeps
+// the last needle_len-1 bytes so matches spanning block boundaries are found,
+// and verifies every block SHA before using it. With --count it scans the whole
+// stream and checks the whole-file SHA; otherwise it stops at the first match.
+// With --sketch, blocks whose merged bottom-k sketch (with the previous block)
+// cannot contain the needle are skipped without decoding: provably zero false
+// negatives (core/bottomk.h).  A skipped predecessor is decoded on demand when
+// the next block passes, so the boundary carry is always real data.  The
+// filter is off for --count, which must hash every block for the whole-file SHA.
+static int cmd_search(int argc, char **argv) {
+    int count_only = 0, json = 0;
+    const char *sketch_path = NULL, *inp = NULL, *needle_s = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--count")) count_only = 1;
+        else if (!strcmp(argv[i], "--json")) json = 1;
+        else if (!strcmp(argv[i], "--sketch")) {
+            if (++i >= argc) die("--sketch needs a file", NULL);
+            sketch_path = argv[i];
+        } else if (!inp) inp = argv[i];
+        else if (!needle_s) needle_s = argv[i];
+        else die("unexpected argument", argv[i]);
+    }
+    if (!inp || !needle_s)
+        die("usage: xeno_stream search <in> <needle> [--count] [--sketch <idx>] [--json]", NULL);
+    const uint8_t *needle = (const uint8_t *)needle_s;
+    size_t nl = strlen(needle_s);
+    if (nl == 0 || nl > 1024) die("needle must be 1..1024 bytes", NULL);
+    FILE *fi = fopen(inp, "rb");
+    if (!fi) die("cannot open input", inp);
+    uint64_t fsz = file_size(fi);
+    if (fsz < XBS_HDR) { fclose(fi); die("file too short", inp); }
+    XbsHdr h;
+    read_header_file(fi, fsz, &h);
+    if (h.index_bytes != (uint64_t)h.n_blocks * XBS_ENT) { fclose(fi); die("index size mismatch", NULL); }
+    BottomK *bsk = NULL, nsk;
+    int use_filter = 0;
+    if (sketch_path && count_only) {
+        printf("note: --sketch ignored with --count (the whole-file SHA needs every block)\n");
+    } else if (sketch_path) {
+        bsk = load_sketch(sketch_path, &h);
+        if (nl >= BK_W) {
+            bk_init(&nsk);
+            bk_add_bytes(&nsk, needle, nl);
+            use_filter = 1;
+        } else {
+            printf("note: needle shorter than %d bytes: sketch filter disabled\n", BK_W);
+        }
+    }
     uint8_t *stored = xmalloc((size_t)h.block_size * 2 + XBS_MAX_STORED_EXTRA);
     uint8_t *raw = xmalloc(h.block_size);
     size_t carry_n = 0;
     uint8_t *carry = xmalloc(nl); /* at most nl-1 bytes kept */
     uint8_t *win = xmalloc(nl - 1 + h.block_size);
-    uint8_t eb[XBS_ENT];
     uint64_t matches = 0, first = 0;
     sha256_ctx whole;
     sha256_init(&whole);
     double t0 = now_s();
-    uint32_t scanned = 0;
+    uint32_t scanned = 0, skipped = 0, decoded = 0, last_dec = UINT32_MAX;
     for (uint32_t i = 0; i < h.n_blocks; i++) {
-        seek64(fi, h.index_off + (uint64_t)i * XBS_ENT);
-        read_exact(fi, eb, XBS_ENT);
-        XbsEnt e;
-        parse_entry(eb, &e);
-        uint32_t got = 0, rl = 0;
-        load_stored_block(fi, &h, fsz, &e, e.raw_len, stored, &got);
-        decode_block(&e, stored, got, raw, &rl);
-        if (rl != e.raw_len) { fclose(fi); die("raw size mismatch", NULL); }
+        if (use_filter) {
+            BottomK merged = bsk[i ? i - 1 : 0];
+            if (i) bk_merge(&merged, &bsk[i]);
+            if (!bk_contains(&nsk, &merged)) { skipped++; continue; }
+            if (i > 0 && last_dec != i - 1) {
+                // Rebuild the boundary carry from the real previous block.
+                uint32_t prl = 0;
+                get_block(fi, &h, fsz, i - 1, stored, raw, &prl);
+                carry_n = nl - 1 < prl ? nl - 1 : prl;
+                memcpy(carry, raw + prl - carry_n, carry_n);
+                last_dec = i - 1;
+                decoded++;
+            }
+        }
+        uint32_t rl = 0;
+        get_block(fi, &h, fsz, i, stored, raw, &rl);
+        last_dec = i;
+        decoded++;
         if (count_only) sha256_update(&whole, raw, rl);
         memcpy(win, carry, carry_n);
         memcpy(win + carry_n, raw, rl);
@@ -495,15 +677,27 @@ static int cmd_search(int argc, char **argv) {
         sha256_final(&whole, got_sha);
         if (memcmp(got_sha, h.sha_orig, 32) != 0) { die("whole-file SHA-256 mismatch", NULL); }
     }
-    if (count_only) printf("search: %llu match(es) of %zu-byte needle in %llu bytes (whole sha256 OK) | %u/%u blocks in %.3f ms\n",
-                           (unsigned long long)matches, nl, (unsigned long long)h.orig_size,
-                           scanned, h.n_blocks, (t1 - t0) * 1e3);
-    else if (matches) printf("search: first match at offset %llu (needle %zu B) after %u/%u blocks in %.3f ms\n",
-                             (unsigned long long)first, nl, scanned, h.n_blocks, (t1 - t0) * 1e3);
-    else printf("search: no match of %zu-byte needle in %llu bytes | %u/%u blocks in %.3f ms\n",
-                nl, (unsigned long long)h.orig_size, scanned, h.n_blocks, (t1 - t0) * 1e3);
+    double ms = (t1 - t0) * 1e3;
+    if (json) {
+        printf("{\"tool\":\"stream_search\",\"needle\":%zu,\"orig\":%llu,\"blocks\":%u,"
+               "\"matches\":%llu,\"first\":%llu,\"decoded\":%u,\"skipped\":%u,"
+               "\"filtered\":%s,\"ms\":%.3f}\n",
+               nl, (unsigned long long)h.orig_size, h.n_blocks,
+               (unsigned long long)matches, (unsigned long long)first,
+               decoded, skipped, use_filter ? "true" : "false", ms);
+    } else {
+        if (count_only) printf("search: %llu match(es) of %zu-byte needle in %llu bytes (whole sha256 OK) | %u/%u blocks in %.3f ms\n",
+                               (unsigned long long)matches, nl, (unsigned long long)h.orig_size,
+                               scanned, h.n_blocks, ms);
+        else if (matches) printf("search: first match at offset %llu (needle %zu B) after %u/%u blocks in %.3f ms\n",
+                                 (unsigned long long)first, nl, scanned, h.n_blocks, ms);
+        else printf("search: no match of %zu-byte needle in %llu bytes | %u/%u blocks in %.3f ms\n",
+                    nl, (unsigned long long)h.orig_size, scanned, h.n_blocks, ms);
+        if (use_filter) printf("sketch filter: decoded %u block(s), skipped %u/%u\n",
+                               decoded, skipped, h.n_blocks);
+    }
     printf("SEARCH PASS\n");
-    free(win); free(carry); free(stored); free(raw);
+    free(bsk); free(win); free(carry); free(stored); free(raw);
     return 0;
 }
 
@@ -529,13 +723,14 @@ static int cmd_info(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_stream encode|decode|extract|search|info ...\n");
+        fprintf(stderr, "usage: xeno_stream encode|decode|extract|search|sketch|info ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "encode")) return cmd_encode(argc, argv);
     if (!strcmp(argv[1], "decode")) return cmd_decode(argc, argv);
     if (!strcmp(argv[1], "extract")) return cmd_extract(argc, argv);
     if (!strcmp(argv[1], "search")) return cmd_search(argc, argv);
+    if (!strcmp(argv[1], "sketch")) return cmd_sketch(argc, argv);
     if (!strcmp(argv[1], "info")) return cmd_info(argc, argv);
     die("unknown command", argv[1]);
     return 1;

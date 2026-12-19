@@ -23,3 +23,21 @@ not issues - this file is the ledger.
 
 Order: M1 -> M2 -> M3 -> M4 -> M5 -> M6 -> M7 (quick wins first, flagship with
 the remaining time).
+
+## Progress
+
+- [x] M1 - #12 done: xeno_gc store scan parallel (OpenMP), identical results
+      (test suite green with and without -fopenmp). #11 deliberately not done:
+      a store index GC trusts can delete live chunks if it drifts; the
+      directory is the only safe source of truth (documented in xeno_gc.c).
+- [x] M2 - #7 done: `xeno_log anchor` writes a 60-byte XLA1 anchor;
+      `verify` accepts a hex head or an anchor file, rejects corrupted ones.
+- [x] M3 - #23/#24 done: probe reports a 95% CI from per-block spread with a
+      WIDE flag when it matters, plus `--json` counters.
+- [x] M4 - #21 done: core/crc32c.h (SSE4.2 + table), tools/xeno_crc32c proves
+      hw == sw exhaustively; 19x faster locally (227 -> 4401 MB/s).
+- [x] M5 - #1 done: core/bottomk.h + SKT1 sidecar + `xeno_stream sketch` and
+      `search --sketch` (padded per-block sketches, merged test: provably zero
+      false negatives, all blocks skipped for an absent needle).
+- [ ] M6 - #25 XN27 spec
+- [ ] M7 - Top 10 #3 + docs sync + Pages + HF ledger

@@ -154,6 +154,55 @@ def main():
         assert r.returncode != 0
         print("PASS search: duplicate counted twice; absent needle, empty/oversized needle, corrupted block rejected")
 
+        # Bottom-k sketch filter: same answers, far fewer blocks decoded.
+        sidx = tmp / "search.skt"
+        r = run(exe, "sketch", sarch, sidx)
+        assert r.returncode == 0 and "SKETCH PASS" in r.stdout
+        for off, mk in marks:
+            r = run(exe, "search", sarch, mk.decode(), "--sketch", sidx)
+            assert r.returncode == 0 and f"first match at offset {off}" in r.stdout, (off, r.stdout)
+            r = run(exe, "search", sarch, mk.decode(), "--sketch", sidx, "--json")
+            assert r.returncode == 0
+            import json
+            j = json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith("{")))
+            assert j["filtered"] is True and j["matches"] >= 1 and j["first"] == off
+        r = run(exe, "search", sarch, "NEVER-PRESENT-XYZ", "--sketch", sidx)
+        assert r.returncode == 0 and "no match" in r.stdout
+        decoded, skipped, total = map(int, __import__("re").search(
+            r"decoded (\d+) block\(s\), skipped (\d+)/(\d+)", r.stdout).group(1, 2, 3))
+        shdr_nb = parse_xbs(sarch.read_bytes())[0]["nb"]
+        assert total == shdr_nb and skipped == total, (skipped, total)
+        print(f"PASS sketch filter: all {total} blocks skipped for an absent needle, 0 decoded")
+        # Zero false negatives under fuzz: the filtered first match is the
+        # unfiltered first match, for many random substrings of the data.
+        for _ in range(60):
+            off = rng.randrange(0, len(original) - 64)
+            nlen = rng.randrange(8, 40)
+            nd = original[off:off + nlen]
+            if any(c == 0 or c > 127 for c in nd):
+                continue
+            a = run(exe, "search", sarch, nd.decode("latin-1"))
+            b = run(exe, "search", sarch, nd.decode("latin-1"), "--sketch", sidx)
+            assert a.returncode == b.returncode == 0
+            assert ("first match at offset" in a.stdout) == ("first match at offset" in b.stdout)
+            if "first match at offset" in a.stdout:
+                fa = int(__import__("re").search(r"first match at offset (\d+)", a.stdout).group(1))
+                fb = int(__import__("re").search(r"first match at offset (\d+)", b.stdout).group(1))
+                assert fa == fb, (off, nlen, fa, fb)
+        print("PASS 60 random substrings: sketch filter returns the same first match")
+        # Sidecar bound to its stream and integrity-checked.
+        didx = tmp / "dup.skt"
+        assert run(exe, "sketch", darch, didx).returncode == 0
+        r = run(exe, "search", sarch, marks[0][1].decode(), "--sketch", didx)
+        assert r.returncode != 0 and "does not match" in r.stderr
+        sk_bad = bytearray(sidx.read_bytes())
+        sk_bad[-40] ^= 0x01
+        skbadf = tmp / "search_bad.skt"
+        skbadf.write_bytes(bytes(sk_bad))
+        r = run(exe, "search", sarch, marks[0][1].decode(), "--sketch", skbadf)
+        assert r.returncode != 0 and "SHA-256 mismatch" in r.stderr
+        print("PASS sketch index: wrong stream rejected, corrupted index rejected")
+
         # Empty file roundtrip.
         empty = tmp / "empty.bin"
         empty.write_bytes(b"")
