@@ -100,6 +100,27 @@ def main():
                     assert ratio < 50.0, (name, ratio)
             print(f"PASS {name}: roundtrip bit-exact, {ratio:.2f}% of the WAV")
 
+        # Mid/side: a correlated stereo pair must encode much smaller than an
+        # uncorrelated one of the same size (and both must roundtrip exactly).
+        corr = []
+        for i in range(4096):
+            v = int(12000 * math.sin(2 * math.pi * 440 * i / 22050))
+            corr += [v, v + 300]
+        indep = sines(4096, 2, 16)
+        sizes = {}
+        for name, samples in (("stereo_corr", corr), ("stereo_indep", indep)):
+            src = tmp / f"{name}.wav"
+            src.write_bytes(wav_bytes(samples, 2, 16, 22050))
+            enc = tmp / f"{name}.xna"
+            dec = tmp / f"{name}.out.wav"
+            assert run(exe, "c", src, enc).returncode == 0
+            assert run(exe, "d", enc, dec).returncode == 0
+            assert dec.read_bytes() == src.read_bytes(), f"{name}: decoded differs"
+            sizes[name] = enc.stat().st_size
+        assert sizes["stereo_corr"] < sizes["stereo_indep"] * 0.7, sizes
+        print(f"PASS mid/side: correlated stereo {sizes['stereo_corr']} B vs "
+              f"independent {sizes['stereo_indep']} B (both bit-exact)")
+
         # FLAC comparison when available (not required on the runner).
         try:
             flac = subprocess.run(["flac", "--version"], capture_output=True).returncode == 0

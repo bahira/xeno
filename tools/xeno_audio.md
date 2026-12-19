@@ -23,6 +23,16 @@ never silently turned into a wrong WAV. Every allocation failure is handled
 `tests/xeno_audio_test.py` covers 8/16/24-bit, mono/stereo, sine, speech-like
 and noise roundtrips in CI under ASAN+UBSAN.
 
+## Stereo mid/side (2026-12-19)
+
+For stereo (<= 24-bit) each block is encoded both as L/R and as mid/side
+(`S = L - R`, `M = R + (S >> 1)`) and the smaller one is kept; one flag bit in
+the first plane's `t` byte records the choice, so older streams (flag 0) still
+decode as L/R. Measured locally on 44 100-frame stereo sines: identical
+channels 20.49 % -> 10.41 %, correlated 20.65 % -> 11.17 %, uncorrelated
+unchanged at 20.53 % (the exact choice never loses). The test suite asserts a
+correlated pair stays below 70 % of an uncorrelated one, both bit-exact.
+
 ## How it works
 
 Container `XNA3`. Per channel, per 4096-frame block:

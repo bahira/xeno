@@ -7,11 +7,15 @@
 //   xeno_audio i in.xna           info
 //
 // Container XNA3 keeps the WAV header/trailer verbatim, so the decoded file is
-// byte-identical to the input. Per channel, per BLOCK frames: wasted-bit shift,
+// byte-identical to the input. Per plane, per BLOCK frames: wasted-bit shift,
 // a predictor (FLAC fixed order 0..4, or LPC via Levinson-Durbin up to order 32,
 // whichever has the smallest sum |residual|), then the int32 residual stream is
 // coded either with the XENO auto-router or with Rice (optimal k), whichever is
 // smaller.
+//
+// Stereo (bits <= 24) is stored per block either as L/R or as mid/side
+// (S = L - R, M = R + (S >> 1)), whichever encodes smaller; the choice is one
+// flag bit (bit 7 of the first plane's t byte), so old streams decode as L/R.
 //
 // Build (from XENO-2765):
 //   gcc -O3 -mavx2 -mbmi2 -mfma -fopenmp tools/xeno_audio.c -I core -o xeno_audio -lm
@@ -308,6 +312,48 @@ static void buf_u8(Buf *o, uint8_t v){ buf_put(o, &v, 1); }
 static void buf_u16(Buf *o, uint16_t v){ uint8_t t[2]; wr16(t, v); buf_put(o, t, 2); }
 static void buf_u32(Buf *o, uint32_t v){ uint8_t t[4]; wr32(t, v); buf_put(o, t, 4); }
 
+// Encode one plane (BLOCK frames at most) and append it to the container.
+static void encode_plane(Buf *o, int32_t *x, size_t bn, uint8_t *cb, int ms_flag,
+                         uint64_t *st_rice_bits, uint64_t *st_xeno_bits,
+                         size_t *st_rice, size_t *st_xeno){
+    int t = wasted_bits(x, bn);
+    if(t) for(size_t i = 0; i < bn; i++) x[i] >>= t;
+    int32_t coef[MAX_LPC];
+    int lpc = 0;
+    int k = choose_predictor(x, bn, coef, &lpc);
+    int32_t *r = malloc((bn + 1) * sizeof *r);
+    uint32_t *u = malloc((bn + 1) * sizeof *u);
+    if(!r || !u){ fprintf(stderr, "OOM\n"); exit(1); }
+    predict_block(x, r, bn, k, lpc, coef);
+    for(size_t i = 0; i < bn; i++) u[i] = zigzag(r[i]);
+    int ks[RMAX];
+    size_t np = rice_parts(bn);
+    uint64_t rbits = rice_choose(u, bn, ks, np);
+    uint8_t mode = 0;
+    size_t cl = xeno_compress_auto((const uint8_t *)r, bn * 4, cb, &mode);
+    buf_u8(o, (uint8_t)(lpc ? (0x80 | k) : k));
+    buf_u8(o, (uint8_t)(t | (ms_flag ? 0x80 : 0)));
+    if(lpc)
+        for(int j = 0; j < k; j++){ uint8_t tt[4]; wr32(tt, (uint32_t)coef[j]); buf_put(o, tt, 4); }
+    if(rbits < (uint64_t)cl * 8){                                  // Rice wins
+        (*st_rice)++; *st_rice_bits += rbits;
+        size_t rb = (size_t)((rbits + 7) / 8);
+        uint8_t *rp = malloc(rb + 8);
+        if(!rp){ fprintf(stderr, "OOM\n"); exit(1); }
+        memset(rp, 0, rb + 8);
+        rice_encode(u, bn, ks, np, rp);
+        buf_u8(o, 1); buf_u8(o, (uint8_t)np);
+        for(size_t j = 0; j < np; j++) buf_u8(o, (uint8_t)ks[j]);
+        buf_u32(o, (uint32_t)rb); buf_put(o, rp, rb);
+        free(rp);
+    } else {                                                      // XENO wins
+        (*st_xeno)++; *st_xeno_bits += (uint64_t)cl * 8;
+        buf_u8(o, 0);
+        buf_u32(o, (uint32_t)cl); buf_put(o, cb, cl);
+    }
+    free(r); free(u);
+}
+
 // Compress one WAV into an XNA3 container.
 static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
     Wav w = wav_parse(wav, n);
@@ -333,42 +379,58 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
  if(!cb){ fprintf(stderr, "OOM\n"); exit(1); }
     uint64_t st_rice_bits = 0, st_xeno_bits = 0;
     size_t st_rice = 0, st_xeno = 0;
-    for(int c = 0; c < ch; c++){
+    if(ch == 2 && w.bits <= 24){
+        // Stereo is stored as mid/side (reversible lifting): S = L - R,
+        // M = R + (S >> 1).  Correlated channels give a tiny side plane.
+        // bits <= 24 keeps S = L - R inside int32; wider stereo stays plain.
+        int32_t *y = malloc((nf + 1) * sizeof *y);
+        int32_t *xa = malloc((nf + 1) * sizeof *xa), *ya = malloc((nf + 1) * sizeof *ya);
+        if(!y || !xa || !ya){ fprintf(stderr, "OOM\n"); exit(1); }
         for(size_t b0 = 0; b0 < nf; b0 += BLOCK){
             size_t bn = nf - b0 < BLOCK ? nf - b0 : BLOCK;
-            for(size_t i = 0; i < bn; i++)
-                x[i] = get_sample(wav + w.data_off + ((b0 + i) * ch + c) * bps, w.bits);
-            int t = wasted_bits(x, bn);
-            if(t) for(size_t i = 0; i < bn; i++) x[i] >>= t;
-            int32_t coef[MAX_LPC];
-            int lpc = 0;
-            int k = choose_predictor(x, bn, coef, &lpc);
-            predict_block(x, r, bn, k, lpc, coef);
-            for(size_t i = 0; i < bn; i++) u[i] = zigzag(r[i]);
-            int ks[RMAX];
-            size_t np = rice_parts(bn);
-            uint64_t rbits = rice_choose(u, bn, ks, np);
-            uint8_t mode = 0;
-            size_t cl = xeno_compress_auto((const uint8_t *)r, bn * 4, cb, &mode);
-            buf_u8(&o, (uint8_t)(lpc ? (0x80 | k) : k));
-            buf_u8(&o, (uint8_t)t);
-            if(lpc)
-                for(int j = 0; j < k; j++){ uint8_t tt[4]; wr32(tt, (uint32_t)coef[j]); buf_put(&o, tt, 4); }
-            if(rbits < (uint64_t)cl * 8){                                  // Rice wins
-                st_rice++; st_rice_bits += rbits;
-                size_t rb = (size_t)((rbits + 7) / 8);
-                uint8_t *rp = malloc(rb + 8);
-                if(!rp){ fprintf(stderr, "OOM\n"); exit(1); }
-                memset(rp, 0, rb + 8);
-                rice_encode(u, bn, ks, np, rp);
-                buf_u8(&o, 1); buf_u8(&o, (uint8_t)np);
-                for(size_t j = 0; j < np; j++) buf_u8(&o, (uint8_t)ks[j]);
-                buf_u32(&o, (uint32_t)rb); buf_put(&o, rp, rb);
-                free(rp);
-            } else {                                                      // XENO wins
-                st_xeno++; st_xeno_bits += (uint64_t)cl * 8;
-                buf_u8(&o, 0);
-                buf_u32(&o, (uint32_t)cl); buf_put(&o, cb, cl);
+            for(size_t i = 0; i < bn; i++){
+                x[i] = get_sample(wav + w.data_off + ((b0 + i) * 2 + 0) * bps, w.bits);
+                y[i] = get_sample(wav + w.data_off + ((b0 + i) * 2 + 1) * bps, w.bits);
+            }
+            // Exact per-block choice: encode plain L/R and mid/side into
+            // scratch buffers and keep the smaller one.  The flag lives in
+            // bit 7 of the first plane's t byte; old files decode as plain
+            // L/R because they never set it.  Stereo encode pays 2x, decode
+            // stays single-pass.
+            Buf t0, t1;
+            memset(&t0, 0, sizeof t0);
+            memset(&t1, 0, sizeof t1);
+            uint64_t r0 = 0, x0 = 0, r1 = 0, x1 = 0;
+            size_t nr0 = 0, nx0 = 0, nr1 = 0, nx1 = 0;
+            memcpy(xa, x, bn * sizeof *xa);
+            memcpy(ya, y, bn * sizeof *ya);
+            encode_plane(&t0, xa, bn, cb, 0, &r0, &x0, &nr0, &nx0);
+            encode_plane(&t0, ya, bn, cb, 0, &r0, &x0, &nr0, &nx0);
+            for(size_t i = 0; i < bn; i++){
+                int32_t s = x[i] - y[i];
+                x[i] = y[i] + (s >> 1);
+                y[i] = s;
+            }
+            encode_plane(&t1, x, bn, cb, 1, &r1, &x1, &nr1, &nx1);
+            encode_plane(&t1, y, bn, cb, 0, &r1, &x1, &nr1, &nx1);
+            if(t1.n < t0.n){
+                buf_put(&o, t1.b, t1.n);
+                st_rice_bits += r1; st_xeno_bits += x1; st_rice += nr1; st_xeno += nx1;
+            } else {
+                buf_put(&o, t0.b, t0.n);
+                st_rice_bits += r0; st_xeno_bits += x0; st_rice += nr0; st_xeno += nx0;
+            }
+            free(t0.b);
+            free(t1.b);
+        }
+        free(y); free(xa); free(ya);
+    } else {
+        for(int c = 0; c < ch; c++){
+            for(size_t b0 = 0; b0 < nf; b0 += BLOCK){
+                size_t bn = nf - b0 < BLOCK ? nf - b0 : BLOCK;
+                for(size_t i = 0; i < bn; i++)
+                    x[i] = get_sample(wav + w.data_off + ((b0 + i) * ch + c) * bps, w.bits);
+                encode_plane(&o, x, bn, cb, 0, &st_rice_bits, &st_xeno_bits, &st_rice, &st_xeno);
             }
         }
     }
@@ -391,6 +453,50 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
     }
     free(rb);
     *out = o.b; return o.n;
+}
+
+// Decode one plane from the container (advances *offp), verifying bounds.
+static int decode_plane(const uint8_t *in, size_t n, size_t *offp, size_t bn,
+                         int32_t *x, int32_t *r, uint8_t *cb, size_t block){
+    size_t off = *offp;
+#define NEED(k) do{ if((k) > n - off){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); } }while(0)
+    NEED(2);
+    uint8_t code = in[off++];
+    int t = in[off++];
+    int ms = (t >> 7) & 1; t &= 0x7F;
+    int lpc = code >> 7, k = code & 0x7F;
+    int32_t coef[MAX_LPC];
+    if(lpc){
+        if(k > MAX_LPC){ fprintf(stderr, "xeno_audio: bad LPC order\n"); exit(1); }
+        NEED((size_t)k * 4);
+        for(int j = 0; j < k; j++){ coef[j] = (int32_t)rd32(in + off); off += 4; }
+    }
+    NEED(1);
+    uint8_t method = in[off++];
+    if(method == 0){
+        NEED(4);
+        uint32_t cl = rd32(in + off); off += 4;
+        if(cl > n - off || cl > (size_t)block * 4 * 2 + 65536){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
+        memcpy(cb, in + off, cl); off += cl;
+        xeno_decompress_auto(cb, cl, (uint8_t *)r);
+    } else {
+        NEED(1);
+        int np = in[off++];
+        int ks[RMAX];
+        if(np < 1 || np > RMAX){ fprintf(stderr, "xeno_audio: bad rice partition count\n"); exit(1); }
+        NEED((size_t)np + 4);
+        for(int j = 0; j < np; j++) ks[j] = in[off++];
+        uint32_t rb = rd32(in + off); off += 4;
+        if(rb > n - off){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
+        BitR br = { in + off, 0 };
+        rice_decode(&br, r, bn, ks, (size_t)np);
+        off += rb;
+    }
+    restore_block(r, x, bn, k, lpc, coef);
+    if(t) for(size_t i = 0; i < bn; i++) x[i] <<= t;
+    *offp = off;
+#undef NEED
+    return ms;
 }
 
 static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
@@ -444,44 +550,30 @@ static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
     int32_t *x = malloc((nf + 1) * sizeof *x), *r = malloc((nf + 1) * sizeof *r);
     uint8_t *cb = malloc((size_t)block * 4 * 2 + 65536);
     if(!x || !r || !cb){ fprintf(stderr, "OOM\n"); exit(1); }
-    for(int c = 0; c < ch; c++){
+    if(ch == 2 && w.bits <= 24){
+        // Inverse of the encoder's lifting: R = M - (S >> 1), L = R + S.
+        int32_t *y = malloc((nf + 1) * sizeof *y);
+        if(!y){ fprintf(stderr, "OOM\n"); exit(1); }
         for(size_t b0 = 0; b0 < nf; b0 += block){
             size_t bn = nf - b0 < block ? nf - b0 : block;
-            NEED(2);
-            uint8_t code = in[off++];
-            int t = in[off++];
-            int lpc = code >> 7, k = code & 0x7F;
-            int32_t coef[MAX_LPC];
-            if(lpc){
-                if(k > MAX_LPC){ fprintf(stderr, "xeno_audio: bad LPC order\n"); exit(1); }
-                NEED((size_t)k * 4);
-                for(int j = 0; j < k; j++){ coef[j] = (int32_t)rd32(in + off); off += 4; }
+            int mf = decode_plane(in, n, &off, bn, x, r, cb, block);
+            decode_plane(in, n, &off, bn, y, r, cb, block);
+            for(size_t i = 0; i < bn; i++){
+                int32_t l = x[i], rr = y[i];
+                if(mf){ int32_t s = y[i]; rr = x[i] - (s >> 1); l = rr + s; }
+                put_sample(p + ((b0 + i) * 2 + 0) * bps, w.bits, l);
+                put_sample(p + ((b0 + i) * 2 + 1) * bps, w.bits, rr);
             }
-            NEED(1);
-            uint8_t method = in[off++];
-            if(method == 0){
-                NEED(4);
-                uint32_t cl = rd32(in + off); off += 4;
-                if(cl > n - off || cl > (size_t)block * 4 * 2 + 65536){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
-                memcpy(cb, in + off, cl); off += cl;
-                xeno_decompress_auto(cb, cl, (uint8_t *)r);
-            } else {
-                NEED(1);
-                int np = in[off++];
-                int ks[RMAX];
-                if(np < 1 || np > RMAX){ fprintf(stderr, "xeno_audio: bad rice partition count\n"); exit(1); }
-                NEED((size_t)np + 4);
-                for(int j = 0; j < np; j++) ks[j] = in[off++];
-                uint32_t rb = rd32(in + off); off += 4;
-                if(rb > n - off){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
-                BitR br = { in + off, 0 };
-                rice_decode(&br, r, bn, ks, (size_t)np);
-                off += rb;
+        }
+        free(y);
+    } else {
+        for(int c = 0; c < ch; c++){
+            for(size_t b0 = 0; b0 < nf; b0 += block){
+                size_t bn = nf - b0 < block ? nf - b0 : block;
+                decode_plane(in, n, &off, bn, x, r, cb, block);
+                for(size_t i = 0; i < bn; i++)
+                    put_sample(p + ((b0 + i) * ch + c) * bps, w.bits, x[i]);
             }
-            restore_block(r, x, bn, k, lpc, coef);
-            if(t) for(size_t i = 0; i < bn; i++) x[i] <<= t;
-            for(size_t i = 0; i < bn; i++)
-                put_sample(p + ((b0 + i) * ch + c) * bps, w.bits, x[i]);
         }
     }
 #undef NEED
