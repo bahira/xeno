@@ -166,7 +166,7 @@ def main():
         f"- Date: {time.strftime('%Y-%m-%d %H:%M')}",
         f"- Source: Qwen/Qwen4-35B-A3B, shard {args.shard} ({shard.name}, {shard.stat().st_size/1e9:.2f} GB)",
         f"- Method: XENO BF16 codec (`xeno_py.compress_bf16` / `decompress_bf16`, core/xeno_core.h), "
-        f"same path as qwen4_xnt.py pack",
+        f"same path as xnt.py pack",
         f"- Sample: {len(rows)} real tensors, {raw/1e9:.2f} GB raw (deterministic spread across the shard)",
         f"- Machine: i7-7660U 2C/4T, no GPU, shared with the concurrent HF upload/pack process",
         "",

@@ -1,4 +1,4 @@
-name: XENO-SPEAR v3-v6 CI (Bit-Exact & Parity)
+﻿name: XENO-SPEAR v3-v6 CI (Bit-Exact & Parity)
 
 on:
   push:
@@ -121,7 +121,7 @@ jobs:
           OMP_NUM_THREADS: 1
           PYTHONPATH: bindings/python
         run: |
-          # 13 tests (test_qwen4_xnt_stream.py, test_xeno_inf.py) were launched by
+          # 13 tests (test_xnt_stream.py, test_xeno_inf.py) were launched by
           # no job before this step. Tests needing an optional dependency now skip
           # cleanly via pytest.importorskip instead of erroring at collection.
           python -m pytest tests/ -q --maxfail=1

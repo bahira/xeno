@@ -71,7 +71,7 @@ xeno pack weights.pt weights.xeno && xeno info weights.xeno && xeno verify weigh
 ### 2. Multi-Shard MoE Streaming (`attach_xnt_model`)
 
 ```python
-from qwen4_xnt import attach_xnt_model
+from xnt import attach_xnt_model
 
 # Keep hot modules dense while packing cold MoE expert layers in Mode 0x07 RAM (71.71% density)
 attach_xnt_model(model, shard_paths, hot_modules=("lm_head", "embed_tokens"), exact_check=True)
@@ -161,7 +161,7 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 | **Omarchy Local-AI & Podman** | [`integrations/omarchy/`](integrations/omarchy/README.md), [`bahira/omarchy-xeno`](https://github.com/bahira/omarchy-xeno) | Offline Podman `llama-server` + `XENO-OS` sidecar, `local.json` collector preset, Quickshell bar widget/panel & Arch `PKGBUILD` |
 | **CUDA Kernels** | [`core/cuda/`](core/cuda/README.md) | 6 standalone `sm_75+` kernels + [T4 Reproducibility Notebook](papers/notebooks/XENO_T4_REPRODUCIBILITY.ipynb) |
 | **`xenocodec` & `xeno_py`** | [`xeno_py/`](xeno_py/README.md) | PyPI `xenocodec` distribution + Python/PyTorch bindings: `XPv4Index` (`prefilter="auto"`), `XPv4Mmap`, `XPv4PrivateIndex`, `XenoExactKVHead`, `VocabHorizon`, `VectorDB`, `XenoInfLinear` |
-| **CLI & Model Tools** | `cli/`, `qwen4_xnt.py`, `scripts/` | `.xnt` packer/unpacker, multi-shard `attach_xnt_model` (cold compressed + hot MoE experts), and `SHA-256` shard verification |
+| **CLI & Model Tools** | `cli/`, `xnt.py`, `scripts/` | `.xnt` packer/unpacker, multi-shard `attach_xnt_model` (cold compressed + hot MoE experts), and `SHA-256` shard verification |
 | **`llama.cpp` Hook** | [`integrations/llama.cpp/`](integrations/llama.cpp/README.md) | `ggml_compute_forward_mul_mat` hook packing 2D `BF16` matrices lossless (`75.75%` weight RAM, `96.86 tok/s` `pp512`) |
 | **Docs & Roadmap** | [`docs/`](docs/README.md), [`ROADMAP.md`](ROADMAP.md) | Research audits, acceptance gates, [Frontier Wave 2 Plan](docs/PLAN_FRONTIER_WAVE2.md), prioritized roadmap, and interactive hub ([`bahira.github.io/xeno`](https://bahira.github.io/xeno/)) |
 
@@ -172,7 +172,7 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 ## Scope, Compatibility & Honest Limits
 
 - **Lossless `BF16` vs Float32 projection:** Compression on `uint16` BF16 bit-patterns is strictly `memcmp == 0`. Converting a `float32` array via `xeno_py.save()` performs standard round-to-nearest-even `BF16` projection before lossless packing.
-- **Container compatibility:** `.xnt` (`XNT1`) is XENO's native block-indexed container. Stock `vLLM`, `SGLang`, and `ExLlamaV3` require streaming via `load_xnt_into_model()` or unpacking back to `.safetensors` (`python qwen4_xnt.py unpack --shards 1-33`).
+- **Container compatibility:** `.xnt` (`XNT1`) is XENO's native block-indexed container. Stock `vLLM`, `SGLang`, and `ExLlamaV3` require streaming via `load_xnt_into_model()` or unpacking back to `.safetensors` (`python xnt.py unpack --shards 1-33`).
 - **CPU & GPU targets:** `x86_64` (`AVX2`/`AVX-512`) and `ARM64` (`NEON`, verified in CI on `ubuntu-24.04-arm` + `macos-latest` wheels) are supported with bit-exact parity (`memcmp == 0`). CUDA targets (`core/cuda/`) are validated on Tesla T4 (`sm_75`) outside CPU CI; newer architectures (`sm_121`) have no published verification runs yet.
 - **Negative controls & compute trade-offs:**
   - Spectral pruning on dense `lm_head` weights measured `0.91×` (slower than dense baseline).

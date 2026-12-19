@@ -70,7 +70,7 @@ def critic_verify(shard_path, device="cpu"):
 
     Returns (n_tensors, raw_bytes) or raises on a mismatch.
     """
-    from qwen4_xnt import iter_xnt_tensors
+    from xnt import iter_xnt_tensors
     n = raw = 0
     for _name, t in iter_xnt_tensors(shard_path, device=device, verify=True):
         n += 1

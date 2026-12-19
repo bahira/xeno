@@ -50,7 +50,7 @@ with XPv4Mmap.build(vectors, "vectors.xpv4") as mmap_idx:
 
 ```python
 from xeno_py import XenoInfLinear, replace_linear_with_xeno
-from qwen4_xnt import attach_xnt_shard, attach_xnt_model
+from xnt import attach_xnt_shard, attach_xnt_model
 
 replace_linear_with_xeno(model, min_features=512)   # nn.Linear -> Mode 0x07 packed (71.71% dense RAM)
 
@@ -79,7 +79,7 @@ attach_xnt_model(model, shard_paths, hot_modules=("lm_head", "embed_tokens"), ex
 - **No compiler required for wheels:** Windows ships prebuilt `xeno_core.dll`; Linux/macOS wheels bundle `libxeno_core.so` compiled from header-only `xeno_cross.h` (`xeno_py/setup.py`). On Windows source checkouts, `_dll.py` registers DLL search paths and loads the MinGW/MSVC artifact reliably.
 - **Compiler fallback:** If no prebuilt shared library is found, import falls back to `gcc` (`AVX2` + OpenMP on `x86_64`, portable scalar on `Arm64` such as DGX Spark) and caches in the package or temp directory, or falls back to repo `core/`.
 - **Optional PyTorch:** `pip install xenocodec` provides the codec, `VectorDB`, `XPv4Index`, and `XPv4Mmap`; `pip install "xenocodec[torch]"` enables `XenoInfLinear` / `replace_linear_with_xeno` (explicit `ImportError` without Torch).
-- **Zero-copy `.xnt` streaming (`qwen4_xnt.py`, `v0.4.1`):** `iter_xnt_tensors` and `load_xnt_into_model` decode `.xnt` shards **in place** into `torch.bfloat16` via `mmap` `memoryview` slices (using `native.decompress_to_uint16`, `native.decompressor()`, `decompress_bf16_into()`) and verify `SHA-256` directly over `memoryview`. Numbers in [`benchmarks/RESULTS_XNT_STREAM_LOAD.md`](../benchmarks/RESULTS_XNT_STREAM_LOAD.md).
+- **Zero-copy `.xnt` streaming (`xnt.py`, `v0.4.1`):** `iter_xnt_tensors` and `load_xnt_into_model` decode `.xnt` shards **in place** into `torch.bfloat16` via `mmap` `memoryview` slices (using `native.decompress_to_uint16`, `native.decompressor()`, `decompress_bf16_into()`) and verify `SHA-256` directly over `memoryview`. Numbers in [`benchmarks/RESULTS_XNT_STREAM_LOAD.md`](../benchmarks/RESULTS_XNT_STREAM_LOAD.md).
 
 ---
 

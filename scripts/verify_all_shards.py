@@ -16,7 +16,7 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-import qwen4_xnt as qx  # noqa: E402
+import xnt as qx  # noqa: E402
 from huggingface_hub import HfApi, hf_hub_download  # noqa: E402
 
 

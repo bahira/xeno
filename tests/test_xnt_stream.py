@@ -1,7 +1,7 @@
-"""Tests for the zero-copy .xnt streaming loader (qwen4_xnt.py).
+"""Tests for the zero-copy .xnt streaming loader (xnt.py).
 
 Run from the repo root:
-    python -m pytest tests/test_qwen4_xnt_stream.py -q
+    python -m pytest tests/test_xnt_stream.py -q
 
 They build a small synthetic ``.xnt`` shard on the fly (no network, no
 `safetensors` fixture on disk) and check bit-exactness, the non-block-multiple
@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 
 native = q._native()  # works from the repo layout (xeno_py/xeno_py) and the wheel
 

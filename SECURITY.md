@@ -43,7 +43,7 @@ In scope:
 - **Python bindings** (`bindings/python/`, `xeno_py/`): the ctypes/extension
   boundary, buffer handling, and anything that turns untrusted bytes into a
   crash or code execution.
-- **`.xnt` loader** (`qwen4_xnt.py`): parsing of the container header and
+- **`.xnt` loader** (`xnt.py`): parsing of the container header and
   shards. A malformed `.xnt` file must fail cleanly, not corrupt memory.
 - **Packaging**: malicious look-alike packages, or artifacts in the released
   PyPI sdist/wheel that differ from this repository.

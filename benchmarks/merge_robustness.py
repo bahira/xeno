@@ -44,7 +44,7 @@ for s in shards:
 md += [
     "",
     "- Method: XENO BF16 codec (`xeno_py.compress_bf16` / `decompress_bf16`, core/xeno_core.h), "
-    "the exact per-tensor path used by `qwen4_xnt.py pack` for the HF upload.",
+    "the exact per-tensor path used by `xnt.py pack` for the HF upload.",
     f"- Sample: {len(rows)} real tensors across {len(shards)} shards, {raw/1e9:.2f} GB raw.",
     "- Machine: i7-7660U 2C/4T, no GPU; CPU shared with the concurrent HF upload/pack process "
     "(timings noisy, ratios deterministic).",

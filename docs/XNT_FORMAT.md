@@ -1,6 +1,6 @@
 # `.xnt` container format and compatibility policy
 
-Verified against `qwen4_xnt.py` on 2026-12-13 (magic, header layout and parse code).
+Verified against `xnt.py` on 2026-12-13 (magic, header layout and parse code).
 
 ## Layout (XNT1)
 
@@ -13,7 +13,7 @@ offset 8+len: concatenated blobs     (per-tensor XENO-compressed payloads)
 
 The JSON header carries `shard` and `entries`. Each entry describes one tensor
 (`name`, `dtype`, `shape`, `method`, `n`, `lengths`, plus what `verify=True`
-checks - see `qwen4_xnt.py`). The reader mmaps the file and decodes tensors on
+checks - see `xnt.py`). The reader mmaps the file and decodes tensors on
 the fly, so no unpacked `.safetensors` is ever written to disk.
 
 ## Compatibility policy
@@ -23,7 +23,7 @@ the fly, so no unpacked `.safetensors` is ever written to disk.
   added without a format bump.
 - **Any layout change requires a new magic** (`XNT2`). Readers reject unknown
   magics with an explicit error rather than misparsing: the `XNT1` check at
-  `qwen4_xnt.py` raises `ValueError` on a bad magic.
+  `xnt.py` raises `ValueError` on a bad magic.
 - **A reader should accept every magic it knows** and refuse the rest by name,
   never by best effort.
 - Blob payloads are versioned independently by the codec (`method` per entry),

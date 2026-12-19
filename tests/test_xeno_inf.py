@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 torch = pytest.importorskip("torch")
 np = pytest.importorskip("numpy")
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 
 xi = q._pkg().xeno_inf
 

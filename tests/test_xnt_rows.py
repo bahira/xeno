@@ -1,4 +1,4 @@
-"""Row-range decode from a .xnt shard (qwen4_xnt.iter_xnt_rows).
+"""Row-range decode from a .xnt shard (xnt.iter_xnt_rows).
 
 The codec decodes whole 16 384-element blocks; a row range must therefore be
 widened to whole blocks and sliced back. This checks the widening and slicing
@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 
 
 @pytest.fixture()

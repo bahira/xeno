@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch  # noqa: E402
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 XenoInfLinear, load_spear_lib = q._pkg().XenoInfLinear, q._pkg().xeno_inf.load_spear_lib  # noqa: E402
 
 DEFAULT = [

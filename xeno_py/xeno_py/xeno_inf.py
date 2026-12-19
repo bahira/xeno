@@ -15,7 +15,7 @@ either side.
     from xeno_py.xeno_inf import XenoInfLinear, replace_linear_with_xeno
     replace_linear_with_xeno(model, min_features=512)   # every nn.Linear
     # or from a .xnt shard, without ever holding the dense weight:
-    from qwen4_xnt import attach_xnt_shard
+    from xnt import attach_xnt_shard
     attach_xnt_shard(model, "model-00001-of-00033.safetensors.xnt")
 
 Bit-exactness: packing verifies ``memcmp`` on the round-trip by default

@@ -77,7 +77,7 @@ still needs 114 GB of disk before any quantization.
 ### A. llama.cpp GGUF (CPU, or GPU with offload)
 
 ```bash
-python qwen4_xnt.py unpack --shards 1-33                   # ~114 GB of disk
+python xnt.py unpack --shards 1-33                   # ~114 GB of disk
 python convert_hf_to_gguf.py ./Qwen4-35B-A3B-XENO --outfile qwen4-bf16.gguf --outtype bf16
 llama-quantize qwen4-bf16.gguf qwen4-Q4_K_M.gguf Q4_K_M
 llama-cli -m qwen4-Q4_K_M.gguf -ngl 99 -c 4096 -p "Hello"
@@ -108,7 +108,7 @@ model = AutoModelForCausalLM.from_pretrained(path, quantization_config=bnb,
 ### D. Native XENO (no quantization, largest machines)
 
 ```python
-from qwen4_xnt import load_xnt_into_model
+from xnt import load_xnt_into_model
 load_xnt_into_model(model, path, device="cuda", verify=True)   # bit-exact BF16
 ```
 

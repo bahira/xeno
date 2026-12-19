@@ -24,7 +24,7 @@ if os.name == "nt":
 
 import torch  # noqa: E402
 
-import qwen4_xnt as qx  # noqa: E402
+import xnt as qx  # noqa: E402
 
 
 def main():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test for qwen4_xnt.iter_xnt_tensors: bit-exact streaming load + mmap cleanup.
+"""Regression test for xnt.iter_xnt_tensors: bit-exact streaming load + mmap cleanup.
 
 Builds a one-tensor synthetic XNT1 shard, loads it with verify=True, and closes
 the generator while it is suspended to prove the mmap is released (this raised
@@ -18,8 +18,8 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from qwen4_xnt import MAGIC, iter_xnt_tensors  # noqa: E402
-from qwen4_xnt import _xp  # noqa: E402  (repo layout falls back to `import xeno_py`)
+from xnt import MAGIC, iter_xnt_tensors  # noqa: E402
+from xnt import _xp  # noqa: E402  (repo layout falls back to `import xeno_py`)
 
 xp = _xp()
 

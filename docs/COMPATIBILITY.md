@@ -38,7 +38,7 @@ loaded.
 
 | Format | Status |
 |---|---|
-| `.xnt` (`XNT1`) | XENO's own container. Read by `qwen4_xnt.py`; **not** readable by ExLlamaV3, vLLM or SGLang directly |
+| `.xnt` (`XNT1`) | XENO's own container. Read by `xnt.py`; **not** readable by ExLlamaV3, vLLM or SGLang directly |
 | safetensors | Supported as input (`pack`) and output (`unpack`) |
 | GGUF | Loader support in `integrations/llm.asm/` for Qwen3/Llama shapes |
 | EXL3 / `mul1` | **Not produced.** EXL3 is studied only as an inspiration in `benchmarks/RESULTS_WHT.md` |

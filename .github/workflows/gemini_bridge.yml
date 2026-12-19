@@ -1,4 +1,4 @@
-name: Gemini Bridge
+﻿name: Gemini Bridge
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
         description: 'ID de ligne dans Google Sheets'
         required: true
       task:
-        description: 'Tâche : ping | hf_audit | hf_verify_shard | hf_pack_shard | xeno_ci'
+        description: 'TÃ¢che : ping | hf_audit | hf_verify_shard | hf_pack_shard | xeno_ci'
         required: true
       args:
         description: 'hf_verify_shard : 1 shard (ex: 33) | hf_pack_shard : shard ou plage (ex: 1-3)'
@@ -39,7 +39,7 @@ jobs:
 
             case "$TASK" in
               ping)
-                echo "ping OK depuis $(hostname) a $(date -u +%Y-%m-%dT%H:%M:%SZ) — test de la boucle de callback uniquement."
+                echo "ping OK depuis $(hostname) a $(date -u +%Y-%m-%dT%H:%M:%SZ) â€” test de la boucle de callback uniquement."
                 ;;
 
               hf_audit)
@@ -72,12 +72,12 @@ jobs:
               hf_verify_shard)
                 SHARD="${ARGS:-33}"
                 case "$SHARD" in
-                  ''|*[!0-9]*) echo "hf_verify_shard attend UN numéro de shard (recu: '$SHARD') : un shard = ~2.3 GB téléchargés + ~3.4 GB décompressés, le runner n'en tient pas trois."; exit 1 ;;
+                  ''|*[!0-9]*) echo "hf_verify_shard attend UN numÃ©ro de shard (recu: '$SHARD') : un shard = ~2.3 GB tÃ©lÃ©chargÃ©s + ~3.4 GB dÃ©compressÃ©s, le runner n'en tient pas trois."; exit 1 ;;
                 esac
                 NAME=$(printf 'model-%05d-of-00033.safetensors.xnt' "$SHARD")
                 pip install -q ./xeno_py torch safetensors numpy huggingface_hub
                 python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('ichibanm/Qwen4-35B-A3B-XENO', '$NAME', local_dir='qwen4-work')"
-                python3 qwen4_xnt.py unpack --shards "$SHARD"
+                python3 xnt.py unpack --shards "$SHARD"
                 ;;
 
               hf_pack_shard)
@@ -87,7 +87,7 @@ jobs:
                 fi
                 SHARD="${ARGS:-1}"
                 pip install -q ./xeno_py torch safetensors numpy huggingface_hub
-                python3 qwen4_xnt.py pack --publish --shards "$SHARD"
+                python3 xnt.py pack --publish --shards "$SHARD"
                 ;;
 
               xeno_ci)
@@ -151,7 +151,7 @@ jobs:
           if printf '%s' "$RESPONSE" | jq -e '.ok == true' >/dev/null 2>&1; then
             echo "Callback OK : job=$JOB_ID statut=$(printf '%s' "$RESPONSE" | jq -r '.status // "?"')"
           else
-            echo "::warning::Le script a repondu mais sans {ok:true}. L'ecriture dans le Sheet a pu ou ne pas avoir lieu — verifie la ligne $JOB_ID."
+            echo "::warning::Le script a repondu mais sans {ok:true}. L'ecriture dans le Sheet a pu ou ne pas avoir lieu â€” verifie la ligne $JOB_ID."
             echo "::warning::Si la reponse est une page HTML 'Page Not Found', c'est que le doPost de l'Apps Script n'a pas de return sur le chemin succes (voir docs/BRIDGE.md)."
             echo "Debut de la reponse : $(printf '%s' "$RESPONSE" | head -c 200)"
           fi

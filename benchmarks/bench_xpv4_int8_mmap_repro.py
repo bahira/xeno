@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "xeno_py"))
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 from xeno_py import VectorDB, XPv4Index, XPv4Mmap, xeno_inf as xi  # noqa: E402
 
 

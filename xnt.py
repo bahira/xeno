@@ -10,15 +10,15 @@ offset and the sha256 of the original bytes, so both streaming load and unpack
 can verify every tensor bit-for-bit.
 
 Direct PyTorch / Transformers loading (ZERO .safetensors disk unpacking):
-  from qwen4_xnt import load_xnt_into_model
+  from xnt import load_xnt_into_model
   load_xnt_into_model(model, shard_dir="./qwen4-xeno", device="cuda")
 
 CLI Usage:
-  python qwen4_xnt.py pack    --shards 33
-  python qwen4_xnt.py unpack  --shards 33            # optional safetensors rebuild
+  python xnt.py pack    --shards 33
+  python xnt.py unpack  --shards 33            # optional safetensors rebuild
   # any HF-style model: shard names/count come from its index, not from Qwen4
-  python qwen4_xnt.py pack --work ./my-model --index ./my-model/model.safetensors.index.json --shards 1-4
-  python qwen4_xnt.py pack    --shards 33 --publish  # pack then upload
+  python xnt.py pack --work ./my-model --index ./my-model/model.safetensors.index.json --shards 1-4
+  python xnt.py pack    --shards 33 --publish  # pack then upload
   python benchmarks/bench_xnt_load.py --file model-00001-of-00033.safetensors.xnt
 
 HF_TOKEN must be set for --publish. Source repo: Qwen/Qwen4-35B-A3B (Apache-2.0).

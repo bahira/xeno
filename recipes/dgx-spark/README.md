@@ -89,7 +89,7 @@ To serve the XENO artifact specifically, rebuild safetensors first (on the Spark
 works through the scalar path, slowly; on x86_64 it uses AVX2):
 
 ```bash
-python qwen4_xnt.py unpack --shards 1-33   # ~114 GB disk
+python xnt.py unpack --shards 1-33   # ~114 GB disk
 ```
 
 ---

@@ -2,7 +2,7 @@
 
 Both paths are implemented here so the comparison stays honest and does not
 depend on git history: ``legacy`` is a verbatim copy of the pre-v0.9.2
-``iter_xnt_tensors`` body from ``qwen4_xnt.py`` (``bytes()``/``bytearray()``
+``iter_xnt_tensors`` body from ``xnt.py`` (``bytes()``/``bytearray()``
 slices, ``np.frombuffer``, ``.reshape(...).copy()``, ``ctypes.string_at``
 hashing), ``fast`` is the current loader.
 
@@ -32,8 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch  # noqa: E402
 
-import qwen4_xnt  # noqa: E402
-from qwen4_xnt import _native as _get_native  # noqa: E402
+import xnt  # noqa: E402
+from xnt import _native as _get_native  # noqa: E402
 
 native = _get_native()
 
@@ -66,7 +66,7 @@ def iter_xnt_tensors_legacy(path, *, verify=False):
                     plen = e["payload_len"]
                     payload = np.frombuffer(mv[lo:lo + plen], dtype=np.uint8)
                     offsets = bytes(mv[lo + plen:hi])
-                    arr = qwen4_xnt._xp().decompress_bf16(payload, offsets, e["n"])
+                    arr = xnt._xp().decompress_bf16(payload, offsets, e["n"])
                     t = torch.from_numpy(arr.reshape(e["shape"]).copy()).view(torch.bfloat16)
                 else:
                     t = torch.frombuffer(bytearray(mv[lo:hi]),
@@ -115,7 +115,7 @@ def _decode_one(e, mv, body_off, verify, *, use_native=True):
         t = src.reshape(tuple(e["shape"])).clone()
     ok = None
     if verify:
-        ok = qwen4_xnt.tensor_digest(t) == e["sha256"]
+        ok = xnt.tensor_digest(t) == e["sha256"]
     return e["name"], t, ok
 
 
@@ -130,7 +130,7 @@ def load_fast(path, *, verify=False, runner=None):
                 raise ValueError(f"SHA-256 mismatch on {name}")
             out.append(t)
     finally:
-        qwen4_xnt._close_mmap(mv, mm, fp)
+        xnt._close_mmap(mv, mm, fp)
     return out
 
 

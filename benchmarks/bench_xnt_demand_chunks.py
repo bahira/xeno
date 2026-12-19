@@ -33,7 +33,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "xeno_py"))
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 
 
 def build_shard(path, layers, hidden, vocab, experts, seed=0):

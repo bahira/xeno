@@ -1,4 +1,4 @@
-"""Generic (non-Qwen4) shard handling for qwen4_xnt.py.
+"""Generic (non-Qwen4) shard handling for xnt.py.
 
 The shard names and count must come from a model's own
 ``model.safetensors.index.json`` instead of the hardcoded Qwen4 values, and a
@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 
-import qwen4_xnt as q  # noqa: E402
+import xnt as q  # noqa: E402
 
 
 def test_index_drives_names_and_roundtrip(tmp_path, monkeypatch):

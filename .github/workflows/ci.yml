@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 on: [push, workflow_dispatch]
 
 jobs:
@@ -107,16 +107,16 @@ jobs:
         run: ./xeno_lib
       - name: XENO-OS v2 (LD_PRELOAD VFS bit-exact, tous conteneurs)
         run: bash tests/osfs_test.sh
-      - name: XENO-OS v2 rejoué en mode LAZY forcé (budget 1 Mio -> évictions permanentes)
+      - name: XENO-OS v2 rejouÃ© en mode LAZY forcÃ© (budget 1 Mio -> Ã©victions permanentes)
         if: success() || failure()
         run: XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 bash tests/osfs_test.sh
-      - name: XENO-OS v3 LAZY (read/mmap/stdio, mémoire bornée, EIO/SIGBUS sur corruption)
+      - name: XENO-OS v3 LAZY (read/mmap/stdio, mÃ©moire bornÃ©e, EIO/SIGBUS sur corruption)
         if: success() || failure()
         run: bash tests/osfs_lazy_test.sh
-      - name: XL (xeno-lang) exécuté dans XENO-OS (eager + lazy stdio + lazy mmap)
+      - name: XL (xeno-lang) exÃ©cutÃ© dans XENO-OS (eager + lazy stdio + lazy mmap)
         if: success() || failure()
         run: bash tests/osfs_xl_test.sh
-      - name: Décodeur v7 assembleur (bit-exact vs C intrinsics)
+      - name: DÃ©codeur v7 assembleur (bit-exact vs C intrinsics)
         if: success() || failure()
         run: |
           gcc -O2 -mavx2 -c osfs/asm/xeno_v7_dec_blk_asm.S -o /tmp/xeno_v7_asm.o
@@ -129,7 +129,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: NASM
         run: sudo apt-get update -qq && sudo apt-get install -y -qq nasm
-      - name: XENO dans llm.asm/00-engine (décodeur NASM, loader BF16/XNF2, CLI, non-régression upstream)
+      - name: XENO dans llm.asm/00-engine (dÃ©codeur NASM, loader BF16/XNF2, CLI, non-rÃ©gression upstream)
         run: bash tests/llmasm_xeno_test.sh
 
   windows:
@@ -262,7 +262,7 @@ jobs:
         run: |
           # xeno_py/tests/test_xeno_py.py skips itself when the compiled
           # xeno_spear_v3 library is absent, which is expected here.
-          python -m pytest tests/test_qwen4_xnt_generic.py tests/test_qwen4_xnt_stream.py \
+          python -m pytest tests/test_xnt_generic.py tests/test_xnt_stream.py \
             tests/test_xeno_inf.py tests/test_notebooks_syntax.py tests/test_xpv4_mcp.py \
             tests/test_vocab_horizon.py tests/test_exact_kv.py tests/test_xnt_rows.py \
             tests/test_omarchy_integration.py \
