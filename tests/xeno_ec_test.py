@@ -121,6 +121,31 @@ def heal_case(exe, tmp):
     print("PASS heal: 4 corrupted shards (only 5 valid, K=6) -> refused, nothing written")
 
 
+def regen_case(exe, tmp):
+    # Regenerate ONE shard from any K others, bit-identical to the original.
+    rng = random.Random(20261221)
+    original = rng.randbytes(120000)
+    src = tmp / "regen.bin"
+    src.write_bytes(original)
+    prefix = tmp / "regen_shard"
+    assert run(exe, "encode", src, 4, 2, prefix).returncode == 0
+    shards = [Path(f"{prefix}.{i}") for i in range(6)]
+    saved = {i: shards[i].read_bytes() for i in range(6)}
+    for target in (0, 3, 5):  # data shard, data shard, parity shard
+        others = [p for i, p in enumerate(shards) if i != target]
+        out = tmp / f"regen_{target}.shard"
+        r = run(exe, "regen", out, target, *others)
+        assert r.returncode == 0, (target, r.returncode, r.stderr)
+        assert out.read_bytes() == saved[target], f"regenerated shard {target} differs"
+    print("PASS regen: shards 0 (data), 3 (data), 5 (parity) rebuilt bit-identically from the other 5")
+    # Out-of-range target and too few shards rejected.
+    r = run(exe, "regen", tmp / "x.shard", 6, *shards)
+    assert r.returncode != 0
+    r = run(exe, "regen", tmp / "y.shard", 0, *shards[:3])
+    assert r.returncode != 0
+    print("PASS regen: out-of-range target and < K shards rejected")
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as td:
@@ -129,6 +154,7 @@ def main():
         encode_decode_case(exe, tmp, "ec6x3", 600_001, 6, 3, {2, 4, 7}, 20261219)
         hostile_header_case(exe, tmp)
         heal_case(exe, tmp)
+        regen_case(exe, tmp)
     print("ALL ERASURE-CODING TESTS PASS")
 
 

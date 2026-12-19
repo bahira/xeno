@@ -145,6 +145,15 @@ artefacts du run.
   décodeur XN27 - il détecte toute corruption des octets sur disque, ce qui est
   le cas d'un téléchargement.
 
+## Bonus livré depuis le Top 25
+
+- **#13 régénération d'un shard EC unique** : `xeno_ec regen <out> <index> <shards...>` -
+  la ligne du générateur de la cible est une combinaison linéaire des K lignes
+  disponibles, donc le shard cible est la même combinaison des shards, sans
+  reconstruire le fichier. Mesuré : shards 0 (donnée), 3 (donnée) et 5
+  (parité) reconstruits bit-identiques depuis les 5 autres ; index hors borne
+  et < K shards rejetés.
+
 ## Parkés (avec la raison et l'endroit où ils revivent)
 
 - **#3 KV cache à parité** : la vraie KV nécessite un modèle chargé et, pour la

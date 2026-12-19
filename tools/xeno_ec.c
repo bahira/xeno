@@ -305,6 +305,54 @@ static int cmd_decode(int argc, char **argv) {
     return 0;
 }
 
+// Regenerate a single shard from any K others: the generator row of the
+// target is a linear combination of the K selected rows, so the same
+// combination of the shards is the target shard (no full-file rebuild).
+static int cmd_regen(int argc, char **argv) {
+    if (argc < 5) die("usage: xeno_ec regen <out_shard> <target_index> <shard files...>", NULL);
+    const char *out_path = argv[2];
+    char *end = NULL;
+    unsigned long target = strtoul(argv[3], &end, 10);
+    if (!end || *end) die("bad target index", argv[3]);
+    ShardSet ss;
+    double t0 = now_s();
+    gather_shards(argc - 1, argv + 1, &ss);
+    if (target >= (unsigned long)(ss.K + ss.M)) die("target index outside K+M", argv[3]);
+    if (ss.sel_n < (size_t)ss.K) die("not enough distinct shards to regenerate", NULL);
+    int K = ss.K;
+    uint8_t *inv = xmalloc((size_t)K * (size_t)K);
+    if (!invert_matrix(K, ss.idx_sel, inv)) die("singular shard set (corrupt headers?)", NULL);
+    uint8_t grow[256];
+    for (int c = 0; c < K; c++)
+        grow[c] = ((int)target < K) ? (uint8_t)((int)target == c ? 1 : 0)
+                                   : ginv((uint8_t)((int)target ^ c));
+    uint8_t w[256] = {0};
+    for (int r = 0; r < K; r++) {
+        uint8_t acc = 0;
+        for (int c = 0; c < K; c++) acc ^= gmul(grow[c], inv[(size_t)c * K + r]);
+        w[r] = acc;
+    }
+    uint8_t *out = xmalloc((size_t)ss.S);
+    memset(out, 0, (size_t)ss.S);
+    for (int r = 0; r < K; r++) {
+        if (!w[r]) continue;
+        const uint8_t *src = ss.data_sel[r];
+        for (size_t j = 0; j < (size_t)ss.S; j++)
+            if (src[j]) out[j] ^= gmul(w[r], src[j]);
+    }
+    uint8_t *file = xmalloc(EC_HDR + (size_t)ss.S);
+    make_header(file, K, ss.M, (int)target, ss.orig, ss.S, ss.sha);
+    if (ss.S) memcpy(file + EC_HDR, out, (size_t)ss.S);
+    write_all(out_path, file, EC_HDR + (size_t)ss.S);
+    double t1 = now_s();
+    printf("regenerated shard %lu (K=%d M=%d) from %zu shards in %.3f ms\n",
+           target, K, ss.M, ss.sel_n, (t1 - t0) * 1e3);
+    printf("REGEN PASS\n");
+    free(file); free(out); free(inv);
+    shards_free(&ss);
+    return 0;
+}
+
 static uint64_t comb_count(uint32_t n, uint32_t k) {
     uint64_t c = 1;
     for (uint32_t i = 1; i <= k; i++) {
@@ -367,6 +415,7 @@ int main(int argc, char **argv) {
         return cmd_decode(argc, argv);
     }
     if (!strcmp(argv[1], "heal")) return cmd_heal(argc, argv);
+    if (!strcmp(argv[1], "regen")) return cmd_regen(argc, argv);
     die("unknown command", argv[1]);
     return 1;
 }
