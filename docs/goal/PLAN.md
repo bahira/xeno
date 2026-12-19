@@ -77,3 +77,15 @@ claim before it is accepted.
 - A number ships with its command and raw output, or it does not ship.
 - Subagents get exact scopes, verified paths and what NOT to touch; their findings are
   reviewed before acceptance.
+
+## Third stretch - continue until 07:00 (started ~02:45)
+
+| # | Milestone | Done criterion | Type |
+|---|---|---|---|
+| M7 | Fix the ppl SIGILL (#83) | ppl workflow green, or the issue carries the exact cause | quick win |
+| M8 | .xnt batch 2: Qwen2.5-0.5B-Instruct, SmolLM2-360M/1.7B (all BF16, verified from their headers) | each HF repo verified with its .xnt | publish |
+| M9 | Ledger + docs updated | this file and the showcase journal carry tonight's runs | wrap-up |
+
+Progress:
+- [x] M7 fix pushed (48952b3): llama-cpp-python from the baseline-safe CPU index; ppl rerun 50435646548 dispatched.
+- [ ] M8 runs 50435682586 (Qwen 0.5B), 50435707208 (SmolLM2-360M), 50435710145 (SmolLM2-1.7B) dispatched.
