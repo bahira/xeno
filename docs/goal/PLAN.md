@@ -10,9 +10,9 @@ commit and push everything.
 |---|---|---|---|---|
 | M1 | Issue #86 - mmap bundle extraction (zero copy, bounded RSS) | `xeno_bundle extract` maps the archive (and the output) instead of malloc-ing the entry; `tests/xeno_bundle_test.py` passes, gains a large-entry check where measured peak RSS << raw size; bit-exact output; hostile/corruption rejects unchanged | yes | DONE - CI 50487011218: 64 MB raw and 50 MB XN27 (mode 4) extracted under a 16 MiB heap cap |
 | M2 | Issue #85 - `xeno_vdiff merge` (three-way, conflict detection) | diff3 over chunk hashes: clean merges, one-side edits, both-sides identical edits; real conflicts reported with ranges and no output written; merged manifest is a valid XCM1 with honest whole-file SHA-256; new checks in `tests/xeno_vdiff_test.py` pass | no | DONE - CI 50487011218 (normal + ASAN/LSan + OOM variants) |
-| M3 | Tracker + docs | `docs/VERIFIED.md` records the measured numbers with the local commands; issues #85/#86 get a proof comment; milestone #16 updated; commit pushed to `main` | yes | in progress |
-| M4 | CI proof | GitHub Actions `integrity.yml` run on the pushed commit is green (the only accepted proof for numbers we publish) | no | DONE - run 50487011218 on a02a90c |
-| M5 | Stretch - #68/#69 review | Read each acceptance criterion and map it to published evidence; close only what is verifiably complete, otherwise leave a status comment | no | pending |
+| M3 | Tracker + docs | `docs/VERIFIED.md` records the measured numbers with the local commands; issues #85/#86 get a proof comment; milestone #16 updated; commit pushed to `main` | yes | DONE - #85/#86 closed with evidence, VERIFIED.md + Pages updated, everything pushed |
+| M4 | CI proof | GitHub Actions `integrity.yml` run on the pushed commit is green (the only accepted proof for numbers we publish) | no | DONE - run 50487011218 on a02a90c, then 50487709572 after the per-mode workspace reduction |
+| M5 | Stretch - #68/#69 review | Read each acceptance criterion and map it to published evidence; close only what is verifiably complete, otherwise leave a status comment | no | DONE - both kept open (real lm_head pruning 7.2-7.7% < 45%; L0-L23 / 16K-64K not evaluated), status comments posted |
 
 ## Execution notes
 
