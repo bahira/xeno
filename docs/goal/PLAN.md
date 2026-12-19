@@ -43,3 +43,35 @@ the remaining time).
       tANS engine, limits, determinism, golden vectors, versioning).
 - [ ] M7 - Top 10 #3 + docs sync + Pages + HF ledger (Top 10 #3 written:
       docs/TOP10-MUSTHAVES-3-2026-12-19.md; VERIFIED updated)
+
+---
+
+## Second ledger - ecosystem harvest (same night, separate session)
+
+﻿# GOAL PLAN - ecosystem harvest (2026-12-19)
+
+**Objective:** survey every repository on the `bahira` GitHub account, extract what can
+serve (code, data, measured results, tools), and build one capstone that actually uses
+the harvest - locally verifiable, no GPU required, no unmeasured number.
+
+**Method:** GOAL mode - milestones tracked here and as GitHub issues, wide surveys done
+by parallel subagents writing to `docs/goal/*.md`, Socratic review of every delivered
+claim before it is accepted.
+
+## Milestones
+
+| # | Milestone | Done when | Type |
+|---|---|---|---|
+| M1 | Account inventory | every repo listed with one line: what it is, state, ecosystem group (`survey-account.md`) | quick win - DONE |
+| M2 | Deep survey of the active XENO ecosystem | 3 non-overlapping subagent surveys (`survey-core.md`, `survey-research.md`, `survey-xpv4.md`), each sourced file:line, reviewed by me | swarm - DONE |
+| M3 | Reusable-pieces catalog | `usable-pieces.md`: each piece with its source path, what it does, how it could serve us, cost to integrate | harvest - DONE |
+| M4 | Capstone design | `DESIGN.md`: the one thing to build, its gate, why it is "fou", what it uses | decision - DONE |
+| M5 | Capstone build | code committed locally, runs end to end | build - DONE |
+| M6 | Verify + review | every number in the capstone output comes from a real run; Socratic pass recorded; final table | gate - DONE |
+
+## Ground rules
+
+- No push, PR or publication without explicit approval - local commits and docs only.
+- A number ships with its command and raw output, or it does not ship.
+- Subagents get exact scopes, verified paths and what NOT to touch; their findings are
+  reviewed before acceptance.
