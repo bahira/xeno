@@ -1,4 +1,4 @@
-// xeno_audio.c - WAV-aware lossless audio codec: FLAC-style prediction with a
+﻿// xeno_audio.c - WAV-aware lossless audio codec: FLAC-style prediction with a
 // per-block choice between partitioned Rice and the XENO auto-router.
 //
 //   xeno_audio c in.wav out.xna    compress
@@ -6,7 +6,7 @@
 //   xeno_audio t in.wav           roundtrip proof + baseline XENO on the raw wav
 //   xeno_audio i in.xna           info
 //
-// Container XNA2 keeps the WAV header/trailer verbatim, so the decoded file is
+// Container XNA3 keeps the WAV header/trailer verbatim, so the decoded file is
 // byte-identical to the input. Per channel, per BLOCK frames: wasted-bit shift,
 // a predictor (FLAC fixed order 0..4, or LPC via Levinson-Durbin up to order 32,
 // whichever has the smallest sum |residual|), then the int32 residual stream is
@@ -308,7 +308,7 @@ static void buf_u8(Buf *o, uint8_t v){ buf_put(o, &v, 1); }
 static void buf_u16(Buf *o, uint16_t v){ uint8_t t[2]; wr16(t, v); buf_put(o, t, 2); }
 static void buf_u32(Buf *o, uint32_t v){ uint8_t t[4]; wr32(t, v); buf_put(o, t, 4); }
 
-// Compress one WAV into an XNA2 container.
+// Compress one WAV into an XNA3 container.
 static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
     Wav w = wav_parse(wav, n);
     if(!w.ok){ fprintf(stderr, "xeno_audio: not a PCM WAV\n"); exit(1); }
@@ -394,7 +394,7 @@ static size_t encode(const uint8_t *wav, size_t n, uint8_t **out){
 }
 
 static size_t decode(const uint8_t *in, size_t n, uint8_t **out){
-    if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "xeno_audio: not an XNA2 stream\n"); exit(1); }
+    if(n < 5 || memcmp(in, MAGIC, 4)){ fprintf(stderr, "xeno_audio: not an XNA3 stream\n"); exit(1); }
     size_t off = 4;
     uint8_t kind = in[off++];
     if(n - off < 32){ fprintf(stderr, "xeno_audio: truncated stream\n"); exit(1); }
