@@ -20,6 +20,11 @@ trous restants - sécurité du store, preuve du log, flux borné en mémoire.
 | 9 | `xeno_seal` en flux borné en mémoire | Sceller/vérifier un fichier plus gros que la RAM (lecture par blocs), là où tout le reste du parc lit en RAM. | M |
 | 10 | Tableau de ratios reproductible en CI (artefact) | Un tableau stable par corpus et par outil (jamais de ms de runner) publié comme artefact : les régressions de ratio deviennent visibles commit par commit. | S |
 
+## Statut
+
+- #1 livré la nuit même : `xeno_cdc verify-store` (test CI : store propre PASS,
+  chunk corrompu nommé et FAIL). Les 9 autres restent des pistes.
+
 ## Notes
 
 - #1 est le pendant lecture du store : `xeno_cdc get` vérifie déjà chaque chunk

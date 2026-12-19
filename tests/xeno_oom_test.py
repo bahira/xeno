@@ -81,7 +81,8 @@ def make_workload(name: str, tmp: Path, exe: Path):
         return [["encode", blob, 4, 2, tmp / "sh"]]
     if name == "cdc":
         return [["add", tmp / "store", blob, tmp / "m.xcm"],
-                ["get", tmp / "store", tmp / "m.xcm", tmp / "out.bin"]]
+                ["get", tmp / "store", tmp / "m.xcm", tmp / "out.bin"],
+                ["verify-store", tmp / "store"]]
     if name == "gc":
         # Store and manifest prepared without injection by setup().
         return [[tmp / "store", tmp / "pre.xcm"]]

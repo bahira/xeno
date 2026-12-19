@@ -124,6 +124,19 @@ def main():
         cp.write_bytes(good)
         print("PASS missing store chunk rejected, nothing written")
 
+        # verify-store: the store audits itself against its own names.
+        r = run(exe, "verify-store", store)
+        assert r.returncode == 0 and "VERIFY-STORE PASS" in r.stdout
+        n_files = len([p for p in store.iterdir() if p.is_file()])
+        assert f"{n_files} chunk(s)" in r.stdout, r.stdout
+        cp.write_bytes(bytes(bad))
+        r = run(exe, "verify-store", store)
+        assert r.returncode != 0 and "VERIFY-STORE FAIL" in r.stdout
+        assert "corrupt chunk" in r.stderr and hv.hex() in r.stderr
+        cp.write_bytes(good)
+        assert run(exe, "verify-store", store).returncode == 0
+        print("PASS verify-store: clean store passes, one corrupted chunk named and rejected")
+
         # Hostile manifests based on rev1 manifest.
         raw = m1["raw"]
         hostile = []

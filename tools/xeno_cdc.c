@@ -10,6 +10,7 @@
 //
 //   xeno_cdc add <store_dir> <file> <manifest>   (mkdirs store_dir if missing)
 //   xeno_cdc get <store_dir> <manifest> <out>
+//   xeno_cdc verify-store <store_dir>            (audit every stored chunk)
 //
 // Manifest (LE): 60-byte header "XCM1" | u32 version=1 | u32 flags=0 |
 //   u32 n_chunks | u32 reserved=0 | u64 orig_size | u8 sha_whole[32];
@@ -24,6 +25,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #ifdef _WIN32
 #include <direct.h>
 #define MKDIR(p) _mkdir(p)
@@ -338,13 +340,69 @@ static int cmd_get(int argc, char **argv) {
     return 0;
 }
 
+// Audit the store itself: every chunk file must hash to its own name.  This
+// catches silent corruption in chunks that no manifest has re-read yet.
+static int is_hex64(const char *s) {
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return s[64] == '\0';
+}
+
+static int cmd_verify_store(int argc, char **argv) {
+    if (argc != 3) die("usage: xeno_cdc verify-store <store_dir>", NULL);
+    const char *store = argv[2];
+    DIR *dp = opendir(store);
+    if (!dp) die("cannot open store directory", store);
+    struct dirent *de;
+    uint8_t *buf = xmalloc(CDC_MAX);
+    uint64_t n_chunks = 0, bytes = 0, n_other = 0, n_bad = 0;
+    size_t slen = strlen(store);
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        char *path = xmalloc(slen + strlen(name) + 2);
+        sprintf(path, "%s/%s", store, name);
+        struct stat st;
+        if (stat(path, &st) != 0) { free(path); closedir(dp); die("stat failed on store entry", name); }
+        if (S_ISDIR(st.st_mode) || !is_hex64(name)) { n_other++; free(path); continue; }
+        FILE *f = fopen(path, "rb");
+        if (!f) { free(path); closedir(dp); die("cannot open chunk", name); }
+        size_t len = fread(buf, 1, CDC_MAX, f);
+        int extra = fgetc(f) != EOF;
+        int err = ferror(f);
+        fclose(f);
+        free(path);
+        n_chunks++;
+        bytes += len;
+        uint8_t h[32];
+        char hex[65];
+        sha_buf(buf, len, h);
+        sha256_hex(h, hex);
+        if (extra || err || len > CDC_MAX || strcmp(hex, name) != 0) {
+            n_bad++;
+            fprintf(stderr, "xeno_cdc: corrupt chunk %s (content hashes to %s)\n", name, hex);
+        }
+    }
+    closedir(dp);
+    free(buf);
+    printf("verify-store: %llu chunk(s) (%llu bytes), %llu other entr(ies), %llu corrupt\n",
+           (unsigned long long)n_chunks, (unsigned long long)bytes,
+           (unsigned long long)n_other, (unsigned long long)n_bad);
+    if (n_bad) { printf("VERIFY-STORE FAIL\n"); return 1; }
+    printf("VERIFY-STORE PASS\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xeno_cdc add|get ...\n");
+        fprintf(stderr, "usage: xeno_cdc add|get|verify-store ...\n");
         return 1;
     }
     if (!strcmp(argv[1], "add")) return cmd_add(argc, argv);
     if (!strcmp(argv[1], "get")) return cmd_get(argc, argv);
+    if (!strcmp(argv[1], "verify-store")) return cmd_verify_store(argc, argv);
     die("unknown command", argv[1]);
     return 1;
 }
