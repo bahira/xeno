@@ -26,7 +26,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install transformers datasets huggingface_hub llama-cpp-python
+          pip install transformers datasets huggingface_hub
+          # the default prebuilt llama-cpp-python wheel can carry AVX-512 code the
+          # runner CPU lacks -> SIGILL (issue #83); the CPU index is baseline-safe
+          pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
 
       - name: Fetch llama.cpp prebuilt (b13171)
         run: |
