@@ -69,3 +69,38 @@ mesuré ne suffit jamais. C'est exactement ce que fait #72 pour les activations.
 | `nf4_dequant` apporte une accélération encore à prendre | NON - constante déjà hoistée dans `tfq.py` |
 | Chebyshev certifié (#72) | OUI, déjà livré et testé (`xeno_act_certified.h`) |
 | `discover` utile pour trouver des formes fermées sur nos cibles | À ce jour NON sur nos cibles testées (exp : identité ; rsqrt : gate rejeté) ; reste pertinent sur des cibles composites sans forme connue |
+
+## Applicabilité GPU du modèle de coût (vérifié 2026-12-19)
+
+Le modèle 20 ALU/transcendantale est un modèle CPU : sur NVIDIA, `exp` passe par le SFU
+(≈ 4 ALU-équivalents, pipe séparé qui se recouvre avec les FMA). Superspear le sait :
+`transcendentalCost` est documenté « set to 1 for bandwidth-bound GPUs ». Relancé avec
+`transcendentalCost: 1` sur `exp(x)`, `discover` retrouve `exp(x)` et le coût affiché
+reste 20 - le paramètre influence la recherche, pas l'affichage (aucune preuve mesurée
+d'un effet).
+
+Dérivation roof-line sur nos données T4 (`docs/data/t4_v11_vh2stage_2026-12-17.json`) :
+un GEMV lm_head fp16 (V=151936, D=896) lit 259.7 MiB et fait 272.3 MFLOP par token,
+soit une intensité arithmétique de exactement 1.00 FLOP/octet. Le point de crête de la T4
+(320 GB/s) est 203.1 FLOP/octet en tensor fp16 et 25.4 en cœur fp32 : la charge est
+memory-bound de 25 à 200x par construction, et ne contient aucune transcendantale.
+
+| mesure T4 | temps | % du pic bande passante (plancher 0.851 ms) |
+|---|---|---|
+| cuBLAS fp16 | 2.007 ms | 42.4 % |
+| cuBLAS fp32 | 2.132 ms | 39.9 % |
+| vh2 (7.67 % élagué, ~251 MB lus) | 5.097 ms | 15.4 % |
+
+L'écart avec cuBLAS est donc un écart d'efficacité mémoire (motif d'accès, occupation),
+pas d'arithmétique. Le synthétique D896_M128 le confirme : 5/2374 pages lues (ratio
+d'octets 475x) donne 58.57x - l'élagage convertit les octets en temps, partiellement
+(latence et queue non éliminées).
+
+Rejeu local des fast slots sur nos domaines certifiés (silu |x|<=4, gelu |x|<=2sqrt2) :
+
+| fast slot | erreur max mesurée | borne certifiée xeno | écart |
+|---|---|---|---|
+| silu `1.016356*relu(x)-0.15849` | 1.585e-01 | 3.442e-07 | 4.6e5 x pire |
+| gelu `1.010719*relu(x)-0.057684` | 1.205e-01 | 3.602e-10 | 3.3e8 x pire |
+
+Confirmation chiffrée qu'elles ne peuvent pas entrer dans nos chemins exacts.
