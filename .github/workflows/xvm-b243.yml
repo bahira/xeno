@@ -150,10 +150,11 @@ jobs:
           if [ $rc -ne 0 ]; then exit 1; fi
           sha_orig=$(sha256sum model.safetensors | cut -d' ' -f1)
           sha_rt=$(sha256sum roundtrip-model.safetensors | cut -d' ' -f1)
-          echo "orig sha256      $sha_orig"
-          echo "roundtrip sha256 $sha_rt"
-          if [ "$sha_orig" != "$sha_rt" ]; then echo "XNT THROUGH XVM: MISMATCH"; exit 1; fi
-          echo "XNT THROUGH XVM: BIT-EXACT"
+          echo "file-level sha256 (expected to differ: save_file rewrites the header)"
+          echo "  orig      $sha_orig"
+          echo "  roundtrip $sha_rt"
+          if ! grep -q '0 mismatches' /tmp/xnt-unpack.txt; then echo "XNT THROUGH XVM: TENSOR MISMATCH"; exit 1; fi
+          echo "XNT THROUGH XVM: TENSORS BIT-EXACT (per-tensor sha256, read through the VFS)"
       - name: Summary
         if: always()
         run: |
