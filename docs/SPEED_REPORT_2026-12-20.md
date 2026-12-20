@@ -64,6 +64,90 @@ Readahead measured (same run): RA=2 units 17.43 s, RA=4 units 20.98 s at an
 work on units that are never read and the pinned readahead units crowd the
 window, causing more eviction of the units actually in use. Default stays off.
 
+## 3b. KV experiments 1, 4, 6 (real Qwen2.5-0.5B q/k, 3 layers)
+
+Harness: `real-kv-validation/bench_speed_experiments.py` (prefix = past half,
+future half used for scoring only - strictly causal). The local npz has no v,
+so the metric is retained attention mass / top-k recall, not output cosine.
+
+**[1] Shared cross-head pool vs fixed per-head budget** (hybrid score, 128
+slots/head). Mean retained mass, per layer:
+
+| layer | fixed hybrid | shared pool | fixed tail | oracle alloc |
+|---|---:|---:|---:|---:|
+| 0  | 0.3464 | 0.3524 (+0.61 pt) | 0.4507 | 0.5692 |
+| 12 | 0.8034 | 0.8088 (+0.54 pt) | 0.8094 | 0.8877 |
+| 23 | 0.5274 | 0.5283 (+0.09 pt) | 0.5243 | 0.6292 |
+
+VERDICT: falsified as specified - the gain is at the noise level (+0.1 to +0.6
+pt), the worst head gets *worse* on layers 0 and 23, and the spread does not
+shrink. The oracle allocation shows +8 to +22 pt of headroom, so the head
+heterogeneity is real but a normalized-minimum pool does not capture it.
+
+**[4] Index compression by softmax pooling, exact top-k recall** (g = keys per
+block, k = exact top-k opened):
+
+| g | k=32 | k=64 | k=128 |
+|---|---:|---:|---:|
+| 4 | 0.494 | 0.556 | 0.628 |
+| 8 | 0.396 | 0.459 | 0.547 |
+
+Norm-weighted pooling is within 0.002 of plain mean pooling everywhere.
+VERDICT: falsified - recall at 4x is 0.63 at k=128 (criterion: >= 0.95). Even
+the attention mass on opened blocks is only 0.83 of the exact top-k mass. A
+training-free pooling of the index does not work; a learned FP4 pooling has
+real work to do, it is not a free lunch.
+
+**[6] Tail warm-up inside an online decode loop with eviction** (KEEP=128/head,
+retained mass): spear 0.476 / 0.607 / 0.395, tail 0.431 / 0.558 / 0.402, h2o
+0.476 / 0.607 / 0.395 (layers 0 / 12 / 23 - mean spear 0.493, tail 0.462).
+VERDICT: falsified (online tail <= online spear on 2 of 3 layers, mean -3 pt).
+The offline tail gain does not survive online stitching: the tail mass shifts
+to the newest tokens, which recency already keeps. Also notable: online spear
+== h2o exactly on all 3 layers - the sink/recent terms are inert online, the
+spear edge offline comes from the prefill view, not the decode loop.
+
+## 3c. Unit size and the phase split (run 50624606393, paired on one runner)
+
+**Unit size** - the same GGUF packed as 32 KiB XNF2 blocks vs 2 MiB XN2G
+chunks, window 8 MiB: 16.90 s vs 16.94 s wall for identical PPL. No effect:
+the unit size is not a lever either (closed).
+
+**Phase split** (`llama-bench -p 16 -n 8 -r 3 -t 2`, tok/s):
+
+| | pp16 | tg8 |
+|---|---:|---:|
+| XVM, window 8 MiB | 40.69 | 3.22 |
+| XVM, window 64 MiB | 43.71 | 3.11 |
+| eager (plain file) | 328.85 | 82.91 |
+
+- Prefill is **8.1x** slower under XVM, decode **25.7x** slower. The overhead is
+  dominated by decode: prefill amortizes one model sweep over 16 tokens,
+  decode pays a fault sweep per token with almost no compute to hide it. The
+  perplexity number (1.3x) hid this because it runs one 128-token batch.
+- The window does not help decode (8 -> 64 MiB: 3.22 -> 3.11 tok/s, i.e. no
+  gain): with a 384 MiB model against an 8-64 MiB window every token re-faults
+  nearly everything. The only lever that remains for decode is cutting the
+  number of faults per token (a hot-set policy, or accepting the cost).
+- Practical consequence for "runs bigger than RAM": it does, bit-exactly, but
+  decode throughput under XVM is a crawl - fine for one-shot evaluation, not
+  for interactive generation until the fault count per token drops.
+
+**[5] Sensitivity-driven chunk pruning** (`exp5_sensitivity_prune.py`, layer
+12, 16 queries, k=32, chunk 16). The identity `dlogZ/ds_t = softmax_t` gives
+each chunk a share bound `exp(ub_c - logZ_lb)` with `logZ_lb` from the exact
+top-k scores. The *certified* share is vacuous (3.45e+11: the absolute bound
+sits far above logZ), so the measured variant normalizes the bounds into a
+relative share. At 0 missed guaranteed (pruning only inside the set the
+baseline opens): the baseline opens 99.4 % of chunks, and a relative-share
+filter keeps ~22 % (eps 1e-3) or ~45 % (eps 1e-4) of that set. Without the
+top-k filter (pure share prune at 1e-4) it opens 44.8 % but drops 0.27 of the
+attention mass and misses 8.3 of the 32 top-k tokens - not safe on its own.
+VERDICT: positive for the hybrid (0 missed, 2-4x fewer chunks opened), with
+the caveat that the pruning rule is a normalized heuristic, not a certified
+bound - the certified version needs a sharper `logZ_lb` (e.g. dual lower
+bounds from the same quantization).
+
 ## 4. Levers, ranked
 
 1. Window size - **measured, closed**: 8 -> 64 MiB buys 4.3 % for +114 MB (section
