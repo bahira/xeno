@@ -291,3 +291,10 @@ chunk=16): opened chunks - box 87.50 / 99.18 / 96.47 %, Hoelder 100 / 100 /
 all. Falsified: on real post-RoPE KV the signless Hoelder bound never prunes
 anything the box bound does not (the paper's own sqrt(D) overestimate limit).
 The Codex 96.9 % figure was a pure analytical RoPE stream, not real KV.
+
+**[THP] Huge pages on the XVM window** (`XENO_OS_THP=1`, MADV_HUGEPAGE on the
+window mapping; run 50648110634, xvm-b243): wall 17.17 s vs 17.02 s baseline at
+window 8 MiB, RSS 1377264 vs 1377164 kB, PPL identical (5162.3180). Falsified as
+configured: no wall-time drop. Caveat, not a rescue: the mmap address is not
+2 MiB-aligned and shmem THP depends on the kernel's shmem_enabled policy and
+khugepaged collapsing - an aligned mapping is the untested variant.
