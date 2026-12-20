@@ -46,6 +46,25 @@ are from the run log and the uploaded `deadweight_report.json`.
   full-rank (1014 of 1024 at 99.9 %), i.e. not compressible this way.
 - Tied embeddings are the only duplicated storage in both models.
 
+## Self-test of the prune path
+
+The first run had nothing dead, so the prune was a no-op and proved nothing;
+a self-test now injects 3 zero gate rows per MLP unit, checks the scan finds
+exactly those 72, prunes them and compares the logits against the injected
+(not the original) model:
+
+    python tools/deadweight_scan.py --model Qwen/Qwen2.5-0.5B-Instruct --tokens 64 --self-test 3
+    self-test: injected 72, found 72, cos 1.000000000, max|dlogit| 4.721e-05  PASS
+
+Confirmed in CI (run 50650895233): Qwen2.5-0.5B 72/72 PASS, LFM2-350M 48/48
+PASS, cos 1.000000000 on both (residual ~6-7e-05 = fp32 reduction order).
+
+(The first version of the self-test compared against the original model and
+FAILed at cos 0.9959 - correctly, because zeroing live neurons does change
+the logits; the prune itself is exact against the injected forward, the
+residual 4.7e-05 is fp32 reduction-order noise. The CI step also got
+`set -o pipefail`: the FAIL had been masked by `| tee` and the job was green.)
+
 ## Not measured
 
 - MoE models with per-expert ragged compaction (needs an MoE small enough
