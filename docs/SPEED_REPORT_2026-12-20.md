@@ -170,9 +170,14 @@ type that maps unit i to entry i), verified in CI only.
    (`-g` chooses XN2G; the 32 KiB block container is the default).
 4. AVX-VNNI for the B243 kernels (`vpdpbusd`): implemented (`B243_ACC_ADD` /
    `B243_ACC_HSUM` macros, int32 accumulation - no int16 saturation, no madd
-   widening), AVX2 path unchanged and self-test PASS locally, the VNNI build
-   skips on CPUs without the flag. The bench job now measures VNNI vs AVX2
-   paired on the same runner (`bench.yml` job `avxvnni`); result pending.
+   widening), AVX2 path unchanged and self-test PASS. Paired A/B (run
+   50626382087, both builds without `-march=native`): dotq8 +3.7 %, gemv2q8
+   +2.5 %, gemv4q8 +1.3 %, gemv8q8 +0.6 % - **positive but marginal, no hook
+   wiring**: the 8-row kernel that matters is bandwidth-bound, so VNNI does
+   not move pp16/tg8. The path stays (correct, bit-identical, CPU-guarded).
+   Lesson from the first run: the "AVX2 baseline" had inherited VNNI from
+   `-march=native` (VNNI vs VNNI) and the VNNI binary's crash was hidden by
+   `tee` - a green job is not a measurement.
 5. Attack the Flash-Attention path, not GGML_OP_SOFT_MAX: with FA on by default,
    attention is inside `FLASH_ATTN_EXT`; any hook must target it to be measured.
 6. KV eviction is a read-volume lever: it cuts attention reads at fixed output
