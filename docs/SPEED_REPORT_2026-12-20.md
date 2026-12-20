@@ -164,8 +164,12 @@ Status of each, with the measured number when there is one:
 
 1. **Hot-set LFU eviction in XVM decode** - implemented in `libxenofs.c`
    (`XENO_OS_HOTSET=1`, victim = least-faulted resident instead of the FIFO
-   head, default off), CI sweep at window 8 MiB against the measured FIFO
-   baseline. RESULT: pending (run on `7c3f9ed`).
+   head, default off) and measured (run 50637287835, window 8 MiB, same
+   runner): **52.61 s vs 30.53 s for FIFO - a 1.72x regression**, PPL exact.
+   Falsified: LFU without aging keeps the prefill-phase hot units forever and
+   starves the decode working set (the same failure mode as pinned readahead).
+   An aging/decay variant is the only version worth a next run; the knob stays,
+   default off.
 2. **Async unit decode** - not implemented (a worker thread in the VFS is a
    real rewrite of the fault path, not a tail-of-session change).
 3. **Frozen prefill prior in the online KV policy** - measured and
