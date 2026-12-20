@@ -160,7 +160,7 @@ def exp_online(q, k, pp):
     S, H, D = q.shape
     half = S // 2
     scale = 1.0 / np.sqrt(D)
-    pols = ("spear", "tail", "h2o", "decay")
+    pols = ("spear", "h2o", "tail", "decay85", "decay90", "decay95", "decay98")
     res = {p: [] for p in pols}
     for h in range(H):
         kk = k[:, h, :]
@@ -182,9 +182,9 @@ def exp_online(q, k, pp):
                 s = 4.5 * (idx < KV_SINK) + A[pol][:t + 1] + (idx >= t - RECENT_WIN)
                 if pol == "tail":
                     s += At[pol][:t + 1]
-                if pol == "decay":
-                    # aging: exponential recency (gamma=0.95) instead of the hard window
-                    A[pol][:t + 1] *= 0.95
+                if pol.startswith("decay"):
+                    # aging: exponential recency instead of the hard window
+                    A[pol][:t + 1] *= int(pol[5:]) / 100.0
                     s = 4.5 * (idx < KV_SINK) + A[pol][:t + 1]
                 if len(keep[pol]) > KEEP:
                     order = np.argpartition(-s, KEEP - 1)[:KEEP]

@@ -199,13 +199,15 @@ chunk opening on real attention) gives these transferable items:
    `nextafterf(..., FLT_MAX)`), so eta always relaxes outward.
 2. **Aging instead of frequency or hard windows** (from the MPPI advantage
    embedding: an exponential coordinate replaces a fixed window). Measured on
-   the online KV loop, `bench_speed_experiments.py` policy `decay`
-   (gamma = 0.95 on the accumulated attention): **the first online KV policy
-   that wins** - retained mass 0.5801 / 0.7973 / 0.4016 vs spear 0.4761 /
-   0.6070 / 0.3950 (mean 0.593 vs 0.493, +10 pt), on all 3 layers. One gamma
-   only, no v locally (mass metric) - to confirm at 4x/8x budgets and with the
-   output cosine before any hook. It mirrors the hot-set LFU lesson: aging is
-   what LFU lacked.
+   the online KV loop, `bench_speed_experiments.py` policies `decay*` (gamma on
+   the accumulated attention): **the first online KV policy that wins** -
+   retained mass vs spear (0.4761 / 0.6070 / 0.3950): gamma 0.85 -> 0.6207 /
+   0.8157 / 0.4166 (mean 0.618 vs 0.493, +12.5 pt), gamma 0.90 -> 0.6086 /
+   0.8133 / 0.4133, gamma 0.95 -> 0.5801 / 0.7973 / 0.4016, gamma 0.98 ->
+   0.4891 / 0.7112 / 0.3731 (loses). Heavier aging keeps winning down to 0.85 -
+   only gamma 0.85-0.98 tested, no v locally (mass metric): to confirm at
+   4x/8x budgets with the output cosine before any hook. It mirrors the
+   hot-set LFU lesson: aging is what LFU lacked.
 3. **Cutoff from the error budget** (DP-Oracle: `cut(eps,delta) = eps/2 +
    ln(N/delta)` instead of a fixed 28): proposed - sweep delta_cut on real KV
    and measure opened % vs the actual logZ error against FP64. The
