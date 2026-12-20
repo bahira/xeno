@@ -140,7 +140,14 @@ jobs:
           $GITHUB_WORKSPACE/xenofs_pack model.safetensors.xnt model.safetensors.xnt.xeno -g
           rm model.safetensors.xnt
           echo "== unpack through XVM, 1 MiB window (the .xnt is larger than the window)"
-          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 /usr/bin/time -v python xnt.py unpack --work "$WORK" --shards 1 2>&1 | grep -E 'unpacked|Maximum resident'
+          set +e
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 /usr/bin/time -v python xnt.py unpack --work "$WORK" --shards 1 > /tmp/xnt-unpack.txt 2>&1
+          rc=$?
+          set -e
+          grep -E 'unpacked|Maximum resident' /tmp/xnt-unpack.txt || true
+          echo "unpack exit $rc"
+          tail -30 /tmp/xnt-unpack.txt
+          if [ $rc -ne 0 ]; then exit 1; fi
           sha_orig=$(sha256sum model.safetensors | cut -d' ' -f1)
           sha_rt=$(sha256sum roundtrip-model.safetensors | cut -d' ' -f1)
           echo "orig sha256      $sha_orig"
