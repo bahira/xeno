@@ -87,6 +87,20 @@ jobs:
           grep -E 'Final estimate|XENO-B243|Maximum resident' /tmp/xvm/ppl-b243-xvm-full.txt | tee /tmp/xvm/ppl-b243-xvm.txt
           echo "--- tail of the XVM B243 run (errors are not masked)"; tail -40 /tmp/xvm/ppl-b243-xvm-full.txt
           grep -iE 'error|fail|abort|assert' /tmp/xvm/ppl-b243-xvm-full.txt | head -5 || true
+          echo "== smaps split of the XVM run (mapping vs anonymous)"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/ppl-xvm-smaps.txt 2>&1 &
+          pid=$!
+          max_rss=0; max_anon=0
+          while kill -0 $pid 2>/dev/null; do
+            r=$(awk '/^Rss:/{print $2}' /proc/$pid/smaps_rollup 2>/dev/null)
+            a=$(awk '/^Anonymous:/{print $2}' /proc/$pid/smaps_rollup 2>/dev/null)
+            if [ -n "$r" ] && [ "$r" -gt "$max_rss" ]; then max_rss=$r; fi
+            if [ -n "$a" ] && [ "$a" -gt "$max_anon" ]; then max_anon=$a; fi
+            sleep 1
+          done
+          wait $pid || true
+          echo "smaps peak: Rss ${max_rss} kB, Anonymous ${max_anon} kB, file-backed $((max_rss - max_anon)) kB"
+          grep 'Final estimate' /tmp/xvm/ppl-xvm-smaps.txt
       - name: Summary
         if: always()
         run: |
