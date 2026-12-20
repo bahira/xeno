@@ -51,6 +51,10 @@ jobs:
               echo "===== layer $L k=1" && \
               python xpv4_real_peel.py $L 32 1 || echo "LAYER $L FAILED" )
           done | tee /tmp/peel.txt
+      - name: SPEAR eviction output fidelity on real KV (cosine vs full attention)
+        run: |
+          set -o pipefail
+          python real-kv-validation/bench_spear_kv_fidelity.py real-kv-validation 2>&1 | tee /tmp/fidelity.txt
       - name: Summary
         if: always()
         run: |
