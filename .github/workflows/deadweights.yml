@@ -39,6 +39,7 @@ jobs:
 
       - name: Scan and verify
         run: |
+          set -o pipefail
           MODELS=""
           for m in ${{ inputs.models }}; do MODELS="$MODELS --model $m"; done
           python tools/deadweight_scan.py $MODELS --tokens ${{ inputs.tokens }} \

@@ -275,6 +275,7 @@ def run_model(mid, args):
         for pre, g, u, d in units:
             dead2[pre] = mlp_dead_mask(f32(sd2[g]), f32(sd2[u]) if u else None, f32(sd2[d]))
         found = int(sum(m.sum() for m in dead2.values()))
+        logits_inj, _ = eval_model(model, ids)   # baseline: injected, not yet pruned
         for pre, m in dead2.items():
             keep = ~m
             for sub in ("gate_proj", "up_proj", "w1", "w3", "fc1"):
@@ -292,9 +293,9 @@ def run_model(mid, args):
                 if mod.weight.shape[1] == m.size:
                     mod.weight = torch.nn.Parameter(mod.weight.data[:, keep].contiguous())
         logits2, _ = eval_model(model, ids)
-        a2, b2 = logits0.reshape(-1).double(), logits2.reshape(-1).double()
+        a2, b2 = logits_inj.reshape(-1).double(), logits2.reshape(-1).double()
         cos2 = float(torch.dot(a2, b2) / (a2.norm() * b2.norm()))
-        dmax = float((logits2 - logits0).abs().max())
+        dmax = float((logits2 - logits_inj).abs().max())
         rep["self_test"] = {"injected": inj, "found": found,
                             "cos": cos2, "max_abs_logit_delta": dmax}
         ok = found == inj and cos2 > 1 - 1e-6
