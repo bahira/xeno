@@ -25,7 +25,7 @@ blanche). Old goal: `docs/goal/PLAN_2026-12-19.md`.
 | M1 | Goal ledger + GitHub issue mirror | this PLAN + one issue per milestone with the measured baseline numbers | yes | DONE (this commit + issues) |
 | M2 | B2 layout (2 bits/trit) for the llama.cpp TQ1_0 hook | self-test bit-exact; CI `bench.yml` shows the new kernels vs B243 on the same runner; CI `t3-llamacpp.yml` PAIRED run on llama.cpp 1579b02: PPL parity, pp16 and tg8 ratios beat the B243 baseline (0.95x / 1.14x, run 50566293203); else the negative is recorded | no | TODO |
 | M3 | XVM hot-set aging-LFU (item #3) in `osfs/libxenofs.c` | `XENO_OS_HOTSET=2` + decay: one `xvm-b243.yml` run at window 8 MiB, PPL identical to FIFO, wall <= FIFO baseline and << LFU (52.61 s vs 30.53 s); else the negative is recorded | no | TODO |
-| M4 | KV aging gamma sweep on real output cosine (CI) | one `xpv4-real-peel.yml` run ranking decay75/80/85/90 (and a two-scale variant) on real-v output cosine at 8x/4x; logs archived; verdict on whether anything beats decay90 | yes-ish | TODO |
+| M4 | KV aging gamma sweep on real output cosine (CI) | one `xpv4-real-peel.yml` run ranking decay75/80/85/90 (and a two-scale variant) on real-v output cosine at 8x/4x; logs archived; verdict on whether anything beats decay90 | yes-ish | DONE (run 50659440916: best aging decay90 0.8467 / decay95 0.9197, both below tail 0.8487 / 0.9261; mix85_95 0.8428 / 0.9152; no new winner, hook NOT WIRED) |
 | M5 | Socratic review + docs + push | every number tied to run ID + raw log; docs updated in both repos; reviews recorded in `docs/goal/`; committed and pushed | yes | TODO |
 
 ## Execution notes
@@ -43,3 +43,4 @@ blanche). Old goal: `docs/goal/PLAN_2026-12-19.md`.
 ## Progress log
 
 - (start) M1: PLAN written, issues created, baselines recorded.
+- M4: gamma sweep wired into bench_spear_kv_fidelity.py (commit 26876a7), run 50659440916 success. Best aging decay90 0.8467 (8x) / decay95 0.9197 (4x) both below tail 0.8487 / 0.9261; mix85_95 dominated; d85+tail / d90+tail still below tail. Verdict doc docs/goal/M4-kv-aging-sweep.md, raw log docs/goal/M4-kv-aging-sweep-run-50659440916.txt. No hook wiring.
