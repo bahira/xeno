@@ -416,7 +416,7 @@ static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
         c->ord[j] = x;
     }
     for (size_t j = 0; j < n; j++) {
-        c->tmp_as[j] = (c->policy == XENO_KV_POLICY_SPEAR_TAIL) ? c->attn_tail[c->ord[j]] : c->attn_sum[c->ord[j]];
+        c->tmp_as[j] = (c->policy == XENO_KV_POLICY_SPEAR_TAIL || c->policy == XENO_KV_POLICY_HYBRID) ? c->attn_tail[c->ord[j]] : c->attn_sum[c->ord[j]];
         c->tmp_ar[j] = c->attn_recent[c->ord[j]];
     }
     /* Temporal view: the j-th oldest slot is treated as position j. True sink
@@ -424,6 +424,26 @@ static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
     xeno_loopkv_evict_scores_f32(c->tmp_as, c->tmp_ar, n, c->sink, c->recent, c->tmp);
     size_t worst = 0;
     for (size_t j = 1; j < n; j++) if (c->tmp[j] < c->tmp[worst]) worst = j;
+    if (c->policy == XENO_KV_POLICY_HYBRID && c->has_last) {
+        /* two different signals: recent mass (future usefulness) + local sensitivity.
+         * Each is normalized to its max, then summed - equal weight, no magic lambda. */
+        float maxs = 0.0f, maxi = 0.0f;
+        for (size_t j = 0; j < n; j++) {
+            float p = c->last_p[c->ord[j]];
+            if (p > 0.999f) p = 0.999f;
+            c->tmp_ar[j] = (p / (1.0f - p)) * sqrtf(l2_dist2_avx2(c->v + c->ord[j] * c->dim, c->last_o, c->dim));
+            if (c->tmp[j] > maxs) maxs = c->tmp[j];
+            if (c->tmp_ar[j] > maxi) maxi = c->tmp_ar[j];
+        }
+        if (maxs > 0.0f && maxi > 0.0f) {
+            worst = 0;
+            float best = c->tmp[0] / maxs + c->tmp_ar[0] / maxi;
+            for (size_t j = 1; j < n; j++) {
+                float comb = c->tmp[j] / maxs + c->tmp_ar[j] / maxi;
+                if (comb < best) { best = comb; worst = j; }
+            }
+        }
+    }
     return c->ord[worst];
 }
 

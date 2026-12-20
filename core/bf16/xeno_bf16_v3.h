@@ -225,6 +225,7 @@ typedef struct xeno_kvcache xeno_kvcache_t;
                                        recent queries only (decayed, window = recent_window) */
 #define XENO_KV_POLICY_INFLUENCE 3   /* evict the slot with the smallest exact leave-one-out
                                        influence on the output: p/(1-p) * ||v_s - o|| */
+#define XENO_KV_POLICY_HYBRID 4     /* tail score + influence, each normalized to its max */
 
 XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window, int policy
