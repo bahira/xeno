@@ -974,5 +974,28 @@ the full cache:
 - The online gap (+10-12 pts) is much wider than the offline top-k gap (+2.2/+3.1):
   the online cache never sees the future, so the sink/recent bonuses of SPEAR pay
   off more when the selection is made blind.
+- LRU baseline (same run): pure recency collapses to cos 0.5060 (keep=128) and
+  0.5623 (keep=256) - the one-head smoke run that showed LRU at 0.9164 was a
+  single-head artifact and did not hold.
+
+## Tail warm-up transfers MFlashKV's idea (same run 50580832850)
+
+MFlashKV warms its decode cache from the blocks selected by the last prefill
+tokens. Tested directly in `bench_spear_kv_fidelity.py` as the `tail` policy:
+4.5*S + A_tail + R, where A_tail is the attention mass received from the last 64
+prefix tokens only (instead of the whole past):
+
+| keep | spear | tail | oracle | tail-spear |
+|---:|---:|---:|---:|---:|
+| 128 (8x) | 0.8033 | **0.8487** | 0.8630 | +0.0454 |
+| 256 (4x) | 0.8753 | **0.9261** | 0.9270 | +0.0508 |
+
+- The tail mass is a much better saliency estimator than the full-history mass:
+  +4.5/+5.1 cosine points, and at keep=256 it is within 0.001 of the oracle.
+- This is the expected mechanism: attention concentrates near the query, so the
+  most recent prefill queries predict the future read set better than the whole
+  past. The MFlashKV paper reports the same effect for their warm-up (74% step-1
+  hit rate from a 64-token tail vs 40% from recent KV).
+
 
 
