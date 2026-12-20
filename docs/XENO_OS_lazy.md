@@ -126,9 +126,12 @@ chargeait jamais (exit 1, RSS 86 Mo). Depuis l'interposition de `fileno` (commit
 
 - Le mapping du modèle est bien borné par la fenêtre : la différence plain-XVM
   (≈ 360 Mo) est du même ordre que la taille du modèle.
-- Le RSS restant (~1,2 Go) est anonyme (tampons de calcul et KV de llama.cpp,
-  `n_ctx` arrondi à 4096) - non attribuable au mapping. Ventilation smaps non capturée :
-  c'est l'interprétation, pas encore une mesure.
+- Ventilation smaps_rollup échantillonnée pendant le run (run 50578067834, PPL 5162,3180) :
+  **pic Rss 1 376 288 kB dont 1 346 752 kB anonymes et 29 536 kB file-backed**. Le
+  mapping du modèle plafonne donc à ~30 Mo (fenêtre 8 MiB + binaire/libs/.xeno) ; les
+  ~1,35 Go restants sont les tampons de calcul et KV de llama.cpp (anonymes, `n_ctx`
+  arrondi à 4096, batch 2048) que XVM ne peut pas réduire - les diminuer relève des
+  options llama.cpp (`-b`, `-ub`, contexte), pas du VFS.
 - Charge puremmap (touches aléatoires sur 4 GiB, `hwm.py`) : VmHWM 34 Mo en fenêtre
   8 MiB, 117 Mo en 64 MiB, 808 Mo en eager ; sha256 pleine lecture bit-identique dans
   les deux modes.
