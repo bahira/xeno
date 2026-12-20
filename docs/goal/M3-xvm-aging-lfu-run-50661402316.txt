@@ -1,0 +1,149 @@
+﻿# Raw window-sweep log - GitHub Actions run 50661402316 (bahira/xeno 25d4554)
+# workflow xvm-b243.yml job xvm-b243 step 'Window sweep under XVM'
+# verbatim lines (timestamps stripped)
+[36;1mecho "window 8 MiB random 4 GiB touched:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v python3 /tmp/xvm/hwm.py 2>&1 | grep -E 'sum|Maximum resident'[0m
+[36;1mecho "window 64 MiB:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=64 /usr/bin/time -v python3 /tmp/xvm/hwm.py 2>&1 | grep -E 'sum|Maximum resident'[0m
+[36;1mecho "eager (XENO_OS_LAZY=0):"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY=0 /usr/bin/time -v python3 /tmp/xvm/hwm.py 2>&1 | grep -E 'sum|Maximum resident'[0m
+[36;1mecho "full-stream sha256 window 8:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v sha256sum qwen05-tq1_0.gguf 2>&1 | grep -E 'Maximum resident|[0-9a-f]{12}'[0m
+[36;1mecho "full-stream sha256 eager:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY=0 /usr/bin/time -v sha256sum qwen05-tq1_0.gguf 2>&1 | grep -E 'Maximum resident|[0-9a-f]{12}'[0m
+	Maximum resident set size (kbytes): 34172
+	Maximum resident set size (kbytes): 117776
+	Maximum resident set size (kbytes): 808352
+	Maximum resident set size (kbytes): 23036
+	Maximum resident set size (kbytes): 406628
+[36;1m/usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-plain.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|Maximum resident' | tee /tmp/xvm/ppl-plain.txt[0m
+[36;1mgrep -E 'Final estimate|Maximum resident' /tmp/xvm/ppl-xvm-full.txt | tee /tmp/xvm/ppl-xvm.txt[0m
+[36;1mgrep -E 'Final estimate|XENO-B243|Maximum resident' /tmp/xvm/ppl-b243-xvm-full.txt | tee /tmp/xvm/ppl-b243-xvm.txt[0m
+[36;1mgrep 'Final estimate' /tmp/xvm/ppl-xvm-smaps.txt[0m
+0.11.937.645 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Maximum resident set size (kbytes): 1580968
+0.16.939.471 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Maximum resident set size (kbytes): 1222652
+0.16.939.471 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.05
+	Maximum resident set size (kbytes): 1222652
+0.15.625.163 I Final estimate: PPL = 5335.9548 +/- 571.65094
+	Maximum resident set size (kbytes): 1244612
+0.15.625.163 I Final estimate: PPL = 5335.9548 +/- 571.65094
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:15.74
+	Maximum resident set size (kbytes): 1244612
+0.16.872.270 I Final estimate: PPL = 5162.3181 +/- 552.82713
+##[group]Run cd /tmp/xvm
+[36;1mcd /tmp/xvm[0m
+[36;1mexport XENO_OS_LAZY_MIN=0[0m
+[36;1mfor W in 8 16 32 64; do[0m
+[36;1m  echo "== window $W MiB"[0m
+[36;1m  LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=$W /usr/bin/time -v \[0m
+[36;1m    /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-$W.txt 2>&1 || echo "SWEEP $W EXIT=$?"[0m
+[36;1m  grep -E 'Final estimate' /tmp/xvm/sweep-$W.txt || true[0m
+[36;1m  grep -E 'Elapsed \(wall' /tmp/xvm/sweep-$W.txt || true[0m
+[36;1m  grep -E 'Maximum resident' /tmp/xvm/sweep-$W.txt || true[0m
+[36;1mdone[0m
+[36;1mecho "== eager baseline (paired)"[0m
+[36;1m/usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-plain.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-eager.txt 2>&1 || echo "EAGER EXIT=$?"[0m
+[36;1mgrep -E 'Final estimate|Elapsed \(wall|Maximum resident' /tmp/xvm/sweep-eager.txt || true[0m
+[36;1mfor RA in 2 4; do[0m
+[36;1m  echo "== window 8 MiB, readahead $RA units"[0m
+[36;1m  LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_RA_UNITS=$RA /usr/bin/time -v \[0m
+[36;1m    /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-ra$RA.txt 2>&1 || echo "RA $RA EXIT=$?"[0m
+[36;1m  grep -E 'Final estimate' /tmp/xvm/sweep-ra$RA.txt || true[0m
+[36;1m  grep -E 'Elapsed \(wall' /tmp/xvm/sweep-ra$RA.txt || true[0m
+[36;1m  grep -E 'Maximum resident' /tmp/xvm/sweep-ra$RA.txt || true[0m
+[36;1mdone[0m
+[36;1mecho "== window 8 MiB, hot-set LFU eviction"[0m
+[36;1mLD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=1 /usr/bin/time -v \[0m
+[36;1m  /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot.txt 2>&1 || echo "HOT EXIT=$?"[0m
+[36;1mgrep -E 'Final estimate' /tmp/xvm/sweep-hot.txt || true[0m
+[36;1mgrep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot.txt || true[0m
+[36;1mgrep -E 'Maximum resident' /tmp/xvm/sweep-hot.txt || true[0m
+[36;1mecho "== window 8 MiB, hot-set aging-LFU (XENO_OS_HOTSET=2, gamma 0.85 default)"[0m
+[36;1mLD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=2 /usr/bin/time -v \[0m
+[36;1m  /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot2.txt 2>&1 || echo "HOT2 EXIT=$?"[0m
+[36;1mgrep -E 'Final estimate' /tmp/xvm/sweep-hot2.txt || true[0m
+[36;1mgrep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot2.txt || true[0m
+[36;1mgrep -E 'Maximum resident' /tmp/xvm/sweep-hot2.txt || true[0m
+[36;1mecho "== window 8 MiB, THP (huge pages)"[0m
+[36;1mLD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_THP=1 /usr/bin/time -v \[0m
+[36;1m  /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-thp.txt 2>&1 || echo "THP EXIT=$?"[0m
+[36;1mgrep -E 'Final estimate' /tmp/xvm/sweep-thp.txt || true[0m
+[36;1mgrep -E 'Elapsed \(wall' /tmp/xvm/sweep-thp.txt || true[0m
+[36;1mgrep -E 'Maximum resident' /tmp/xvm/sweep-thp.txt || true[0m
+[36;1mecho "== 32 KiB unit container (XNF2), window 8 MiB - unit-size lever"[0m
+[36;1m$GITHUB_WORKSPACE/xenofs_pack qwen05-tq1_0-plain.gguf qwen05-tq1_0-blk.gguf.xeno[0m
+[36;1mLD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v \[0m
+[36;1m  /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-blk.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-blk.txt 2>&1 || echo "BLK EXIT=$?"[0m
+[36;1mgrep -E 'Final estimate' /tmp/xvm/sweep-blk.txt || true[0m
+[36;1mgrep -E 'Elapsed \(wall' /tmp/xvm/sweep-blk.txt || true[0m
+[36;1mgrep -E 'Maximum resident' /tmp/xvm/sweep-blk.txt || true[0m
+[36;1mecho "== phase split of the XVM overhead (llama-bench pp16/tg8, paired)"[0m
+[36;1mfor W in 8 64; do[0m
+[36;1m  echo "-- window $W MiB"[0m
+[36;1m  LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=$W /tmp/llama.cpp/build/bin/llama-bench -m qwen05-tq1_0.gguf -p 16 -n 8 -r 3 -t 2 2>&1 | grep -E 'pp16|tg8' || true[0m
+[36;1mdone[0m
+[36;1mecho "-- eager"[0m
+[36;1m/tmp/llama.cpp/build/bin/llama-bench -m qwen05-tq1_0-plain.gguf -p 16 -n 8 -r 3 -t 2 2>&1 | grep -E 'pp16|tg8' || true[0m
+shell: /usr/bin/bash -e {0}
+env:
+  LLAMACPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  MODEL_GGUF: qwen2.5-0.5b-instruct-fp16.gguf
+  MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-fp16.gguf
+##[endgroup]
+== window 8 MiB
+0.16.695.444 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.81
+	Maximum resident set size (kbytes): 1222556
+== window 16 MiB
+0.16.386.282 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.50
+	Maximum resident set size (kbytes): 1238568
+== window 32 MiB
+0.15.945.347 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.06
+	Maximum resident set size (kbytes): 1271064
+== window 64 MiB
+0.15.990.369 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.12
+	Maximum resident set size (kbytes): 1336260
+== eager baseline (paired)
+0.11.783.392 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:11.88
+	Maximum resident set size (kbytes): 1581012
+== window 8 MiB, readahead 2 units
+0.17.593.904 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.71
+	Maximum resident set size (kbytes): 1222408
+== window 8 MiB, readahead 4 units
+0.21.334.352 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:21.45
+	Maximum resident set size (kbytes): 1230200
+== window 8 MiB, hot-set LFU eviction
+0.31.784.769 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:31.90
+	Maximum resident set size (kbytes): 1222148
+== window 8 MiB, hot-set aging-LFU (XENO_OS_HOTSET=2, gamma 0.85 default)
+0.17.272.410 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.39
+	Maximum resident set size (kbytes): 1222636
+== window 8 MiB, THP (huge pages)
+0.16.864.929 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.98
+	Maximum resident set size (kbytes): 1222416
+== 32 KiB unit container (XNF2), window 8 MiB - unit-size lever
+qwen05-tq1_0-plain.gguf : 408975200 o -> 403809321 o (98.74%) XN2G 196 chunks de 2097152 o -> qwen05-tq1_0-blk.gguf.xeno
+0.16.892.755 I Final estimate: PPL = 5162.3181 +/- 552.82713
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.01
+	Maximum resident set size (kbytes): 1222388
+== phase split of the XVM overhead (llama-bench pp16/tg8, paired)
+-- window 8 MiB
+| qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |            pp16 |         26.96 ┬▒ 0.47 |
+| qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |             tg8 |          1.80 ┬▒ 0.01 |
+-- window 64 MiB
+| qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |            pp16 |         26.25 ┬▒ 0.66 |
+| qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |             tg8 |          1.77 ┬▒ 0.04 |
+-- eager
+| qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |            pp16 |        372.68 ┬▒ 1.85 |
+| qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |             tg8 |         98.37 ┬▒ 0.67 |
+[36;1mgrep -E 'unpacked|Maximum resident' /tmp/xnt-unpack.txt || true[0m
+	Maximum resident set size (kbytes): 335256
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.07
+	Maximum resident set size (kbytes): 335256

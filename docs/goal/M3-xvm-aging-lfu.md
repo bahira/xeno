@@ -53,8 +53,21 @@ Otherwise the negative result is recorded and the lever is dropped.
 
 ## Status
 
-**PENDING CI** — code compiles clean (`gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared
--fPIC osfs/libxenofs.c -ldl`, rc 0, no warnings). New sweep block
-`sweep-hot2.txt` added to the window sweep step. Note: the library leaves `pow`
-undefined for the dynamic linker (no `-lm` on the preload build line), which resolves
-against the host's libm; `llama-perplexity` links libm, so the preload loads.
+**MEASURED - run 50661402316 (xvm-b243, same runner, window 8 MiB sweep, PPL
+identical 5162.3181 everywhere)**
+
+| Policy | Wall | vs FIFO |
+|---|---|---|
+| FIFO window 8 (sweep-8) | 16.81 s | 1.00x |
+| LFU `XENO_OS_HOTSET=1` | 31.90 s | 1.90x (regression confirmed) |
+| aging-LFU `XENO_OS_HOTSET=2` gamma 0.85 | 17.39 s | 1.03x |
+| THP / blk neighbours (drift band) | 16.98 / 17.01 s | ~1.01x |
+
+aging-LFU removes the LFU regression (0.55x of LFU) at +3.4% over FIFO on this
+runner; PPL bit-identical. Done criterion was wall <= FIFO: not met strictly
+(+0.58 s, inside/above the later drift band 16.98-17.01). A rerun
+(workflow_dispatch, same commit) is in flight to separate the +3.4% from runner
+drift before the verdict. Raw log: `docs/goal/M3-xvm-aging-lfu-run-50661402316.txt`.
+
+Note: the library leaves `pow` undefined for the dynamic linker; the build now
+links `-lm` (commit 25d4554) so the preload always resolves.
