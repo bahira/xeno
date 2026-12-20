@@ -255,12 +255,17 @@ XENO_V3_EXPORT size_t xeno_loopkv_prune_l2_pages(
     /* Tight second pass filter using tightened m_best + 1-pass thermodynamics */
     size_t n_final = 0;
     double W = 0.0, sum_dE = 0.0, sum_dE2 = 0.0;
+    /* Garde-fou par defaut (P2 item 3): l'audit thermodynamique tourne toujours,
+     * meme quand l'appelant passe NULL, pour armer le court-circuit flat-attention. */
+    xeno_thermo_audit_t local_audit;
+    memset(&local_audit, 0, sizeof(local_audit));
+    xeno_thermo_audit_t *th = thermo_out ? thermo_out : &local_audit;
     for (size_t idx = 0; idx < n_sel; idx++) {
         size_t p = selected_pages[idx];
         if (page_ub[p] < m_best - (double)delta_cut) continue;
         selected_pages[n_final++] = p;
 
-        if (thermo_out) {
+        { /* toujours: l'audit arme le garde-fou flat-attention meme si thermo_out==NULL */
             size_t start = p * page_size;
             size_t cnt   = meta[p].count;
             for (size_t i = 0; i < cnt; i++) {
@@ -276,7 +281,7 @@ XENO_V3_EXPORT size_t xeno_loopkv_prune_l2_pages(
         }
     }
 
-    if (thermo_out) {
+    { /* bloc audit (toujours execute) */
         if (W > 0.0) {
             double dE_avg = sum_dE / W;
             double dE2_avg = sum_dE2 / W;
@@ -284,17 +289,160 @@ XENO_V3_EXPORT size_t xeno_loopkv_prune_l2_pages(
             if (cv < 0.0) cv = 0.0;
             double S = log(W) + dE_avg;
             double neff = exp(S);
-            thermo_out->ln_z              = m_best + log(W);
-            thermo_out->entropy_s         = S;
-            thermo_out->n_eff             = neff;
-            thermo_out->c_v               = cv;
-            thermo_out->d_int             = 2.0 * cv;
-            thermo_out->is_flat_attention = (neff > 0.25 * (double)n_keys) ? 1 : 0;
+            th->ln_z              = m_best + log(W);
+            th->entropy_s         = S;
+            th->n_eff             = neff;
+            th->c_v               = cv;
+            th->d_int             = 2.0 * cv;
+            th->is_flat_attention = (neff > 0.25 * (double)n_keys) ? 1 : 0;
         } else {
-            memset(thermo_out, 0, sizeof(*thermo_out));
+            memset(th, 0, sizeof(*th));
         }
+    }
+
+    /* Court-circuit flat-attention par defaut: attention plate => garder TOUTES les
+     * pages (brute force exact), le pruning par bornes n'y sert a rien (reel:
+     * N_eff sharp 13.7 vs flat 1023.7, real-kv-validation).
+     * shortcut: selected_pages doit pouvoir contenir n_pages entrees; si un caller
+     * alloue moins, passer un buffer de taille n_pages avant d'appeler. */
+    if (th->is_flat_attention) {
+        for (size_t p = 0; p < n_pages; p++) selected_pages[p] = p;
+        free(page_ub);
+        return n_pages;
     }
 
     free(page_ub);
     return n_final;
+}
+
+/* =========================================================================
+ * 4. Fixed-capacity KV cache with SPEAR eviction (4.5*S + A + R)
+ *
+ * Slots hold KV pairs; a global position counter keeps the temporal order.
+ * On overflow the slot with the lowest score from xeno_loopkv_evict_scores_f32
+ * is dropped, using the accumulated attention mass (attn_sum) and the mass
+ * received while inside the recent window (attn_recent). Sink tokens and the
+ * recent window get their bonus from the same formula that was measured
+ * offline on real KV (+2.77 pts over H2O at keep=256).
+ *
+ * shortcut: eviction sorts the slots (O(len log len)) per append - fine for a
+ * few thousand tokens; move to a heap if the cache must scale further.
+ * ========================================================================= */
+struct xeno_kvcache {
+    size_t   capacity, dim, sink, recent, len;
+    uint64_t next_pos;      /* global position of the next appended token */
+    size_t   evictions;
+    float   *k, *v;         /* capacity x dim */
+    float   *attn_sum;      /* per slot: accumulated attention mass */
+    float   *attn_recent;   /* per slot: mass while inside the recent window */
+    uint64_t *pos;          /* per slot: global position */
+    float   *tmp;           /* scratch: probabilities / scores (capacity) */
+    size_t  *ord;           /* scratch: slot order (capacity) */
+    float   *tmp_as, *tmp_ar;
+};
+
+XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
+    size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window
+) {
+    if (capacity == 0 || dim == 0) return NULL;
+    if (sink_tokens + recent_window > capacity) return NULL;
+    xeno_kvcache_t *c = (xeno_kvcache_t *)calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->capacity = capacity; c->dim = dim;
+    c->sink = sink_tokens; c->recent = recent_window;
+    c->k         = (float *)malloc(capacity * dim * sizeof(float));
+    c->v         = (float *)malloc(capacity * dim * sizeof(float));
+    c->attn_sum  = (float *)calloc(capacity, sizeof(float));
+    c->attn_recent = (float *)calloc(capacity, sizeof(float));
+    c->pos       = (uint64_t *)calloc(capacity, sizeof(uint64_t));
+    c->tmp       = (float *)malloc(capacity * sizeof(float));
+    c->ord       = (size_t *)malloc(capacity * sizeof(size_t));
+    c->tmp_as    = (float *)malloc(capacity * sizeof(float));
+    c->tmp_ar    = (float *)malloc(capacity * sizeof(float));
+    if (!c->k || !c->v || !c->attn_sum || !c->attn_recent || !c->pos ||
+        !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar) {
+        xeno_kvcache_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+XENO_V3_EXPORT void xeno_kvcache_free(xeno_kvcache_t *c) {
+    if (!c) return;
+    free(c->k); free(c->v); free(c->attn_sum); free(c->attn_recent);
+    free(c->pos); free(c->tmp); free(c->ord); free(c->tmp_as); free(c->tmp_ar);
+    free(c);
+}
+
+XENO_V3_EXPORT size_t xeno_kvcache_len(const xeno_kvcache_t *c) { return c ? c->len : 0; }
+XENO_V3_EXPORT size_t xeno_kvcache_evictions(const xeno_kvcache_t *c) { return c ? c->evictions : 0; }
+
+static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
+    const size_t n = c->len;
+    for (size_t i = 0; i < n; i++) c->ord[i] = i;
+    /* insertion sort by position (slots are few; order is nearly sorted) */
+    for (size_t i = 1; i < n; i++) {
+        size_t x = c->ord[i];
+        size_t j = i;
+        while (j > 0 && c->pos[c->ord[j-1]] > c->pos[x]) { c->ord[j] = c->ord[j-1]; j--; }
+        c->ord[j] = x;
+    }
+    for (size_t j = 0; j < n; j++) {
+        c->tmp_as[j] = c->attn_sum[c->ord[j]];
+        c->tmp_ar[j] = c->attn_recent[c->ord[j]];
+    }
+    /* Temporal view: the j-th oldest slot is treated as position j. True sink
+     * tokens are never evicted (4.5 dominates), so the bonus mapping holds. */
+    xeno_loopkv_evict_scores_f32(c->tmp_as, c->tmp_ar, n, c->sink, c->recent, c->tmp);
+    size_t worst = 0;
+    for (size_t j = 1; j < n; j++) if (c->tmp[j] < c->tmp[worst]) worst = j;
+    return c->ord[worst];
+}
+
+XENO_V3_EXPORT size_t xeno_kvcache_append(xeno_kvcache_t *c, const float *k, const float *v) {
+    if (!c || !k || !v) return 0;
+    size_t evicted = 0, slot;
+    if (c->len == c->capacity) {
+        slot = kvcache_pick_victim(c);
+        c->evictions++;
+        evicted = 1;
+    } else {
+        slot = c->len++;
+    }
+    memcpy(c->k + slot * c->dim, k, c->dim * sizeof(float));
+    memcpy(c->v + slot * c->dim, v, c->dim * sizeof(float));
+    c->attn_sum[slot] = 0.0f;
+    c->attn_recent[slot] = 0.0f;
+    c->pos[slot] = c->next_pos++;
+    return evicted;
+}
+
+XENO_V3_EXPORT size_t xeno_kvcache_attention(xeno_kvcache_t *c, const float *q, float *out) {
+    if (!c || !q || !out) return 0;
+    memset(out, 0, c->dim * sizeof(float));
+    const size_t n = c->len;
+    if (n == 0) return 0;
+
+    const float scale = 1.0f / sqrtf((float)c->dim);
+    float mx = -INFINITY;
+    for (size_t s = 0; s < n; s++) {
+        c->tmp[s] = dot_avx2(q, c->k + s * c->dim, c->dim) * scale;
+        if (c->tmp[s] > mx) mx = c->tmp[s];
+    }
+    double sum = 0.0;
+    for (size_t s = 0; s < n; s++) {
+        float p = expf(c->tmp[s] - mx);
+        c->tmp[s] = p;
+        sum += (double)p;
+    }
+    const float inv = (float)(1.0 / sum);
+    const uint64_t recent_start = (c->next_pos > c->recent) ? c->next_pos - c->recent : 0u;
+    for (size_t s = 0; s < n; s++) {
+        const float w = c->tmp[s] * inv;
+        const float *vs = c->v + s * c->dim;
+        for (size_t d = 0; d < c->dim; d++) out[d] += w * vs[d];
+        c->attn_sum[s] += w;
+        if (c->pos[s] >= recent_start) c->attn_recent[s] += w;
+    }
+    return n;
 }

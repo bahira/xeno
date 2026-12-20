@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['real-kv-validation/xpv4_real_peel.py', 'real-kv-validation/extract_kv_ci.py', '.github/workflows/xpv4-real-peel.yml']
+    paths: ['real-kv-validation/xpv4_real_peel.py', 'real-kv-validation/extract_kv_ci.py', 'real-kv-validation/bench_spear_kv_fidelity.py', 'real-kv-validation/test_kv_cache_spear.py', 'core/bf16/xeno_loopkv_v2.c', '.github/workflows/xpv4-real-peel.yml']
 
 permissions:
   contents: write
@@ -55,6 +55,11 @@ jobs:
         run: |
           set -o pipefail
           python real-kv-validation/bench_spear_kv_fidelity.py real-kv-validation 2>&1 | tee /tmp/fidelity.txt
+      - name: SPEAR KV cache (C, capacity + online eviction) on real KV
+        run: |
+          set -o pipefail
+          gcc -O3 -mavx2 -mfma -shared -fPIC core/bf16/xeno_loopkv_v2.c -o /tmp/libloopkv.so -lm
+          python real-kv-validation/test_kv_cache_spear.py /tmp/libloopkv.so real-kv-validation 2>&1 | tee /tmp/kvcache.txt
       - name: Summary
         if: always()
         run: |
@@ -62,5 +67,13 @@ jobs:
             echo "## XPv4 real-KV peel (run ${{ github.run_id }})"
             echo '```'
             cat /tmp/peel.txt 2>/dev/null || echo 'no log'
+            echo '```'
+            echo "## SPEAR output fidelity"
+            echo '```'
+            cat /tmp/fidelity.txt 2>/dev/null || echo 'no log'
+            echo '```'
+            echo "## SPEAR KV cache (C)"
+            echo '```'
+            cat /tmp/kvcache.txt 2>/dev/null || echo 'no log'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

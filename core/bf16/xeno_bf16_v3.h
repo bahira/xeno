@@ -215,6 +215,22 @@ XENO_V3_EXPORT size_t xeno_loopkv_prune_l2_pages(
     size_t *selected_pages, xeno_thermo_audit_t *thermo_out
 );
 
+/* Fixed-capacity KV cache with SPEAR eviction (4.5*S + A + R via
+ * xeno_loopkv_evict_scores_f32). One cache per attention head (dim = head dim). */
+typedef struct xeno_kvcache xeno_kvcache_t;
+
+XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
+    size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window
+);
+XENO_V3_EXPORT void   xeno_kvcache_free(xeno_kvcache_t *c);
+XENO_V3_EXPORT size_t xeno_kvcache_len(const xeno_kvcache_t *c);
+XENO_V3_EXPORT size_t xeno_kvcache_evictions(const xeno_kvcache_t *c);
+/* Append one KV pair; returns the number of tokens evicted (0 or 1). */
+XENO_V3_EXPORT size_t xeno_kvcache_append(xeno_kvcache_t *c, const float *k, const float *v);
+/* Causal attention of one query over the cache (updates the eviction stats).
+ * Writes dim floats to out; returns the number of attended tokens. */
+XENO_V3_EXPORT size_t xeno_kvcache_attention(xeno_kvcache_t *c, const float *q, float *out);
+
 #ifdef __cplusplus
 }
 #endif
