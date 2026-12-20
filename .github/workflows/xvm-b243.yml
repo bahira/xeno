@@ -101,6 +101,21 @@ jobs:
           wait $pid || true
           echo "smaps peak: Rss ${max_rss} kB, Anonymous ${max_anon} kB, file-backed $((max_rss - max_anon)) kB"
           grep 'Final estimate' /tmp/xvm/ppl-xvm-smaps.txt
+      - name: Window sweep under XVM (llama-perplexity, paired on this runner)
+        run: |
+          cd /tmp/xvm
+          export XENO_OS_LAZY_MIN=0
+          for W in 8 16 32 64; do
+            echo "== window $W MiB"
+            LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=$W /usr/bin/time -v \
+              /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-$W.txt 2>&1 || echo "SWEEP $W EXIT=$?"
+            grep -E 'Final estimate' /tmp/xvm/sweep-$W.txt || true
+            grep -E 'Elapsed \(wall' /tmp/xvm/sweep-$W.txt || true
+            grep -E 'Maximum resident' /tmp/xvm/sweep-$W.txt || true
+          done
+          echo "== eager baseline (paired)"
+          /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-plain.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-eager.txt 2>&1 || echo "EAGER EXIT=$?"
+          grep -E 'Final estimate|Elapsed \(wall|Maximum resident' /tmp/xvm/sweep-eager.txt || true
       - name: XNT shard through XVM (bit-exact roundtrip on a tiny real model)
         run: |
           set -euo pipefail
