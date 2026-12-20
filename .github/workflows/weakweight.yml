@@ -1,0 +1,66 @@
+name: Weakweight
+
+# Manual only. Downloads small models and runs the weak-weight detector
+# (adjoint scores per MLP neuron) with its honesty check (ablation Spearman)
+# and the subspace boost against a random-subspace control. CPU only, free
+# on a public repo. The JSON report is uploaded as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Space-separated HF model ids"
+        default: "LiquidAI/LFM2.5-350M Qwen/Qwen3.5-0.8B"
+        required: false
+      tokens:
+        description: "Calibration / held-out sequence length"
+        default: "128"
+        required: false
+      validate:
+        description: "Number of ablated groups for the Spearman check"
+        default: "12"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  weakweight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU torch + deps
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -U transformers safetensors numpy
+
+      - name: Scan, validate, boost
+        run: |
+          set -o pipefail
+          MODELS=""
+          for m in ${{ inputs.models }}; do MODELS="$MODELS --model $m"; done
+          python tools/weakweight_boost.py $MODELS --tokens ${{ inputs.tokens }} \
+            --validate ${{ inputs.validate }} --boost --out weakweight_report.json 2>&1 | tee /tmp/ww.txt
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -v -E '^(Downloading|Fetching)' /tmp/ww.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: weakweight-report
+          path: weakweight_report.json
+          if-no-files-found: warn
