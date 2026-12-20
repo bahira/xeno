@@ -379,6 +379,7 @@ static void unit_evict(entry_t *e, uint64_t u) {
     unit_unmark_pwrote(e, u);
     if (e->cc_unit == (int64_t)u) e->cc_unit = -1;
 }
+static int hotset_on(void);
 static int unit_make_resident(entry_t *e, uint64_t u) {
     if (unit_pwritten(e, u)) return 0;
     if (hotset_on() && !e->fcnt) e->fcnt = calloc(e->n_units, sizeof(uint32_t));
