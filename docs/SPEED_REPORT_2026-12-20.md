@@ -298,3 +298,5 @@ window 8 MiB, RSS 1377264 vs 1377164 kB, PPL identical (5162.3180). Falsified as
 configured: no wall-time drop. Caveat, not a rescue: the mmap address is not
 2 MiB-aligned and shmem THP depends on the kernel's shmem_enabled policy and
 khugepaged collapsing - an aligned mapping is the untested variant.
+
+**[Aging confirmed on output cosine]** bench_spear_kv_fidelity.py with decay policies (run 50655309635, real v, causal): MEAN over 3 layers at keep=128 (4x): spear 0.8033, decay85 0.8444 (+0.0412), decay90 0.8467, tail 0.8487, h2o 0.7812, oracle 0.8630; at keep=256 (8x): spear 0.8753, decay85 0.9090 (+0.0337), decay90 0.9153, tail 0.9261, oracle 0.9270. Aging beats spear at both budgets on real output cosine, tail still ahead, oracle above all.
