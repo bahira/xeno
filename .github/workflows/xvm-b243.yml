@@ -51,6 +51,8 @@ jobs:
           /tmp/llama.cpp/build/bin/llama-quantize ~/.cache/xeno-models/$MODEL_GGUF /tmp/xvm/qwen05-tq1_0.gguf TQ1_0 2>&1 | tail -2
           sha256sum /tmp/xvm/qwen05-tq1_0.gguf | tee /tmp/xvm/plain.sha
           ./xenofs_pack /tmp/xvm/qwen05-tq1_0.gguf /tmp/xvm/qwen05-tq1_0.gguf.xeno -g
+          mv /tmp/xvm/qwen05-tq1_0.gguf /tmp/xvm/qwen05-tq1_0-plain.gguf
+          sha256sum /tmp/xvm/qwen05-tq1_0-plain.gguf | tee /tmp/xvm/plain.sha
           ls -la /tmp/xvm
       - name: XVM bit-exactness on the real ternary GGUF
         run: |
@@ -59,19 +61,22 @@ jobs:
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 sha256sum qwen05-tq1_0.gguf
           echo "plain-file sha256 (reference):"
           cat plain.sha
-      - name: XVM lazy gate sanity on the real container (VmHWM in-process)
+      - name: XVM lazy gate sanity on the real container (VmHWM in-process, massive touches)
         run: |
           cd /tmp/xvm
-          printf '%s\n' 'import os, mmap, resource' 'import random' 'random.seed(1)' 'f = open("qwen05-tq1_0.gguf", "rb")' 'm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)' 'tot = 0' 'for _ in range(64):' '    off = random.randrange(0, m.size() - 4096)' '    tot += m[off]' 'm.close(); f.close()' 'print("sum", tot, "VmHWM KiB", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)' > /tmp/xvm/hwm.py
-          echo "window 8 MiB:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 python3 /tmp/xvm/hwm.py
-          echo "window 64 MiB:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=64 python3 /tmp/xvm/hwm.py
-          echo "no preload:"; python3 /tmp/xvm/hwm.py || true
+          printf '%s\n' 'import os, mmap, resource, random' 'random.seed(1)' 'f = open("qwen05-tq1_0.gguf", "rb")' 'm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)' 'tot = 0' 'for _ in range(4096):' '    off = random.randrange(0, m.size() - 1048576)' '    for k in range(0, 1048576, 4096):' '        tot += m[off + k]' 'm.close(); f.close()' 'print("sum", tot, "VmHWM KiB", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)' > /tmp/xvm/hwm.py
+          echo "magic:"; head -c 4 qwen05-tq1_0.gguf.xeno | od -c | head -1
+          echo "window 8 MiB random 4 GiB touched:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v python3 /tmp/xvm/hwm.py 2>&1 | grep -E 'sum|Maximum resident'
+          echo "window 64 MiB:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=64 /usr/bin/time -v python3 /tmp/xvm/hwm.py 2>&1 | grep -E 'sum|Maximum resident'
+          echo "eager (XENO_OS_LAZY=0):"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY=0 /usr/bin/time -v python3 /tmp/xvm/hwm.py 2>&1 | grep -E 'sum|Maximum resident'
+          echo "full-stream sha256 window 8:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v sha256sum qwen05-tq1_0.gguf 2>&1 | grep -E 'Maximum resident|[0-9a-f]{12}'
+          echo "full-stream sha256 eager:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY=0 /usr/bin/time -v sha256sum qwen05-tq1_0.gguf 2>&1 | grep -E 'Maximum resident|[0-9a-f]{12}'
       - name: Inference through XVM, bounded RSS (the gate)
         run: |
           cd /tmp/xvm
           export XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8
           echo "== perplexity stock, plain file (reference RSS)"
-          /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|Maximum resident' | tee /tmp/xvm/ppl-plain.txt
+          /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-plain.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|Maximum resident' | tee /tmp/xvm/ppl-plain.txt
           echo "== perplexity stock, served from the .xeno inside the 8 MiB lazy window"
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|Maximum resident' | tee /tmp/xvm/ppl-xvm.txt
           echo "== decode with XENO_B243=1 through XVM"
