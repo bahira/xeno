@@ -1016,13 +1016,24 @@ static void *mmap_common(void *a, size_t len, int prot, int flags, int fd, off_t
     }
     return p;
 }
+// Huge pages sur la fenêtre (XENO_OS_THP=1, défaut off) : une faute de 2 MiB couvre
+// 512 unités au lieu d'une. Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+static int thp_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("XENO_OS_THP"); v = s ? atoi(s) : 0; }
+    return v;
+}
 void *mmap(void *a, size_t len, int prot, int flags, int fd, off_t off) {
     init_hooks();
-    return mmap_common(a, len, prot, flags, fd, off);
+    void *p = mmap_common(a, len, prot, flags, fd, off);
+    if (p != MAP_FAILED && p && thp_on()) syscall(__NR_madvise, p, len, MADV_HUGEPAGE);
+    return p;
 }
 void *mmap64(void *a, size_t len, int prot, int flags, int fd, off64_t off) {
     init_hooks();
-    return mmap_common(a, len, prot, flags, fd, (off_t)off);
+    void *p = mmap_common(a, len, prot, flags, fd, (off_t)off);
+    if (p != MAP_FAILED && p && thp_on()) syscall(__NR_madvise, p, len, MADV_HUGEPAGE);
+    return p;
 }
 int munmap(void *a, size_t len) {
     init_hooks();
