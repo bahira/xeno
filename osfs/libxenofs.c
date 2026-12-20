@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdarg.h>
 #include <string.h>
 #include <fcntl.h>
@@ -162,6 +163,8 @@ typedef struct entry {
     uint8_t *pwritten;           // bitmap : unité résidente dans le memfd
     uint32_t *ring;              // file FIFO des unités résidentes (lazy) -> éviction bornée
     uint32_t *fcnt;              // compteur de fautes par unité (hot-set LFU, XENO_OS_HOTSET)
+    uint64_t *luse;              // époque du dernier usage par unité (aging-LFU, XENO_OS_HOTSET=2)
+    uint64_t epoch;              // horloge d'accès de l'entrée (aging-LFU)
     uint32_t rcap, rhead, rcnt, win; // capacité, tête (plus ancienne), nb, budget en unités
     uint8_t *wk;                 // workspace (XN2G lazy)
     uint64_t last_unit;          // dernière unité servie (readahead séquentiel)
@@ -381,9 +384,14 @@ static void unit_evict(entry_t *e, uint64_t u) {
 }
 static int hotset_on(void);
 static int unit_make_resident(entry_t *e, uint64_t u) {
+    if (hotset_on() && !e->fcnt) {
+        e->fcnt = calloc(e->n_units, sizeof(uint32_t));
+        if (hotset_on() == 2) e->luse = calloc(e->n_units, sizeof(uint64_t));
+        if (!e->fcnt || (hotset_on() == 2 && !e->luse)) { free(e->fcnt); free(e->luse); e->fcnt = NULL; e->luse = NULL; }
+        // shortcut: fcnt/luse are never freed - entries live for the process lifetime
+    }
+    if (e->luse) e->luse[u] = ++e->epoch;    // récence rafraîchie même si l'unité est résidente
     if (unit_pwritten(e, u)) return 0;
-    if (hotset_on() && !e->fcnt) e->fcnt = calloc(e->n_units, sizeof(uint32_t));
-    // shortcut: fcnt is never freed - entries live for the process lifetime
     if (e->fcnt) e->fcnt[u]++;
     if (unit_decode(e, u) != 0) return -1;
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
@@ -396,19 +404,50 @@ static int unit_make_resident(entry_t *e, uint64_t u) {
     return 0;
 }
 // évince les plus anciennes au-delà du budget, sans toucher aux unités épinglées [p0, p1]
-// Hot-set : XENO_OS_HOTSET=1 évince l'unité la moins fautée (LFU) au lieu de la plus
-// ancienne. Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+// Hot-set : XENO_OS_HOTSET=1 évince l'unité la moins fautée (LFU) ; =2 évince le plus petit
+// score fcnt * gamma^(epoch - luse) (aging-LFU). Mesuré : docs/SPEED_REPORT_2026-12-20.md.
 static int hotset_on(void) {
     static int v = -1;
     if (v < 0) { const char *s = getenv("XENO_OS_HOTSET"); v = s ? atoi(s) : 0; }
     return v;
+}
+// XENO_OS_HOT_GAMMA : décroissance de l'aging-LFU (défaut 0.85 ; <=0 ou >1 -> défaut)
+static double hot_gamma(void) {
+    static double g = -1.0;
+    if (g < 0.0) {
+        const char *s = getenv("XENO_OS_HOT_GAMMA");
+        g = s ? strtod(s, NULL) : 0.85;
+        if (!(g > 0.0 && g <= 1.0)) g = 0.85;   // NaN inclus
+    }
+    return g;
+}
+static double hot_score(entry_t *e, uint64_t v) {
+    double age = (e->epoch >= e->luse[v]) ? (double)(e->epoch - e->luse[v]) : 0.0;
+    return (double)e->fcnt[v] * pow(hot_gamma(), age);
 }
 static void evict_excess(entry_t *e, uint64_t p0, uint64_t p1) {
     if (!e->lazy || !e->ring) return;
     while (e->rcnt > e->win) {
         uint64_t u = e->ring[e->rhead];
         if (u >= p0 && u <= p1) break;       // les épinglées sont les plus récentes : stop
-        if (hotset_on() && e->fcnt) {
+        int hs = hotset_on();
+        if (hs == 2 && e->fcnt && e->luse) {
+            // victime = plus petit score aging-LFU (égalité : la plus ancienne)
+            uint32_t bi = 0;
+            double bs = hot_score(e, u);
+            for (uint32_t i = 1; i < e->rcnt; i++) {
+                uint64_t v = e->ring[(e->rhead + i) % e->rcap];
+                if (v >= p0 && v <= p1) continue;
+                double sc = hot_score(e, v);
+                if (sc < bs) { bs = sc; bi = i; }
+            }
+            if (bi) {
+                uint32_t tmp = e->ring[e->rhead];
+                e->ring[e->rhead] = e->ring[(e->rhead + bi) % e->rcap];
+                e->ring[(e->rhead + bi) % e->rcap] = tmp;
+            }
+            u = e->ring[e->rhead];
+        } else if (hs && e->fcnt) {
             // victime = résidente la moins fautée (égalité : la plus ancienne)
             uint32_t bi = 0, bf = e->fcnt[u];
             for (uint32_t i = 1; i < e->rcnt; i++) {

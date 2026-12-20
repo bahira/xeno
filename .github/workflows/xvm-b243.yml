@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build libxenofs (the XVM lazy VFS)
         run: |
-          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl
+          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl -lm
           gcc -O2 -mavx2 -mbmi2 -mfma tests/xenofs_genpack.c -o genpack -lm
           gcc -O2 osfs/xenofs_pack.c -o xenofs_pack -lm
       - name: Clone the B243 hook repo
@@ -124,11 +124,18 @@ jobs:
             grep -E 'Elapsed \(wall' /tmp/xvm/sweep-ra$RA.txt || true
             grep -E 'Maximum resident' /tmp/xvm/sweep-ra$RA.txt || true
           done
-          echo "== window 8 MiB, hot-set LFU eviction"          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=1 /usr/bin/time -v \
+          echo "== window 8 MiB, hot-set LFU eviction"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=1 /usr/bin/time -v \
             /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot.txt 2>&1 || echo "HOT EXIT=$?"
           grep -E 'Final estimate' /tmp/xvm/sweep-hot.txt || true
           grep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot.txt || true
           grep -E 'Maximum resident' /tmp/xvm/sweep-hot.txt || true
+          echo "== window 8 MiB, hot-set aging-LFU (XENO_OS_HOTSET=2, gamma 0.85 default)"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=2 /usr/bin/time -v \
+            /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot2.txt 2>&1 || echo "HOT2 EXIT=$?"
+          grep -E 'Final estimate' /tmp/xvm/sweep-hot2.txt || true
+          grep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot2.txt || true
+          grep -E 'Maximum resident' /tmp/xvm/sweep-hot2.txt || true
           echo "== window 8 MiB, THP (huge pages)"
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_THP=1 /usr/bin/time -v \
             /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-thp.txt 2>&1 || echo "THP EXIT=$?"
