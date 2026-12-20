@@ -955,3 +955,24 @@ prefix=1024, real post-RoPE Q/K/V from `extract_kv_ci.py`).
 - The eviction scores are still built from the PAST view only; the future view is
   used for scoring, never for selecting (strictly causal).
 
+## SPEAR KV cache in C (run 50579913059, `test_kv_cache_spear.py` + `xeno_kvcache_*`)
+
+Standalone fixed-capacity cache in `core/bf16/xeno_loopkv_v2.c` (online append +
+SPEAR eviction via the same `xeno_loopkv_evict_scores_f32` formula; h2o = the same
+code with sink/recent set to 0). Real KV from `extract_kv_ci.py` (q, k, v), all
+heads, 16 future queries per head, average cosine of the attention output against
+the full cache:
+
+| keep | spear | h2o | spear-h2o |
+|---:|---:|---:|---:|
+| 128 (8x) | **0.8884** | 0.7662 | +0.1222 |
+| 256 (4x) | **0.9321** | 0.8259 | +0.1062 |
+
+- `xeno_kvcache_attention` matches a float32 numpy softmax (max abs err < 1e-4)
+  on every measured query, and the capacity/eviction invariants are asserted on
+  every append (len <= keep, evictions == prefix - keep).
+- The online gap (+10-12 pts) is much wider than the offline top-k gap (+2.2/+3.1):
+  the online cache never sees the future, so the sink/recent bonuses of SPEAR pay
+  off more when the selection is made blind.
+
+
