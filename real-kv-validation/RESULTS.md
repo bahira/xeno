@@ -1,5 +1,14 @@
 # Measured multi-scale results (this machine, 2-core Windows)
 
+## XVM x B243 on the real ternary GGUF (CI run 50568966440, ubuntu runner)
+
+`xvm-b243.yml`: Qwen2.5-0.5B fp16 quantized TQ1_0 (384 MiB GGUF, sha256 22b8207c...),
+packed `-g` into `.xeno`, served through libxenofs LD_PRELOAD lazy VFS
+(XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8) to the B243-hook llama.cpp build:
+
+- bit-exactness **confirmed**: virtual-stream sha256 via LD_PRELOAD `22b8207ce522de052910ea336d60013b59dbdb6ac10625b28008aaf55026be4d` == plain-file reference; perplexity plain `5273.5090` == perplexity through XVM `5273.5090` (identical estimate); `XENO_B243=1` through XVM runs (PPL `5246.3676`, the known B243 float order) with `[XENO-B243] Packed 24 TQ1_0 tensors`.
+- **gate RSS not met in this run**: Maximum resident 1580844 kbytes plain vs 1580720 kbytes XVM - the 8 MiB lazy window did not bound the process RSS in this mounting (eager path or memfd accounting; to debug: measure VmHWM inside the process and the memfd peak via the osfs_lazy_test.sh protocol). Bit-exactness is the confirmed part; the RAM win stays unproven end-to-end here.
+
 ## XPv4 dual quantized + 1-Spike Peel on real attention (CI run 50568476449, ubuntu runner)
 
 `xpv4_real_peel.py` (workflow xpv4-real-peel.yml): quantized dual bounds (XPv4 Thm 1-2,
