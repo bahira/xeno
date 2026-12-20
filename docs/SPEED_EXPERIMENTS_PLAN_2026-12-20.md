@@ -79,3 +79,30 @@ numbers with their run ID, negatives kept.
 
 Order of execution: 9 and 10 are running; then 4, 6 (harness already exists),
 then 5, 2, 3, 1, 7, 8.
+
+## Third wave, mined from the second paper batch (2026-12-20)
+
+A. Non-temporal stores in the VFS fault path (XENOTRUEPAPER 4.3): cached stores
+   pay Read-For-Ownership ((2+alpha)N vs (1+alpha)N); vmovntdq measured 1.72x
+   DRAM speedup (13.72 -> 23.61 GB/s at 128 MiB). Our fault handler decodes a
+   unit then writes it into the memfd - exactly that pattern. Harness: the
+   xvm-b243 sweep with a non-temporal write variant behind XENO_OS_NT=1, paired
+   on one runner. Falsified if the wall time at window 8 MiB does not improve.
+
+B. Histogram softmax (GIGA-1B): when scores live on a quantized lattice,
+   accumulate a byte histogram and replace 16k exp() by <=256 weighted terms
+   hist[c]*exp(dE). Applies to our O2 inner loop on the B243 q8 activations.
+   Falsified if lnZ / E[V] differ or it is not faster in the paired bench.
+
+C. Per-head KV allocation (TOP10 E9): int8 spends 512 bits where 344.8 reach
+   the same distortion (67.4%), int4 256 vs 86.1 (33.6%), effective rank 20.6
+   of 64. Combine with our winning aging policy: per-head budgets, not one
+   KEEP for all heads. The R(D) curve is the allocation oracle.
+
+D. Return lnZ from the XPv4 binding (TOP10 E1): without it the kernel cannot
+   be made causal; the same API change also feeds the certified sensitivity
+   bound (item 5 earlier). One change, two experiments unlocked.
+
+E. Exact early-break with sorted bounds (transfer-tensor): sort surviving
+   chunk bounds, break when the rest cannot beat mbest - 32; sort in double to
+   avoid float-tie misordering. Small, exactness-preserving.
