@@ -139,9 +139,9 @@ jobs:
           ls -la
           $GITHUB_WORKSPACE/xenofs_pack model.safetensors.xnt model.safetensors.xnt.xeno -g
           rm model.safetensors.xnt
-          echo "== unpack through XVM, 1 MiB window (the .xnt is larger than the window)"
+          echo "== unpack through XVM, 3 MiB window (smaller than the file, larger than one 2 MiB unit)"
           set +e
-          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 /usr/bin/time -v python xnt.py unpack --work "$WORK" --shards 1 > /tmp/xnt-unpack.txt 2>&1
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=3 /usr/bin/time -v python xnt.py unpack --work "$WORK" --index "$WORK/model.safetensors.index.json" --shards 1 > /tmp/xnt-unpack.txt 2>&1
           rc=$?
           set -e
           grep -E 'unpacked|Maximum resident' /tmp/xnt-unpack.txt || true
