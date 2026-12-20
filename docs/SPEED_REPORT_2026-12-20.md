@@ -158,6 +158,31 @@ ratio is the tensor count). VERDICT: the per-tensor unit model is sound and
 needs no re-packing - the remaining work is in `libxenofs.c` (an `.xnt` entry
 type that maps unit i to entry i), verified in CI only.
 
+## 3d. Second wave: the seven follow-up ideas (2026-12-20)
+
+Status of each, with the measured number when there is one:
+
+1. **Hot-set LFU eviction in XVM decode** - implemented in `libxenofs.c`
+   (`XENO_OS_HOTSET=1`, victim = least-faulted resident instead of the FIFO
+   head, default off), CI sweep at window 8 MiB against the measured FIFO
+   baseline. RESULT: pending (run on `7c3f9ed`).
+2. **Async unit decode** - not implemented (a worker thread in the VFS is a
+   real rewrite of the fault path, not a tail-of-session change).
+3. **Frozen prefill prior in the online KV policy** - measured and
+   **falsified**: mean retained mass 0.345 (prior), 0.345 (prior_lite) vs
+   0.493 (spear) over 3 layers; it wins only on layer 23 (0.450 vs 0.395).
+   The prefill ranking goes stale as soon as decoding starts.
+4. **Quantized KV + eviction** - not executed: the local npz has no v and the
+   i8 planes are extracted in CI; the capacity argument (4x fewer bytes per
+   slot) is arithmetic, not a measurement yet.
+5. **Certified logZ lower bound for the sensitivity prune** - not executed:
+   the dual lower bound needs the quantized lower bounds exposed in the C
+   thermo struct.
+6. **Phase-dependent residency in llama.cpp** - overlaps item 1 (hot set is
+   the decode phase's policy); the prefill phase already streams once.
+7. **B243 weight-patch format** - not executed (a format demo, no measurable
+   speed lever behind it yet).
+
 ## 4. Levers, ranked
 
 1. Window size - **measured, closed**: 8 -> 64 MiB buys 4.3 % for +114 MB (section
