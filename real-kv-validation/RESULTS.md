@@ -970,10 +970,15 @@ the full cache:
 
 - LRU and tail (policy variants of the same cache; tail/lru from run 50581354617, infl from run 50582392603):
 
-| keep | spear | tail (EMA) | h2o | lru | infl |
-|---:|---:|---:|---:|---:|---:|
-| 128 (8x) | 0.8884 | **0.8991** | 0.7662 | 0.5060 | 0.8769 |
-| 256 (4x) | 0.9321 | **0.9441** | 0.8259 | 0.5623 | 0.9402 |
+| keep | spear | tail (EMA) | hyb | h2o | lru | infl |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 (8x) | 0.8884 | 0.8991 | **0.9016** | 0.7662 | 0.5060 | 0.8769 |
+| 256 (4x) | 0.9321 | 0.9441 | **0.9454** | 0.8259 | 0.5623 | 0.9402 |
+
+- The hybrid (normalized tail score + normalized influence, equal weight; run
+  50583249895) is the best measured policy, but the margin over tail is thin
+  (+0.25/+0.13 pt on 672 queries - within noise, not a proven gain). The solid
+  ranking is hyb >= tail > spear > infl > h2o >> lru.
 
 - The exact leave-one-out influence policy (evict the slot whose removal changes
   the output least, `p/(1-p)*||v_s-o||`) is **parity with SPEAR, not a win**:
