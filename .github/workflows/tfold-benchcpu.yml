@@ -1,0 +1,35 @@
+name: tfold-benchcpu
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/tfold-benchcpu.yml']
+
+jobs:
+  benchcpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Clone TensorFold fork (resynced)
+        run: git clone --depth 1 https://github.com/bahira/TensorFold /tmp/tfold
+      - name: Install numpy only
+        run: pip install numpy 2>&1 | tail -1
+      - name: CPU features
+        run: grep -o -m1 avx512f /proc/cpuinfo | head -1 || echo no-avx512
+      - name: bench-cpu tiny from source
+        run: |
+          cd /tmp/tfold
+          PYTHONPATH=src python -m tensorfold.cli bench-cpu --model tiny 2>&1 | tee /tmp/benchcpu.txt | tail -30
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## TensorFold bench-cpu on runner (run ${{ github.run_id }})"
+            echo '```'
+            tail -40 /tmp/benchcpu.txt 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
