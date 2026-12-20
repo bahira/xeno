@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **GOAL 2026-12-20 (evening) — llama.cpp TQ1_0 hook breakthrough (`B2`)**:
+  - `XENO_B2=1` (2 bits/trit, shift-and-mask digits, 4 rows x 2 tokens sharing weight loads): paired rerun `50665358257` pp16 `1.284x` / tg8 `1.522x` vs stock, beats same-run B243 both; PPL bit-identical to B243; RAM `125.93%` of TQ1_0. First run invalid (dispatch gate), corrected on #89.
+  - **XVM hot-set aging-LFU** (`XENO_OS_HOTSET=2`): LFU regression `31.90/32.22 s` removed at `17.39/17.49 s` (`0.55x/0.54x`), PPL bit-identical; robustness win only, env-gated off.
+  - **KV aging gamma sweep**: negative - no aging beats `tail` on real output cosine at 8x/4x (runs `50659440916`, `50661402316`, `50662925830`, `50665358257`).
+
 ## [1.0.0] - 2026-12-16
 
 - **Frontier Wave 2 (10/10 features verified)**:
