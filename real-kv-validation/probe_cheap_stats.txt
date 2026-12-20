@@ -1,0 +1,14 @@
+
+=== CHEAP-STAT PROBE keep=128 (8x) ===
+  kv_layer0.npz  spear  25.3 tail  43.8 decay85  27.9 oracle  46.3 knorm  33.5 kabsmax  23.7 expnorm   9.3 expnorm_win  15.5
+  kv_layer12.npz spear  69.0 tail  71.6 decay85  66.5 oracle  74.2 knorm   3.0 kabsmax   6.0 expnorm   6.6 expnorm_win   8.7
+  kv_layer23.npz spear  44.5 tail  49.5 decay85  23.2 oracle  50.5 knorm   7.9 kabsmax   5.4 expnorm   7.3 expnorm_win   9.4
+  MEAN           spear  46.3 tail  55.0 decay85  39.2 oracle  57.0 knorm  14.8 kabsmax  11.7 expnorm   7.7 expnorm_win  11.2
+  tail-spear +8.7  decay85-spear -7.0  knorm-spear -31.4  expnorm-spear -38.5  expnorm_win-spear -35.1  expnorm_win-tail -43.8
+
+=== CHEAP-STAT PROBE keep=256 (4x) ===
+  kv_layer0.npz  spear  41.4 tail  64.3 decay85  46.2 oracle  65.0 knorm  51.3 kabsmax  31.6 expnorm  15.2 expnorm_win  21.4
+  kv_layer12.npz spear  77.3 tail  81.2 decay85  72.6 oracle  82.7 knorm   7.1 kabsmax  13.1 expnorm  13.2 expnorm_win  15.7
+  kv_layer23.npz spear  60.4 tail  67.3 decay85  35.2 oracle  69.5 knorm  16.5 kabsmax  13.0 expnorm  17.7 expnorm_win  19.5
+  MEAN           spear  59.7 tail  70.9 decay85  51.4 oracle  72.4 knorm  25.0 kabsmax  19.2 expnorm  15.3 expnorm_win  18.9
+  tail-spear +11.2  decay85-spear -8.3  knorm-spear -34.7  expnorm-spear -44.3  expnorm_win-spear -40.8  expnorm_win-tail -52.0
