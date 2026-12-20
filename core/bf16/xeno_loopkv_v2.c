@@ -335,6 +335,7 @@ struct xeno_kvcache {
     size_t   evictions;
     float   *k, *v;         /* capacity x dim */
     float   *attn_sum;      /* per slot: accumulated attention mass */
+    float   *attn_tail;     /* per slot: decayed mass from the recent queries (TAIL policy) */
     float   *attn_recent;   /* per slot: mass while inside the recent window */
     uint64_t *pos;          /* per slot: global position */
     float   *tmp;           /* scratch: probabilities / scores (capacity) */
@@ -355,13 +356,14 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     c->k         = (float *)malloc(capacity * dim * sizeof(float));
     c->v         = (float *)malloc(capacity * dim * sizeof(float));
     c->attn_sum  = (float *)calloc(capacity, sizeof(float));
+    c->attn_tail = (float *)calloc(capacity, sizeof(float));
     c->attn_recent = (float *)calloc(capacity, sizeof(float));
     c->pos       = (uint64_t *)calloc(capacity, sizeof(uint64_t));
     c->tmp       = (float *)malloc(capacity * sizeof(float));
     c->ord       = (size_t *)malloc(capacity * sizeof(size_t));
     c->tmp_as    = (float *)malloc(capacity * sizeof(float));
     c->tmp_ar    = (float *)malloc(capacity * sizeof(float));
-    if (!c->k || !c->v || !c->attn_sum || !c->attn_recent || !c->pos ||
+    if (!c->k || !c->v || !c->attn_sum || !c->attn_tail || !c->attn_recent || !c->pos ||
         !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar) {
         xeno_kvcache_free(c);
         return NULL;
@@ -371,7 +373,7 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
 
 XENO_V3_EXPORT void xeno_kvcache_free(xeno_kvcache_t *c) {
     if (!c) return;
-    free(c->k); free(c->v); free(c->attn_sum); free(c->attn_recent);
+    free(c->k); free(c->v); free(c->attn_sum); free(c->attn_tail); free(c->attn_recent);
     free(c->pos); free(c->tmp); free(c->ord); free(c->tmp_as); free(c->tmp_ar);
     free(c);
 }
@@ -395,7 +397,7 @@ static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
         c->ord[j] = x;
     }
     for (size_t j = 0; j < n; j++) {
-        c->tmp_as[j] = c->attn_sum[c->ord[j]];
+        c->tmp_as[j] = (c->policy == XENO_KV_POLICY_SPEAR_TAIL) ? c->attn_tail[c->ord[j]] : c->attn_sum[c->ord[j]];
         c->tmp_ar[j] = c->attn_recent[c->ord[j]];
     }
     /* Temporal view: the j-th oldest slot is treated as position j. True sink
@@ -419,6 +421,7 @@ XENO_V3_EXPORT size_t xeno_kvcache_append(xeno_kvcache_t *c, const float *k, con
     memcpy(c->k + slot * c->dim, k, c->dim * sizeof(float));
     memcpy(c->v + slot * c->dim, v, c->dim * sizeof(float));
     c->attn_sum[slot] = 0.0f;
+    c->attn_tail[slot] = 0.0f;
     c->attn_recent[slot] = 0.0f;
     c->pos[slot] = c->next_pos++;
     return evicted;
@@ -444,11 +447,17 @@ XENO_V3_EXPORT size_t xeno_kvcache_attention(xeno_kvcache_t *c, const float *q, 
     }
     const float inv = (float)(1.0 / sum);
     const uint64_t recent_start = (c->next_pos > c->recent) ? c->next_pos - c->recent : 0u;
+    /* TAIL policy: approximate sliding window over the recent queries.
+     * shortcut: exponential decay (effective window ~ recent_window) instead of
+     * an exact ring (which would cost recent_window x capacity floats per cache);
+     * upgrade to the exact ring if the bias ever changes an eviction decision. */
+    const float decay = (c->recent > 1) ? 1.0f - 1.0f / (float)c->recent : 0.0f;
     for (size_t s = 0; s < n; s++) {
         const float w = c->tmp[s] * inv;
         const float *vs = c->v + s * c->dim;
         for (size_t d = 0; d < c->dim; d++) out[d] += w * vs[d];
         c->attn_sum[s] += w;
+        c->attn_tail[s] = decay * c->attn_tail[s] + w;
         if (c->pos[s] >= recent_start) c->attn_recent[s] += w;
     }
     return n;
