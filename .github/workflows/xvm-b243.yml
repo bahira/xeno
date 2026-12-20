@@ -101,6 +101,52 @@ jobs:
           wait $pid || true
           echo "smaps peak: Rss ${max_rss} kB, Anonymous ${max_anon} kB, file-backed $((max_rss - max_anon)) kB"
           grep 'Final estimate' /tmp/xvm/ppl-xvm-smaps.txt
+      - name: XNT shard through XVM (bit-exact roundtrip on a tiny real model)
+        run: |
+          set -euo pipefail
+          pip install --quiet safetensors huggingface_hub numpy
+          pip install --quiet ./xeno_py
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          WORK=/tmp/xnt; mkdir -p $WORK
+          python - "$WORK" <<'PY'
+          import glob, os, shutil, sys
+          from huggingface_hub import snapshot_download
+          work = sys.argv[1]
+          p = snapshot_download("hf-internal-testing/tiny-random-LlamaForCausalLM", allow_patterns=["*.safetensors"])
+          st = sorted(glob.glob(os.path.join(p, "*.safetensors")))[0]
+          shutil.copy(st, os.path.join(work, "model.safetensors"))
+          print("shard", st, os.path.getsize(st), flush=True)
+          PY
+          python - "$WORK" <<'PY'
+          import glob, json, os, struct, sys
+          work = sys.argv[1]
+          weight_map, total = {}, 0
+          for st in sorted(glob.glob(os.path.join(work, "*.safetensors"))):
+              total += os.path.getsize(st)
+              with open(st, "rb") as f:
+                  n = struct.unpack("<Q", f.read(8))[0]
+                  hdr = json.loads(f.read(n))
+              for k in hdr:
+                  if k != "__metadata__":
+                      weight_map[k] = os.path.basename(st)
+          json.dump({"metadata": {"total_size": total}, "weight_map": weight_map},
+                    open(os.path.join(work, "model.safetensors.index.json"), "w"))
+          print("index for", len(weight_map), "tensors", flush=True)
+          PY
+          cp xnt.py $WORK/; cd $WORK
+          python xnt.py pack --work "$WORK" --index "$WORK/model.safetensors.index.json" --shards 1 --verify
+          sha_xnt=$(sha256sum model.safetensors.xnt | cut -d' ' -f1); echo "xnt sha256 $sha_xnt"
+          ls -la
+          $GITHUB_WORKSPACE/xenofs_pack model.safetensors.xnt model.safetensors.xnt.xeno -g
+          rm model.safetensors.xnt
+          echo "== unpack through XVM, 1 MiB window (the .xnt is larger than the window)"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 /usr/bin/time -v python xnt.py unpack --work "$WORK" --shards 1 2>&1 | grep -E 'unpacked|Maximum resident'
+          sha_orig=$(sha256sum model.safetensors | cut -d' ' -f1)
+          sha_rt=$(sha256sum roundtrip-model.safetensors | cut -d' ' -f1)
+          echo "orig sha256      $sha_orig"
+          echo "roundtrip sha256 $sha_rt"
+          if [ "$sha_orig" != "$sha_rt" ]; then echo "XNT THROUGH XVM: MISMATCH"; exit 1; fi
+          echo "XNT THROUGH XVM: BIT-EXACT"
       - name: Summary
         if: always()
         run: |
