@@ -931,3 +931,27 @@ cases; query 0.436 ms plain vs 0.551 ms rotated, 1.26x). This empirically suppor
 the adjoint identity <Q_B, R K_A> = <R^T Q_B, K_A>: the int8 dual bounds stay tight
 under an orthogonal rotation, so a receiver model can query a donor index without
 re-indexing its keys.
+
+## SPEAR eviction output fidelity on real QKV (CI run 50575176049, `bench_spear_kv_fidelity.py`)
+
+Extends the mass-retention bench (above) to the actual attention OUTPUT: future
+queries attend to the evicted prefix, kept weights renormalized, cosine against the
+full-prefix output per (query, head), mean over 3 layers (Qwen2.5-0.5B, S=2048,
+prefix=1024, real post-RoPE Q/K/V from `extract_kv_ci.py`).
+
+| keep | spear | h2o | streaming | random | oracle | spear-h2o |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 (8x) | **0.8033** | 0.7812 | 0.7907 | 0.4804 | 0.8630 | +0.0220 |
+| 256 (4x) | **0.8753** | 0.8444 | 0.8624 | 0.5373 | 0.9270 | +0.0309 |
+
+- `4.5*S + A + R` is the best practical policy (oracle excluded) at both budgets,
+  and the gap to H2O grows from +2.2 to +3.1 cosine points as the budget tightens.
+- The relative-L2 column is not usable: `out_full` can be near zero for a query
+  (many layers have huge outlier directions), so the relative error explodes
+  (5e9, 2.4e5). Cosine is the reported metric; relative error would need a norm
+  floor before it means anything.
+- Layer 23: spear == h2o to 4 decimals at keep=128 - on that layer the S/R terms
+  do not change the top-k set.
+- The eviction scores are still built from the PAST view only; the future view is
+  used for scoring, never for selecting (strictly causal).
+
