@@ -148,6 +148,16 @@ the caveat that the pruning rule is a normalized heuristic, not a certified
 bound - the certified version needs a sharper `logZ_lb` (e.g. dual lower
 bounds from the same quantization).
 
+**[2] XNT-native VFS entry - local pre-check** (`exp2_xnt_units.py`). The
+`.xnt` JSON header gives per-tensor `offset`/`stored_len`, so a synthetic shard
+(3 bf16 tensors) was written with `XntShardWriter` and checked: the tensor
+blobs tile `[body_off, filesize)` exactly (no gap, no overlap, contiguity),
+every unit decodes bit-exact, and a one-tensor read touches 16.7 kB where the
+whole container is 52 kB (3.1x less decode per access; on a real shard the
+ratio is the tensor count). VERDICT: the per-tensor unit model is sound and
+needs no re-packing - the remaining work is in `libxenofs.c` (an `.xnt` entry
+type that maps unit i to entry i), verified in CI only.
+
 ## 4. Levers, ranked
 
 1. Window size - **measured, closed**: 8 -> 64 MiB buys 4.3 % for +114 MB (section
