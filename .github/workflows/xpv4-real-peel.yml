@@ -1,0 +1,56 @@
+name: xpv4-real-peel
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['real-kv-validation/xpv4_real_peel.py', 'real-kv-validation/extract_kv_ci.py', '.github/workflows/xpv4-real-peel.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  peel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numpy, CPU torch and transformers
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy transformers
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: HF cache (Qwen2.5-0.5B is ~1 GB)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-qwen2.5-0.5b-v1
+      - name: Extract real post-RoPE Q/K (layers 0, 12, 23)
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/kvx
+          for L in 0 12 23; do
+            python real-kv-validation/extract_kv_ci.py $L 2048 /tmp/kvx/kv_layer$L.npz 2>&1 | tail -2
+          done
+          ls -la /tmp/kvx
+      - name: XPv4 dual quantized + 1-Spike Peel on real attention
+        run: |
+          set -o pipefail
+          for L in 0 12 23; do
+            cp /tmp/kvx/kv_layer$L.npz real-kv-validation/
+            echo "===== layer $L k=32"
+            python real-kv-validation/xpv4_real_peel.py $L 32 32 || echo "LAYER $L FAILED"
+            echo "===== layer $L k=1"
+            python real-kv-validation/xpv4_real_peel.py $L 32 1 || echo "LAYER $L FAILED"
+          done | tee /tmp/peel.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## XPv4 real-KV peel (run ${{ github.run_id }})"
+            echo '```'
+            cat /tmp/peel.txt 2>/dev/null || echo 'no log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
