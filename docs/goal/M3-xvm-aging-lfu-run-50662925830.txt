@@ -1,0 +1,118 @@
+# Raw window-sweep log - GitHub Actions run 50662925830 (bahira/xeno 25d4554 dispatch)
+# workflow xvm-b243.yml job xvm-b243 step Window sweep
+# verbatim sweep lines (timestamps stripped)
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	´╗┐2026-12-20T18:30:49.6987642Z ##[group]Run cd /tmp/xvm
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6987861Z cd /tmp/xvm
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6987996Z export XENO_OS_LAZY_MIN=0
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6988146Z for W in 8 16 32 64; do
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6988288Z   echo "== window $W MiB"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6988532Z   LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=$W /usr/bin/time -v \
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6989032Z     /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-$W.txt 2>&1 || echo "SWEEP $W EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6989472Z   grep -E 'Final estimate' /tmp/xvm/sweep-$W.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6989711Z   grep -E 'Elapsed \(wall' /tmp/xvm/sweep-$W.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6989938Z   grep -E 'Maximum resident' /tmp/xvm/sweep-$W.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6990121Z done
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6990256Z echo "== eager baseline (paired)"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6990736Z /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-plain.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-eager.txt 2>&1 || echo "EAGER EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6991270Z grep -E 'Final estimate|Elapsed \(wall|Maximum resident' /tmp/xvm/sweep-eager.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6991524Z for RA in 2 4; do
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6991687Z   echo "== window 8 MiB, readahead $RA units"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6991994Z   LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_RA_UNITS=$RA /usr/bin/time -v \
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6992550Z     /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-ra$RA.txt 2>&1 || echo "RA $RA EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6993017Z   grep -E 'Final estimate' /tmp/xvm/sweep-ra$RA.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6993264Z   grep -E 'Elapsed \(wall' /tmp/xvm/sweep-ra$RA.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6993498Z   grep -E 'Maximum resident' /tmp/xvm/sweep-ra$RA.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6993827Z done
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6993983Z echo "== window 8 MiB, hot-set LFU eviction"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6994273Z LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=1 /usr/bin/time -v \
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6994790Z   /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot.txt 2>&1 || echo "HOT EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6995208Z grep -E 'Final estimate' /tmp/xvm/sweep-hot.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6995427Z grep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6995646Z grep -E 'Maximum resident' /tmp/xvm/sweep-hot.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6995903Z echo "== window 8 MiB, hot-set aging-LFU (XENO_OS_HOTSET=2, gamma 0.85 default)"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6996233Z LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=2 /usr/bin/time -v \
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6996717Z   /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot2.txt 2>&1 || echo "HOT2 EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6997157Z grep -E 'Final estimate' /tmp/xvm/sweep-hot2.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6997389Z grep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot2.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6997620Z grep -E 'Maximum resident' /tmp/xvm/sweep-hot2.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6997987Z echo "== window 8 MiB, THP (huge pages)"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6998274Z LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_THP=1 /usr/bin/time -v \
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6998771Z   /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-thp.txt 2>&1 || echo "THP EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6999337Z grep -E 'Final estimate' /tmp/xvm/sweep-thp.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6999568Z grep -E 'Elapsed \(wall' /tmp/xvm/sweep-thp.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.6999797Z grep -E 'Maximum resident' /tmp/xvm/sweep-thp.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7000049Z echo "== 32 KiB unit container (XNF2), window 8 MiB - unit-size lever"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7000349Z $GITHUB_WORKSPACE/xenofs_pack qwen05-tq1_0-plain.gguf qwen05-tq1_0-blk.gguf.xeno
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7000712Z LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v \
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7001231Z   /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-blk.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-blk.txt 2>&1 || echo "BLK EXIT=$?"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7001666Z grep -E 'Final estimate' /tmp/xvm/sweep-blk.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7001891Z grep -E 'Elapsed \(wall' /tmp/xvm/sweep-blk.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7002116Z grep -E 'Maximum resident' /tmp/xvm/sweep-blk.txt || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7002382Z echo "== phase split of the XVM overhead (llama-bench pp16/tg8, paired)"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7002601Z for W in 8 64; do
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7002740Z   echo "-- window $W MiB"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7003161Z   LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=$W /tmp/llama.cpp/build/bin/llama-bench -m qwen05-tq1_0.gguf -p 16 -n 8 -r 3 -t 2 2>&1 | grep -E 'pp16|tg8' || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7003594Z done
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7003851Z echo "-- eager"
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7004143Z /tmp/llama.cpp/build/bin/llama-bench -m qwen05-tq1_0-plain.gguf -p 16 -n 8 -r 3 -t 2 2>&1 | grep -E 'pp16|tg8' || true
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7033339Z shell: /usr/bin/bash -e {0}
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7033488Z env:
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7033640Z   LLAMACPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7033968Z   MODEL_GGUF: qwen2.5-0.5b-instruct-fp16.gguf
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7034277Z   MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-fp16.gguf
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7034558Z ##[endgroup]
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:30:49.7079481Z == window 8 MiB
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:07.0993240Z 0.17.266.645 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:07.1005814Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.38
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:07.1017423Z 	Maximum resident set size (kbytes): 1222464
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:07.1018913Z == window 16 MiB
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:23.9220408Z 0.16.681.901 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:23.9229826Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.81
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:23.9240338Z 	Maximum resident set size (kbytes): 1238516
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:23.9241549Z == window 32 MiB
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:40.3479569Z 0.16.294.813 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:40.3490527Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.42
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:40.3502202Z 	Maximum resident set size (kbytes): 1271324
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:40.3503820Z == window 64 MiB
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:56.7829004Z 0.16.240.142 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:56.7840862Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:16.42
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:56.7858526Z 	Maximum resident set size (kbytes): 1336500
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:31:56.7860123Z == eager baseline (paired)
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:08.8538145Z 0.11.952.847 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:08.8543085Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:12.06
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:08.8543299Z 	Maximum resident set size (kbytes): 1580964
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:08.8543497Z == window 8 MiB, readahead 2 units
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:26.7342875Z 0.17.756.007 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:26.7354241Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.87
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:26.7365640Z 	Maximum resident set size (kbytes): 1222360
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:26.7367033Z == window 8 MiB, readahead 4 units
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:48.1591975Z 0.21.297.583 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:48.1603065Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:21.41
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:48.1612942Z 	Maximum resident set size (kbytes): 1228836
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:32:48.1615030Z == window 8 MiB, hot-set LFU eviction
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:20.3885278Z 0.32.099.018 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:20.3897687Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:32.22
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:20.3909196Z 	Maximum resident set size (kbytes): 1220852
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:20.3910641Z == window 8 MiB, hot-set aging-LFU (XENO_OS_HOTSET=2, gamma 0.85 default)
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:37.8900323Z 0.17.369.253 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:37.8912469Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.49
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:37.8924086Z 	Maximum resident set size (kbytes): 1222684
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:37.8925492Z == window 8 MiB, THP (huge pages)
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:55.1150451Z 0.17.094.570 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:55.1163306Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.21
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:55.1175385Z 	Maximum resident set size (kbytes): 1222356
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:55.1177075Z == 32 KiB unit container (XNF2), window 8 MiB - unit-size lever
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:33:58.1029066Z qwen05-tq1_0-plain.gguf : 408975200 o -> 403809321 o (98.74%) XN2G 196 chunks de 2097152 o -> qwen05-tq1_0-blk.gguf.xeno
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:15.2713222Z 0.17.039.844 I Final estimate: PPL = 5162.3181 +/- 552.82713
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:15.2725800Z 	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:17.16
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:15.2738207Z 	Maximum resident set size (kbytes): 1222420
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:15.2739747Z == phase split of the XVM overhead (llama-bench pp16/tg8, paired)
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:15.2739994Z -- window 8 MiB
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:32.1265687Z | qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |            pp16 |         26.35 ┬▒ 0.23 |
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:32.1266279Z | qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |             tg8 |          1.82 ┬▒ 0.05 |
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:32.1266938Z -- window 64 MiB
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:48.6893978Z | qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |            pp16 |         27.30 ┬▒ 0.08 |
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:48.6894514Z | qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |             tg8 |          1.85 ┬▒ 0.01 |
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:48.6895256Z -- eager
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:49.2808653Z | qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |            pp16 |        401.66 ┬▒ 9.82 |
+xvm-b243	Window sweep under XVM (llama-perplexity, paired on this runner)	2026-12-20T18:34:49.2809362Z | qwen2 1B TQ1_0 - 1.69 bpw ternary | 384.36 MiB |   630.17 M | CPU        |       2 |             tg8 |        107.69 ┬▒ 0.16 |

@@ -51,23 +51,30 @@ One `xvm-b243.yml` run at window 8 MiB with `XENO_OS_HOTSET=2`:
 
 Otherwise the negative result is recorded and the lever is dropped.
 
-## Status
+## Status - verdict after rerun 50662925830 (same commit, dispatch)
 
-**MEASURED - run 50661402316 (xvm-b243, same runner, window 8 MiB sweep, PPL
-identical 5162.3181 everywhere)**
+Two paired sweeps on two runner instances, window 8 MiB, PPL identical
+5162.3181 everywhere incl. HOTSET=2 (bit-identical, same file/order):
 
-| Policy | Wall | vs FIFO |
+| Policy | run 50661402316 | run 50662925830 |
 |---|---|---|
-| FIFO window 8 (sweep-8) | 16.81 s | 1.00x |
-| LFU `XENO_OS_HOTSET=1` | 31.90 s | 1.90x (regression confirmed) |
-| aging-LFU `XENO_OS_HOTSET=2` gamma 0.85 | 17.39 s | 1.03x |
-| THP / blk neighbours (drift band) | 16.98 / 17.01 s | ~1.01x |
+| FIFO window 8 | 16.81 s | 17.38 s |
+| LFU `XENO_OS_HOTSET=1` | 31.90 s (1.90x) | 32.22 s (1.85x) |
+| aging-LFU `XENO_OS_HOTSET=2` g=0.85 | 17.39 s (1.03x) | 17.49 s (1.006x) |
+| drift band later in run (THP/blk) | 16.98 / 17.01 s | 17.21 / 17.16 s |
 
-aging-LFU removes the LFU regression (0.55x of LFU) at +3.4% over FIFO on this
-runner; PPL bit-identical. Done criterion was wall <= FIFO: not met strictly
-(+0.58 s, inside/above the later drift band 16.98-17.01). A rerun
-(workflow_dispatch, same commit) is in flight to separate the +3.4% from runner
-drift before the verdict. Raw log: `docs/goal/M3-xvm-aging-lfu-run-50661402316.txt`.
+- aging-LFU removes the LFU regression: 0.55x / 0.54x of LFU wall in the two
+  runs, at +3.4% / +0.6% over the same-run FIFO. PPL bit-identical both runs.
+- Done criterion wall <= FIFO: NOT met strictly (+0.58 s / +0.11 s), but the
+  second run puts aging inside the run's own drift band (later blocks 16.42-17.21
+  s span more than the aging delta). Verdict: robustness win (hot-set eviction no
+  longer catastrophic), no speed win; `XENO_OS_HOTSET=2` stays env-gated, default
+  off, FIFO unchanged.
+- LFU baseline itself reproduced (31.90 / 32.22 s) after the echo-line fix and
+  `-lm` (commit 25d4554).
 
-Note: the library leaves `pow` undefined for the dynamic linker; the build now
-links `-lm` (commit 25d4554) so the preload always resolves.
+Raw logs: `docs/goal/M3-xvm-aging-lfu-run-50661402316.txt` (run 1),
+`docs/goal/M3-xvm-aging-lfu-run-50662925830.txt` (rerun).
+
+Note: the library leaves `pow` undefined for the dynamic linker; the build links
+`-lm` so the preload always resolves.
