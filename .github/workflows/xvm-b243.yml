@@ -59,6 +59,25 @@ jobs:
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 sha256sum qwen05-tq1_0.gguf
           echo "plain-file sha256 (reference):"
           cat plain.sha
+      - name: XVM lazy gate sanity on the real container (VmHWM in-process)
+        run: |
+          cd /tmp/xvm
+          cat > /tmp/xvm/hwm.py <<'EOF'
+import os, mmap, resource
+f = open("qwen05-tq1_0.gguf", "rb")
+m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+tot = 0
+import random
+random.seed(1)
+for _ in range(64):
+    off = random.randrange(0, m.size() - 4096)
+    tot += m[off]
+m.close(); f.close()
+print("sum", tot, "VmHWM KiB", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+EOF
+          echo "window 8 MiB:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 python3 /tmp/xvm/hwm.py
+          echo "window 64 MiB:"; LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=64 python3 /tmp/xvm/hwm.py
+          echo "no preload:"; python3 /tmp/xvm/hwm.py || true
       - name: Inference through XVM, bounded RSS (the gate)
         run: |
           cd /tmp/xvm
