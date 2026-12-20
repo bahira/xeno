@@ -163,6 +163,8 @@ typedef struct entry {
     uint32_t *ring;              // file FIFO des unités résidentes (lazy) -> éviction bornée
     uint32_t rcap, rhead, rcnt, win; // capacité, tête (plus ancienne), nb, budget en unités
     uint8_t *wk;                 // workspace (XN2G lazy)
+    uint64_t last_unit;          // dernière unité servie (readahead séquentiel)
+    int has_last;
     uint8_t *cc_buf; int64_t cc_unit; // cache dernière unité décodée
 } entry_t;
 
@@ -399,10 +401,29 @@ static void evict_excess(entry_t *e, uint64_t p0, uint64_t p1) {
     }
 }
 // rend résidentes les unités couvrant [off, off+n) puis applique le budget. 0 ok, -1 corrompu
+// Readahead séquentiel : XENO_OS_RA_UNITS=N (défaut 0 = off) décode N unités de plus quand
+// l'accès continue l'unité précédente. Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+static int ra_units(void) {
+    static int ra = -1;
+    if (ra < 0) { const char *v = getenv("XENO_OS_RA_UNITS"); ra = v ? atoi(v) : 0; if (ra < 0) ra = 0; if (ra > 64) ra = 64; }
+    return ra;
+}
+static uint64_t ra_extend(entry_t *e, uint64_t u0, uint64_t u1) {
+    const int ra = ra_units();
+    if (ra > 0 && e->has_last && u0 == e->last_unit + 1) {
+        uint64_t hi = u1 + (uint64_t)ra;
+        if (hi >= e->n_units) hi = e->n_units - 1;
+        u1 = hi;
+    }
+    e->last_unit = u1;
+    e->has_last = 1;
+    return u1;
+}
 static int entry_ensure(entry_t *e, uint64_t off, size_t n) {
     if (off >= e->orig || n == 0) return 0;
     if ((uint64_t)n > e->orig - off) n = (size_t)(e->orig - off);
     uint64_t u0 = unit_of(e, off), u1 = unit_of(e, off + n - 1);
+    u1 = ra_extend(e, u0, u1);
     int rc = 0;
     for (uint64_t u = u0; u <= u1; u++) if (unit_make_resident(e, u) != 0) { rc = -1; break; }
     evict_excess(e, u0, u1);
@@ -463,10 +484,11 @@ static void lazy_segv(int sig, siginfo_t *si, void *uctx) {
     if (ps < r->voff) ps = r->voff;
     if (pe > r->voff + rlen) pe = r->voff + ((rlen + PAGE-1) & ~(uint64_t)(PAGE-1));
     uint64_t ua = unit_of(e, ps), ub = unit_of(e, (pe < e->orig ? pe : e->orig) - 1);
+    const uint64_t ra_hi = ra_extend(e, ua, ub);   // readahead : décoder en plus, sans mprotect
     int ok = 1;
-    for (uint64_t u = ua; u <= ub; u++) if (unit_make_resident(e, u) != 0) { ok = 0; break; }
+    for (uint64_t u = ua; u <= ra_hi; u++) if (unit_make_resident(e, u) != 0) { ok = 0; break; }
     if (ok) {
-        evict_excess(e, ua, ub);              // ne peut re-garder aucune page de [ps, pe)
+        evict_excess(e, ua, ra_hi);           // ne peut re-garder aucune page de [ps, pe)
         syscall(__NR_mprotect, r->start + (ps - r->voff), (size_t)(pe - ps), PROT_READ);
         pthread_mutex_unlock(&g_lock);
         return;

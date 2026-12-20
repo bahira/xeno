@@ -116,6 +116,14 @@ jobs:
           echo "== eager baseline (paired)"
           /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0-plain.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-eager.txt 2>&1 || echo "EAGER EXIT=$?"
           grep -E 'Final estimate|Elapsed \(wall|Maximum resident' /tmp/xvm/sweep-eager.txt || true
+          for RA in 2 4; do
+            echo "== window 8 MiB, readahead $RA units"
+            LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_RA_UNITS=$RA /usr/bin/time -v \
+              /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-ra$RA.txt 2>&1 || echo "RA $RA EXIT=$?"
+            grep -E 'Final estimate' /tmp/xvm/sweep-ra$RA.txt || true
+            grep -E 'Elapsed \(wall' /tmp/xvm/sweep-ra$RA.txt || true
+            grep -E 'Maximum resident' /tmp/xvm/sweep-ra$RA.txt || true
+          done
       - name: XNT shard through XVM (bit-exact roundtrip on a tiny real model)
         run: |
           set -euo pipefail
