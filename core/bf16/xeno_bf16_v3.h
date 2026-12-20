@@ -226,6 +226,9 @@ typedef struct xeno_kvcache xeno_kvcache_t;
 #define XENO_KV_POLICY_INFLUENCE 3   /* evict the slot with the smallest exact leave-one-out
                                        influence on the output: p/(1-p) * ||v_s - o|| */
 #define XENO_KV_POLICY_HYBRID 4     /* tail score + influence, each normalized to its max */
+#define XENO_KV_POLICY_DECAY 5      /* aging: 4.5*S + A_dec, A_dec[t] = gamma*(A_dec[t]+w) per
+                                       query (gamma XENO_KV_DECAY_GAMMA default 0.85); raw scores,
+                                       evict smallest (item 8 of the breakthrough plan) */
 
 XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window, int policy

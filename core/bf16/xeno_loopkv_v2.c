@@ -336,6 +336,8 @@ struct xeno_kvcache {
     float   *k, *v;         /* capacity x dim */
     float   *attn_sum;      /* per slot: accumulated attention mass */
     float   *attn_tail;     /* per slot: decayed mass from the recent queries (TAIL policy) */
+    float   *attn_dec;      /* per slot: aging mass A_dec (DECAY policy) */
+    float    gamma;         /* DECAY: decay per query */
     float   *attn_recent;   /* per slot: mass while inside the recent window */
     uint64_t *pos;          /* per slot: global position */
     float   *tmp;           /* scratch: probabilities / scores (capacity) */
@@ -356,10 +358,19 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     c->capacity = capacity; c->dim = dim;
     c->sink = sink_tokens; c->recent = recent_window;
     c->policy = policy;
+    c->gamma = 0.85f;
+    if (policy == XENO_KV_POLICY_DECAY) {
+        const char *ev = getenv("XENO_KV_DECAY_GAMMA");
+        if (ev && ev[0]) {
+            float g = (float)atof(ev);
+            if (g > 0.0f && g <= 1.0f) c->gamma = g;
+        }
+    }
     c->k         = (float *)malloc(capacity * dim * sizeof(float));
     c->v         = (float *)malloc(capacity * dim * sizeof(float));
     c->attn_sum  = (float *)calloc(capacity, sizeof(float));
     c->attn_tail = (float *)calloc(capacity, sizeof(float));
+    c->attn_dec  = (float *)calloc(capacity, sizeof(float));
     c->attn_recent = (float *)calloc(capacity, sizeof(float));
     c->pos       = (uint64_t *)calloc(capacity, sizeof(uint64_t));
     c->tmp       = (float *)malloc(capacity * sizeof(float));
@@ -368,7 +379,7 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     c->tmp_ar    = (float *)malloc(capacity * sizeof(float));
     c->last_p    = (float *)calloc(capacity, sizeof(float));
     c->last_o    = (float *)calloc(dim, sizeof(float));
-    if (!c->k || !c->v || !c->attn_sum || !c->attn_tail || !c->attn_recent || !c->pos ||
+    if (!c->k || !c->v || !c->attn_sum || !c->attn_tail || !c->attn_dec || !c->attn_recent || !c->pos ||
         !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar || !c->last_p || !c->last_o) {
         xeno_kvcache_free(c);
         return NULL;
@@ -378,7 +389,7 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
 
 XENO_V3_EXPORT void xeno_kvcache_free(xeno_kvcache_t *c) {
     if (!c) return;
-    free(c->k); free(c->v); free(c->attn_sum); free(c->attn_tail); free(c->attn_recent);
+    free(c->k); free(c->v); free(c->attn_sum); free(c->attn_tail); free(c->attn_dec); free(c->attn_recent);
     free(c->pos); free(c->tmp); free(c->ord); free(c->tmp_as); free(c->tmp_ar);
     free(c->last_p); free(c->last_o);
     free(c);
@@ -393,6 +404,17 @@ static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
         size_t oldest = 0;
         for (size_t i = 1; i < n; i++) if (c->pos[i] < c->pos[oldest]) oldest = i;
         return oldest;
+    }
+    if (c->policy == XENO_KV_POLICY_DECAY) {
+        /* aging: raw score 4.5*S + A_dec, smallest wins, ties -> oldest pos (item 8) */
+        size_t best = 0;
+        float bs = INFINITY;
+        for (size_t i = 0; i < n; i++) {
+            float sc = (c->pos[i] < c->sink) ? 4.5f : 0.0f;
+            sc += c->attn_dec[i];
+            if (sc < bs - 1e-9f || (fabsf(sc - bs) <= 1e-9f && c->pos[i] < c->pos[best])) { bs = sc; best = i; }
+        }
+        return best;
     }
     if (c->policy == XENO_KV_POLICY_INFLUENCE && c->has_last) {
         /* exact leave-one-out: removing s changes the output by -p_s/(1-p_s)*(v_s - o) */
@@ -461,6 +483,7 @@ XENO_V3_EXPORT size_t xeno_kvcache_append(xeno_kvcache_t *c, const float *k, con
     memcpy(c->v + slot * c->dim, v, c->dim * sizeof(float));
     c->attn_sum[slot] = 0.0f;
     c->attn_tail[slot] = 0.0f;
+    c->attn_dec[slot] = 0.0f;
     c->attn_recent[slot] = 0.0f;
     c->pos[slot] = c->next_pos++;
     return evicted;
@@ -496,6 +519,7 @@ XENO_V3_EXPORT size_t xeno_kvcache_attention(xeno_kvcache_t *c, const float *q, 
         const float *vs = c->v + s * c->dim;
         for (size_t d = 0; d < c->dim; d++) out[d] += w * vs[d];
         c->attn_sum[s] += w;
+        if (c->policy == XENO_KV_POLICY_DECAY) c->attn_dec[s] = c->gamma * (c->attn_dec[s] + w);
         c->attn_tail[s] = decay * c->attn_tail[s] + w;
         c->last_p[s] = w;
         if (c->pos[s] >= recent_start) c->attn_recent[s] += w;
