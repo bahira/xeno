@@ -35,6 +35,11 @@ jobs:
             python real-kv-validation/extract_kv_ci.py $L 2048 /tmp/kvx/kv_layer$L.npz 2>&1 | tail -2
           done
           ls -la /tmp/kvx
+      - name: Upload extracted Q/K/V (real KV, all three layers)
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-kv-qkv
+          path: /tmp/kvx/*.npz
       - name: XPv4 dual quantized + 1-Spike Peel on real attention
         run: |
           set -o pipefail

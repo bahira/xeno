@@ -6,7 +6,7 @@ it receives for one chosen layer, so the vectors are exactly what the model's
 attention uses (RoPE applied, GQA repeated).
 
 usage: python extract_kv_ci.py [layer] [seq_len] [out.npz]
-writes: q: [S, Hq, D] float32, k: [S, Hkv, D] float32
+writes: q: [S, Hq, D] float32, k: [S, Hkv, D] float32, v: [S, Hkv, D] float32
 """
 import sys
 import glob
@@ -46,6 +46,7 @@ def patched(query, key, value, *a, **kw):
     if calls["n"] == LAYER:
         captured["q"] = query.detach().to(torch.float32).cpu()[0]  # [H, S, D]
         captured["k"] = key.detach().to(torch.float32).cpu()[0]
+        captured["v"] = value.detach().to(torch.float32).cpu()[0]
     calls["n"] += 1
     return orig(query, key, value, *a, **kw)
 
@@ -56,5 +57,6 @@ F.scaled_dot_product_attention = orig
 
 q = captured["q"].permute(1, 0, 2).numpy()  # [S, Hq, D]
 k = captured["k"].permute(1, 0, 2).numpy()  # [S, Hkv, D]
-np.savez(OUT, q=q.astype(np.float32), k=k.astype(np.float32))
-print("wrote", OUT, q.shape, k.shape, flush=True)
+v = captured["v"].permute(1, 0, 2).numpy()  # [S, Hkv, D]
+np.savez(OUT, q=q.astype(np.float32), k=k.astype(np.float32), v=v.astype(np.float32))
+print("wrote", OUT, q.shape, k.shape, v.shape, flush=True)
