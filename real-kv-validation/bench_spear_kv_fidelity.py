@@ -51,7 +51,7 @@ def main():
     rng = np.random.default_rng(1234)
     for keep in (128, 256):
         print(f"\n=== REAL KV OUTPUT FIDELITY (prefix=1024, keep={keep} = {100.0*keep/1024:.1f}% / {1024/keep:.1f}x) ===")
-        agg = {p: [] for p in ("spear", "tail", "h2o", "decay85", "decay90", "streaming", "random", "oracle")}
+        agg = {p: [] for p in ("spear", "tail", "h2o", "decay85", "decay90", "d85+tail", "d90+tail", "streaming", "random", "oracle")}
         for fname in LAYERS:
             path = os.path.join(SRC, fname)
             d = np.load(path)
@@ -92,6 +92,9 @@ def main():
                 "h2o": A,
                 "decay85": 4.5 * Sbin + A_dec[0.85],
                 "decay90": 4.5 * Sbin + A_dec[0.90],
+                # the two winners combined: prefill tail mass + recency aging
+                "d85+tail": 4.5 * Sbin + A_tail + A_dec[0.85] + R,
+                "d90+tail": 4.5 * Sbin + A_tail + A_dec[0.90] + R,
                 "streaming": streaming,
                 "random": rng.random(half),
                 "oracle": future,
@@ -131,13 +134,14 @@ def main():
                 agg[name].append(cos.mean())
             print(
                 f"  {fname:<15s} | " + " | ".join(
-                    f"{n} cos {row[n][0]:.4f} rel {row[n][1]:.3f}" for n in ("spear", "tail", "h2o", "decay85", "decay90", "streaming", "random", "oracle")
+                    f"{n} cos {row[n][0]:.4f} rel {row[n][1]:.3f}" for n in ("spear", "tail", "h2o", "decay85", "decay90", "d85+tail", "d90+tail", "streaming", "random", "oracle")
                 )
             )
         means = {p: float(np.mean(v)) for p, v in agg.items()}
         print(
-            f"  {'MEAN (3 layers)':<15s} | " + " | ".join(f"{n} cos {means[n]:.4f}" for n in ("spear", "tail", "h2o", "decay85", "decay90", "streaming", "random", "oracle"))
+            f"  {'MEAN (3 layers)':<15s} | " + " | ".join(f"{n} cos {means[n]:.4f}" for n in ("spear", "tail", "h2o", "decay85", "decay90", "d85+tail", "d90+tail", "streaming", "random", "oracle"))
             + f" | decay85-spear {means['decay85'] - means['spear']:+.4f} | spear-h2o {means['spear'] - means['h2o']:+.4f} | tail-spear {means['tail'] - means['spear']:+.4f}"
+            + f" | d85+tail-tail {means['d85+tail'] - means['tail']:+.4f} | d90+tail-tail {means['d90+tail'] - means['tail']:+.4f}"
         )
 
 
