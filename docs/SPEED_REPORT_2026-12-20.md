@@ -34,26 +34,36 @@ volume (eviction).
   == SPEAR. The hybrid is the best but only +0.25/+0.13 pt over tail.
 - TensorFold llama-swiglu tiny: 1025 -> 763 (loses).
 
-## 3. The XVM window: speed/RAM curve
+## 3. The XVM window: speed/RAM curve (run 50620803199, paired on one runner)
 
-Experiment `xvm-b243` run 50620803199 (window 8/16/32/64 MiB + paired eager
-baseline on the same runner, llama-perplexity, PPL must stay identical).
+llama-perplexity under XVM at four window sizes plus the eager baseline:
 
-RESULT: pending - filled from the run log (see `docs/XENO_OS_lazy.md`).
+| window | wall | max RSS (kB) | PPL |
+|---|---:|---:|---:|
+| 8 MiB | 29.55 s | 1 222 204 | 5162.3181 |
+| 16 MiB | 28.83 s | 1 238 472 | 5162.3181 |
+| 32 MiB | 28.46 s | 1 270 944 | 5162.3181 |
+| 64 MiB | 28.27 s | 1 336 072 | 5162.3181 |
+| eager (plain file) | 22.56 s | 1 581 160 | 5162.3181 |
 
-Mechanism: llama touches tensors across layers, so units get evicted and
-re-decoded. A larger window keeps more units resident (cost: RAM). If wall time
-at 64 MiB is close to eager, the 0.74x is purely a window-size trade and the
-readahead below is not needed.
+- PPL is identical everywhere: the window size changes nothing about exactness.
+- Eight times the window buys **4.3 %** of time (29.55 -> 28.27 s, 1.31x -> 1.25x
+  of eager) for +114 MB of RSS. The overhead is therefore **not** re-decoding
+  after eviction - it is the per-fault cost itself (SIGSEGV, decode, bookkeeping).
+- Consequence: chasing the window is a dead end; the lever is amortizing the
+  fault, i.e. readahead (decode the next unit on the same fault when access is
+  sequential) or larger units.
 
 ## 4. Levers, ranked
 
-1. Window size - pure measurement (run above). No code.
-2. Sequential readahead in `libxenofs.c`: on a fault, decode the next unit too
-   when the fault address continues the previous unit (weight scans are mostly
-   sequential across a tensor). Decoding is memcpy+decode, so it can piggyback
-   on the same fault instead of paying a second SIGSEGV. Only worth it if the
-   sweep shows re-decodes dominate at 64 MiB.
+1. Window size - **measured, closed**: 8 -> 64 MiB buys 4.3 % for +114 MB (section
+   3). The fault path dominates, not eviction.
+2. Sequential readahead in `libxenofs.c` - **now the top lever**: on a fault,
+   decode the next unit(s) too when the fault address continues the previous
+   unit (weight scans are mostly sequential across a tensor), piggybacking on
+   the same SIGSEGV instead of paying a second one. Expected win: collapses N
+   faults into 1 per burst; the sweep shows the fault cost is the whole gap
+   (7 s at 8 MiB window).
 3. Unit size: XNF2 (32 KiB) vs XN2G (2 MiB) - bigger units amortize the per-fault
    cost but raise the minimum resident RAM. Measurable with the existing packer
    (`-g` chooses XN2G; the 32 KiB block container is the default).
