@@ -336,6 +336,8 @@ struct xeno_kvcache {
     float   *k, *v;         /* capacity x dim */
     float   *attn_sum;      /* per slot: accumulated attention mass */
     float   *attn_tail;     /* per slot: decayed mass from the recent queries (TAIL policy) */
+    float   *tail_ring;     /* exact TAIL: recent_window rows of per-query weights */
+    size_t   tail_idx;      /* next ring row to write */
     float   *attn_recent;   /* per slot: mass while inside the recent window */
     uint64_t *pos;          /* per slot: global position */
     float   *tmp;           /* scratch: probabilities / scores (capacity) */
@@ -348,6 +350,7 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
 ) {
     if (capacity == 0 || dim == 0) return NULL;
     if (sink_tokens + recent_window > capacity) return NULL;
+    if (policy == XENO_KV_POLICY_SPEAR_TAIL_EXACT && recent_window == 0) return NULL;
     xeno_kvcache_t *c = (xeno_kvcache_t *)calloc(1, sizeof *c);
     if (!c) return NULL;
     c->capacity = capacity; c->dim = dim;
@@ -363,8 +366,11 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     c->ord       = (size_t *)malloc(capacity * sizeof(size_t));
     c->tmp_as    = (float *)malloc(capacity * sizeof(float));
     c->tmp_ar    = (float *)malloc(capacity * sizeof(float));
+    if (policy == XENO_KV_POLICY_SPEAR_TAIL_EXACT)
+        c->tail_ring = (float *)calloc(capacity * recent_window, sizeof(float));
     if (!c->k || !c->v || !c->attn_sum || !c->attn_tail || !c->attn_recent || !c->pos ||
-        !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar) {
+        !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar ||
+        (policy == XENO_KV_POLICY_SPEAR_TAIL_EXACT && !c->tail_ring)) {
         xeno_kvcache_free(c);
         return NULL;
     }
@@ -374,6 +380,7 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
 XENO_V3_EXPORT void xeno_kvcache_free(xeno_kvcache_t *c) {
     if (!c) return;
     free(c->k); free(c->v); free(c->attn_sum); free(c->attn_tail); free(c->attn_recent);
+    free(c->tail_ring);
     free(c->pos); free(c->tmp); free(c->ord); free(c->tmp_as); free(c->tmp_ar);
     free(c);
 }
@@ -397,7 +404,8 @@ static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
         c->ord[j] = x;
     }
     for (size_t j = 0; j < n; j++) {
-        c->tmp_as[j] = (c->policy == XENO_KV_POLICY_SPEAR_TAIL) ? c->attn_tail[c->ord[j]] : c->attn_sum[c->ord[j]];
+        c->tmp_as[j] = (c->policy == XENO_KV_POLICY_SPEAR_TAIL || c->policy == XENO_KV_POLICY_SPEAR_TAIL_EXACT)
+                       ? c->attn_tail[c->ord[j]] : c->attn_sum[c->ord[j]];
         c->tmp_ar[j] = c->attn_recent[c->ord[j]];
     }
     /* Temporal view: the j-th oldest slot is treated as position j. True sink
@@ -423,6 +431,8 @@ XENO_V3_EXPORT size_t xeno_kvcache_append(xeno_kvcache_t *c, const float *k, con
     c->attn_sum[slot] = 0.0f;
     c->attn_tail[slot] = 0.0f;
     c->attn_recent[slot] = 0.0f;
+    if (c->tail_ring)
+        for (size_t t = 0; t < c->recent; t++) c->tail_ring[t * c->capacity + slot] = 0.0f;
     c->pos[slot] = c->next_pos++;
     return evicted;
 }
@@ -452,13 +462,17 @@ XENO_V3_EXPORT size_t xeno_kvcache_attention(xeno_kvcache_t *c, const float *q, 
      * an exact ring (which would cost recent_window x capacity floats per cache);
      * upgrade to the exact ring if the bias ever changes an eviction decision. */
     const float decay = (c->recent > 1) ? 1.0f - 1.0f / (float)c->recent : 0.0f;
+    const int tail_exact = (c->policy == XENO_KV_POLICY_SPEAR_TAIL_EXACT && c->tail_ring);
+    float *ring_row = tail_exact ? c->tail_ring + c->tail_idx * c->capacity : NULL;
     for (size_t s = 0; s < n; s++) {
         const float w = c->tmp[s] * inv;
         const float *vs = c->v + s * c->dim;
         for (size_t d = 0; d < c->dim; d++) out[d] += w * vs[d];
         c->attn_sum[s] += w;
-        c->attn_tail[s] = decay * c->attn_tail[s] + w;
+        if (tail_exact) { c->attn_tail[s] += w - ring_row[s]; ring_row[s] = w; }
+        else c->attn_tail[s] = decay * c->attn_tail[s] + w;
         if (c->pos[s] >= recent_start) c->attn_recent[s] += w;
     }
+    if (tail_exact) c->tail_idx = (c->tail_idx + 1) % c->recent;
     return n;
 }

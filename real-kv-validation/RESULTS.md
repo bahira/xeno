@@ -968,6 +968,20 @@ the full cache:
 | 128 (8x) | **0.8884** | 0.7662 | +0.1222 |
 | 256 (4x) | **0.9321** | 0.8259 | +0.1062 |
 
+- LRU and tail (run 50581354617, policy variants of the same cache):
+
+| keep | spear | tail (EMA) | h2o | lru |
+|---:|---:|---:|---:|---:|
+| 128 (8x) | 0.8884 | **0.8991** | 0.7662 | 0.5060 |
+| 256 (4x) | 0.9321 | **0.9441** | 0.8259 | 0.5623 |
+
+- The tail policy (A from a decayed window over the recent queries, the
+  MFlashKV warm-up) gains +1.1/+1.2 pts over SPEAR, but the exact offline tail
+  selects +4.5/+5.1 pts better - the exponential decay loses most of the gain,
+  hence the exact ring variant.
+- LRU collapses online (0.51/0.56): the one-head smoke run that showed it at
+  0.9164 was a single-head artifact.
+
 - `xeno_kvcache_attention` matches a float32 numpy softmax (max abs err < 1e-4)
   on every measured query, and the capacity/eviction invariants are asserted on
   every append (len <= keep, evictions == prefix - keep).
