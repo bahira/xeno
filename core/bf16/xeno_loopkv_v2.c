@@ -341,6 +341,9 @@ struct xeno_kvcache {
     float   *tmp;           /* scratch: probabilities / scores (capacity) */
     size_t  *ord;           /* scratch: slot order (capacity) */
     float   *tmp_as, *tmp_ar;
+    float   *last_p;        /* INFLUENCE: normalized probabilities of the last attention */
+    float   *last_o;        /* INFLUENCE: output of the last attention */
+    int      has_last;
 };
 
 XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
@@ -363,8 +366,10 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     c->ord       = (size_t *)malloc(capacity * sizeof(size_t));
     c->tmp_as    = (float *)malloc(capacity * sizeof(float));
     c->tmp_ar    = (float *)malloc(capacity * sizeof(float));
+    c->last_p    = (float *)calloc(capacity, sizeof(float));
+    c->last_o    = (float *)calloc(dim, sizeof(float));
     if (!c->k || !c->v || !c->attn_sum || !c->attn_tail || !c->attn_recent || !c->pos ||
-        !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar) {
+        !c->tmp || !c->ord || !c->tmp_as || !c->tmp_ar || !c->last_p || !c->last_o) {
         xeno_kvcache_free(c);
         return NULL;
     }
@@ -375,6 +380,7 @@ XENO_V3_EXPORT void xeno_kvcache_free(xeno_kvcache_t *c) {
     if (!c) return;
     free(c->k); free(c->v); free(c->attn_sum); free(c->attn_tail); free(c->attn_recent);
     free(c->pos); free(c->tmp); free(c->ord); free(c->tmp_as); free(c->tmp_ar);
+    free(c->last_p); free(c->last_o);
     free(c);
 }
 
@@ -387,6 +393,19 @@ static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
         size_t oldest = 0;
         for (size_t i = 1; i < n; i++) if (c->pos[i] < c->pos[oldest]) oldest = i;
         return oldest;
+    }
+    if (c->policy == XENO_KV_POLICY_INFLUENCE && c->has_last) {
+        /* exact leave-one-out: removing s changes the output by -p_s/(1-p_s)*(v_s - o) */
+        size_t best = 0;
+        float best_inf = INFINITY;
+        for (size_t s = 0; s < n; s++) {
+            float p = c->last_p[s];
+            if (p > 0.999f) p = 0.999f;
+            if (p <= 0.0f) return s;               /* never attended: zero influence */
+            float infl = (p / (1.0f - p)) * sqrtf(l2_dist2_avx2(c->v + s * c->dim, c->last_o, c->dim));
+            if (infl < best_inf) { best_inf = infl; best = s; }
+        }
+        return best;
     }
     for (size_t i = 0; i < n; i++) c->ord[i] = i;
     /* insertion sort by position (slots are few; order is nearly sorted) */
@@ -458,7 +477,10 @@ XENO_V3_EXPORT size_t xeno_kvcache_attention(xeno_kvcache_t *c, const float *q, 
         for (size_t d = 0; d < c->dim; d++) out[d] += w * vs[d];
         c->attn_sum[s] += w;
         c->attn_tail[s] = decay * c->attn_tail[s] + w;
+        c->last_p[s] = w;
         if (c->pos[s] >= recent_start) c->attn_recent[s] += w;
     }
+    memcpy(c->last_o, out, c->dim * sizeof(float));
+    c->has_last = 1;
     return n;
 }

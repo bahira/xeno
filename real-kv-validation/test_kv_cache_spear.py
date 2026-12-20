@@ -62,7 +62,7 @@ for keep in (128, 256):
     if QUICK and keep != 128:
         continue
     print(f"\n=== SPEAR KV CACHE on real KV (keep={keep} = {100.0*keep/1024:.1f}% of the prefix) ===")
-    cos = {"spear": [], "h2o": [], "lru": [], "tail": []}
+    cos = {"spear": [], "h2o": [], "lru": [], "tail": [], "infl": []}
     for layer, fname in enumerate(LAYERS):
         if QUICK and layer != 0:
             continue
@@ -87,12 +87,13 @@ for keep in (128, 256):
             h2o = lib.xeno_kvcache_new(keep, D, 0, 0, 0)
             lru = lib.xeno_kvcache_new(keep, D, 0, 0, 1)
             tail = lib.xeno_kvcache_new(keep, D, KV_SINK, RECENT_WIN, 2)
-            assert full and spear and h2o and lru and tail
+            infl = lib.xeno_kvcache_new(keep, D, 0, 0, 3)
+            assert full and spear and h2o and lru and tail and infl
             out = np.empty(D, dtype=np.float32)
             for t in range(half):
                 lib.xeno_kvcache_attention(full, fptr(Q[t]), fptr(out))
                 lib.xeno_kvcache_append(full, fptr(K[t]), fptr(V[t]))
-                for h in (spear, h2o, lru, tail):
+                for h in (spear, h2o, lru, tail, infl):
                     lib.xeno_kvcache_attention(h, fptr(Q[t]), fptr(out))
                     assert lib.xeno_kvcache_len(h) <= keep, "cache exceeded its capacity"
                     lib.xeno_kvcache_append(h, fptr(K[t]), fptr(V[t]))
@@ -108,16 +109,17 @@ for keep in (128, 256):
                     print(f"  FAIL attention vs numpy layer {layer} head {hq} t {t}: max err {err:.2e}")
                     fails += 1
                 den = np.linalg.norm(ref) + 1e-12
-                for name, h in (("spear", spear), ("h2o", h2o), ("lru", lru), ("tail", tail)):
+                for name, h in (("spear", spear), ("h2o", h2o), ("lru", lru), ("tail", tail), ("infl", infl)):
                     o = np.empty(D, dtype=np.float32)
                     lib.xeno_kvcache_attention(h, fptr(Q[t]), fptr(o))
                     cos[name].append(float(o @ ref) / (float(np.linalg.norm(o)) * den + 1e-12))
-            for h in (full, spear, h2o, lru, tail):
+            for h in (full, spear, h2o, lru, tail, infl):
                 lib.xeno_kvcache_free(h)
         print(f"  {fname}: done")
 
     ms, mh, ml, mt = float(np.mean(cos["spear"])), float(np.mean(cos["h2o"])), float(np.mean(cos["lru"])), float(np.mean(cos["tail"]))
-    print(f"  MEAN cos over {len(cos['spear'])} queries | spear {ms:.4f} | h2o {mh:.4f} | lru {ml:.4f} | tail {mt:.4f} | spear-h2o {ms-mh:+.4f} | spear-lru {ms-ml:+.4f} | tail-spear {mt-ms:+.4f}")
+    mi = float(np.mean(cos["infl"]))
+    print(f"  MEAN cos over {len(cos['spear'])} queries | spear {ms:.4f} | h2o {mh:.4f} | lru {ml:.4f} | tail {mt:.4f} | infl {mi:.4f} | spear-h2o {ms-mh:+.4f} | spear-lru {ms-ml:+.4f} | tail-spear {mt-ms:+.4f} | infl-spear {mi-ms:+.4f}")
     if ms < mh - 0.02:
         print("  FAIL: spear is worse than h2o beyond tolerance")
         fails += 1
