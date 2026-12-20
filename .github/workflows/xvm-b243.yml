@@ -136,6 +136,12 @@ jobs:
           grep -E 'Final estimate' /tmp/xvm/sweep-hot2.txt || true
           grep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot2.txt || true
           grep -E 'Maximum resident' /tmp/xvm/sweep-hot2.txt || true
+          echo "== window 8 MiB, NT stores (XENO_OS_NT=1, vmovntdq path)"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_NT=1 /usr/bin/time -v \
+            /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-nt.txt 2>&1 || echo "NT EXIT=$?"
+          grep -E 'Final estimate' /tmp/xvm/sweep-nt.txt || true
+          grep -E 'Elapsed \(wall' /tmp/xvm/sweep-nt.txt || true
+          grep -E 'Maximum resident' /tmp/xvm/sweep-nt.txt || true
           echo "== window 8 MiB, THP (huge pages)"
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_THP=1 /usr/bin/time -v \
             /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-thp.txt 2>&1 || echo "THP EXIT=$?"

@@ -168,6 +168,7 @@ typedef struct entry {
     uint32_t rcap, rhead, rcnt, win; // capacité, tête (plus ancienne), nb, budget en unités
     uint8_t *wk;                 // workspace (XN2G lazy)
     uint64_t last_unit;          // dernière unité servie (readahead séquentiel)
+    void    *ntmap;              // mapping partagé du memfd pour stores non-temporaux (XENO_OS_NT)
     int has_last;
     uint8_t *cc_buf; int64_t cc_unit; // cache dernière unité décodée
 } entry_t;
@@ -263,6 +264,38 @@ static inline uint64_t offs_at(const uint8_t *xbuf, size_t base, uint64_t i) {
 }
 static inline ssize_t pw(int fd, const void *buf, size_t n, uint64_t off) {
     return syscall(__NR_pwrite64, fd, buf, n, (off_t)off);
+}
+static int nt_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("XENO_OS_NT"); v = s ? atoi(s) : 0; }
+    return v;
+}
+/* item 5: stores non-temporaux dans un mapping partagé au lieu de pwrite64.
+ * upstream: 1.72x DRAM sur exactement ce pattern. Falsifié si aucun gain wall
+ * dans le sweep paired (xvm-b243, window 8 MiB). */
+static int nt_map_ensure(entry_t *e) {
+    if (e->ntmap) return 1;
+    uint64_t len = (e->orig + 4095u) & ~(uint64_t)4095;
+    void *m = (void *)syscall(__NR_mmap, NULL, (size_t)len, PROT_READ | PROT_WRITE,
+                              MAP_SHARED, e->own_fd, 0);
+    if (m == MAP_FAILED) return 0;
+    e->ntmap = m;
+    return 1;
+}
+static int nt_write(entry_t *e, const uint8_t *buf, size_t n, uint64_t off) {
+    if (!nt_on()) return pw(e->own_fd, buf, n, off) == (ssize_t)n ? 0 : -1;
+    if (!nt_map_ensure(e)) return -1;
+    uint8_t *dst = (uint8_t *)e->ntmap + off;
+    size_t i = 0;
+    if (((uintptr_t)dst & 31u) == 0u) {
+        for (; i + 32u <= n; i += 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(buf + i));
+            _mm256_stream_si256((__m256i *)(dst + i), v);
+        }
+    }
+    for (; i < n; i++) dst[i] = buf[i];   /* tail non-32B ou dst désaligné: cached */
+    _mm_sfence();
+    return 0;
 }
 static inline void punch(int fd, uint64_t off, uint64_t len) {
     if (len) syscall(__NR_fallocate, fd, FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len);
@@ -395,7 +428,7 @@ static int unit_make_resident(entry_t *e, uint64_t u) {
     if (e->fcnt) e->fcnt[u]++;
     if (unit_decode(e, u) != 0) return -1;
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
-    if (pw(e->own_fd, e->cc_buf, (size_t)(e2 - s), s) != (ssize_t)(e2 - s)) return -1;
+    if (nt_write(e, e->cc_buf, (size_t)(e2 - s), s) != 0) return -1;
     unit_mark_pwrote(e, u);
     if (e->lazy && e->ring) {
         if (e->rcnt == e->rcap) { unit_evict(e, e->ring[e->rhead]); e->rhead = (e->rhead + 1) % e->rcap; e->rcnt--; }
