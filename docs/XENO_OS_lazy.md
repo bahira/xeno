@@ -110,3 +110,26 @@ bash tests/osfs_xl_test.sh              # Kernel XL (xeno-lang) sur conteneur XN
 BIG=1 bash tests/osfs_lazy_test.sh      # 4180 + 4400 Mio, ≈ 5 min, ≈ 7 Go de disque libre
 XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 bash tests/osfs_test.sh   # v2 en lazy forcé
 ```
+
+## 7. llama.cpp sous XVM (mesuré en CI, run 50577059332)
+
+`llama-perplexity` ouvre le modèle via `fopen` : le flux fopencookie lazy rendait
+`fileno() == -1`, donc `posix_fadvise` puis `mmap` échouaient en EBADF et le modèle ne
+chargeait jamais (exit 1, RSS 86 Mo). Depuis l'interposition de `fileno` (commit
+`628d1df`, il rend le memfd sous-jacent), le run passe :
+
+| mesure | plain | sous XVM (fenêtre 8 MiB) |
+|---|---:|---:|
+| PPL stock | 5273,5090 | **5273,5090** (identique) |
+| PPL XENO-B243 | 5246,3676 (run t3 hors XVM) | **5246,3676** (identique, `mul_mat_calls=213`) |
+| RSS max (KB) | 1 581 028 | **1 222 388** (-22,7 %) |
+
+- Le mapping du modèle est bien borné par la fenêtre : la différence plain-XVM
+  (≈ 360 Mo) est du même ordre que la taille du modèle.
+- Le RSS restant (~1,2 Go) est anonyme (tampons de calcul et KV de llama.cpp,
+  `n_ctx` arrondi à 4096) - non attribuable au mapping. Ventilation smaps non capturée :
+  c'est l'interprétation, pas encore une mesure.
+- Charge puremmap (touches aléatoires sur 4 GiB, `hwm.py`) : VmHWM 34 Mo en fenêtre
+  8 MiB, 117 Mo en 64 MiB, 808 Mo en eager ; sha256 pleine lecture bit-identique dans
+  les deux modes.
+
