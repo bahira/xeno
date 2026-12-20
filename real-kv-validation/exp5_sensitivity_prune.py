@@ -40,7 +40,8 @@ print("layer %d | S %d Hkv %d D %d | queries %d | k %d" %
       (LAYER, S, Hkv, D, NQ, TOPK), flush=True)
 
 acc = {"base_open": [], "base_share": [], "pure_open": [], "pure_mass": [], "pure_miss": [],
-       "extra": {e: [] for e in EPS}, "lowshare_frac": {e: [] for e in EPS}}
+       "extra": {e: [] for e in EPS}, "lowshare_frac": {e: [] for e in EPS},
+       "hyb_miss": {e: [] for e in EPS}}
 
 for h in range(Hkv):
     K = k[:, h, :]
@@ -82,8 +83,13 @@ for h in range(Hkv):
         acc["base_open"].append(base.mean())
         acc["base_share"].append(share_ub[base].sum())
         for eps in EPS:
-            acc["extra"][eps].append((base & (share_rel < eps)).sum() / max(base.sum(), 1))
+            pruned = base & (share_rel < eps)
+            acc["extra"][eps].append(pruned.sum() / max(base.sum(), 1))
             acc["lowshare_frac"][eps].append((share_rel < eps).mean())
+            opened = base & ~pruned
+            candh = np.concatenate([np.arange(c * CHUNK, min((c + 1) * CHUNK, len(Kp))) for c in np.nonzero(opened)[0]] or [np.array([], int)])
+            goth = set(candh[np.argsort(-s[candh])[:TOPK]].tolist()) if len(candh) else set()
+            acc["hyb_miss"][eps].append(TOPK - len(goth & set(order[:TOPK].tolist())))
         # pure-share prune (relative): open if share_rel >= 1e-4
         pure = share_rel >= EPS[1]
         acc["pure_open"].append(pure.mean())
@@ -98,7 +104,7 @@ md = {j: {e: float(np.mean(x)) for e, x in v.items()} for j, v in acc.items() if
 print("baseline (ub >= kth): opened %.2f%% | certified share_ub of opened chunks %.2e (vacuous: the absolute bound is far above logZ)" %
       (100 * m["base_open"], m["base_share"]))
 for eps in EPS:
-    print("  eps %.0e: %.0f%% of the baseline-opened chunks have *relative* share < eps (prunable at 0 missed) | %.0f%% of all chunks below it" %
-          (eps, 100 * md["extra"][eps], 100 * md["lowshare_frac"][eps]))
+    print("  eps %.0e: %.0f%% of the baseline-opened chunks pruned (relative share < eps) | top-%d missed in the hybrid: %.1f" %
+          (eps, 100 * md["extra"][eps], TOPK, md["hyb_miss"][eps]))
 print("pure relative-share prune (eps 1e-4): opened %.2f%% | exact dropped mass %.2e | top-%d missed %.1f (NOT guaranteed 0)" %
       (100 * m["pure_open"], m["pure_mass"], TOPK, m["pure_miss"]))

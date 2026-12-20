@@ -138,15 +138,15 @@ the unit size is not a lever either (closed).
 each chunk a share bound `exp(ub_c - logZ_lb)` with `logZ_lb` from the exact
 top-k scores. The *certified* share is vacuous (3.45e+11: the absolute bound
 sits far above logZ), so the measured variant normalizes the bounds into a
-relative share. At 0 missed guaranteed (pruning only inside the set the
-baseline opens): the baseline opens 99.4 % of chunks, and a relative-share
-filter keeps ~22 % (eps 1e-3) or ~45 % (eps 1e-4) of that set. Without the
-top-k filter (pure share prune at 1e-4) it opens 44.8 % but drops 0.27 of the
-attention mass and misses 8.3 of the 32 top-k tokens - not safe on its own.
-VERDICT: positive for the hybrid (0 missed, 2-4x fewer chunks opened), with
-the caveat that the pruning rule is a normalized heuristic, not a certified
-bound - the certified version needs a sharper `logZ_lb` (e.g. dual lower
-bounds from the same quantization).
+relative share. The baseline opens 99.4 % of chunks; a relative-share filter
+prunes 78 % (eps 1e-3) or 55 % (1e-4) of that set. But measured for top-k
+misses: **8.3 missed at 1e-4 and 12.3 at 1e-3** of the 32 top-k tokens (an
+earlier note claimed 0 missed by construction - that was wrong, pruning inside
+the opened set can drop top-k tokens, and the re-measurement shows it does).
+VERDICT: falsified under the hard 0-missed constraint. The top-k tokens live
+in low-share chunks, so the relative bound is not a safe filter; a certified
+version needs a much sharper `logZ_lb` before this goes anywhere near the C
+index. Not integrated.
 
 **[2] XNT-native VFS entry - local pre-check** (`exp2_xnt_units.py`). The
 `.xnt` JSON header gives per-tensor `offset`/`stored_len`, so a synthetic shard
