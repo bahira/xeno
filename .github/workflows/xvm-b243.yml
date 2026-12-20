@@ -131,6 +131,13 @@ jobs:
           grep -E 'Final estimate' /tmp/xvm/sweep-blk.txt || true
           grep -E 'Elapsed \(wall' /tmp/xvm/sweep-blk.txt || true
           grep -E 'Maximum resident' /tmp/xvm/sweep-blk.txt || true
+          echo "== phase split of the XVM overhead (llama-bench pp16/tg8, paired)"
+          for W in 8 64; do
+            echo "-- window $W MiB"
+            LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=$W /tmp/llama.cpp/build/bin/llama-bench -m qwen05-tq1_0.gguf -p 16 -n 8 -r 3 -t 2 2>&1 | grep -E 'pp16|tg8' || true
+          done
+          echo "-- eager"
+          /tmp/llama.cpp/build/bin/llama-bench -m qwen05-tq1_0-plain.gguf -p 16 -n 8 -r 3 -t 2 2>&1 | grep -E 'pp16|tg8' || true
       - name: XNT shard through XVM (bit-exact roundtrip on a tiny real model)
         run: |
           set -euo pipefail
