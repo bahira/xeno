@@ -9,6 +9,9 @@ must be identical. This measures, on the 1M clustered manifold:
   - query time rotated vs unrotated.
 
 Usage: python test_xpv4_rotation.py [log2N]
+XPV4_DLL overrides the engine path (CI builds the core engine from
+core/xpv4/xeno_xpv4.c; the default stays the legacy libxpv4.dll).
+Exits 1 when the rotation exactness gate fails.
 """
 import ctypes
 import os
@@ -17,9 +20,9 @@ import time
 
 import numpy as np
 
-DLL = r"C:\Users\Yuri\Documents\xeno-repos\xeno-photon\code\libxpv4.dll"
+DLL = os.environ.get("XPV4_DLL", r"C:\Users\Yuri\Documents\xeno-repos\xeno-photon\code\libxpv4.dll")
 for dep in (r"C:\ProgramData\mingw64\mingw64\bin",):
-    if os.path.isdir(dep):
+    if os.path.isdir(dep) and hasattr(os, "add_dll_directory"):
         os.add_dll_directory(dep)
 lib = ctypes.CDLL(DLL)
 F, FP = ctypes.c_float, ctypes.POINTER(ctypes.c_float)
@@ -73,3 +76,7 @@ print(f"fp64 exact argmax: {exact}")
 print(f"plain argmax exact: {arg_plain == exact}   rotated argmax exact: {arg_rot == exact}")
 print(f"argmax rotated == plain: {arg_rot == arg_plain}   chunks rotated/plain: {ck_rot}/{ck_plain}   "
       f"query time ratio: {t_rot/t_plain:.2f}x")
+
+gate = (arg_plain == exact) and (arg_rot == exact) and (arg_rot == arg_plain)
+print(f"ROTATION GATE: {'PASS' if gate else 'FAIL'}")
+sys.exit(0 if gate else 1)

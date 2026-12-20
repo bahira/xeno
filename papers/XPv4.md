@@ -19,6 +19,8 @@ On clustered `1M`-token benchmarks with planted needles, XPv4 achieves **`25–3
 
 ---
 
+> **Machine profile (bench-data runner format).** CPU: Intel Haswell 8-core `x86_64` AVX2/BMI2/FMA (`8 MiB` L3); OS: Linux; compiler: `GCC 12.2.0`; GPU adjunct: `sm_75` Tesla T4 (`CUDA 13.0`); date: December 2026.
+
 ## 1. Introduction
 
 At sequence length $T = 1\,048\,576$ and head dimension $D = 64$, exact autoregressive attention streams $2 T D \cdot 4 = 512.0\text{ MiB}$ of FP32 KV state per head per decode step (`1,024.0 MiB` at $D = 128$). Hierarchical compression architectures such as Fujitsu PHOTON [1] reduce bandwidth via learned bottom-up/top-down latent pooling, while recent training-free geometric methods model sparse attention as Axis-Aligned Bounding Box (AABB) and Ball range searching over fixed-size token groups [2].

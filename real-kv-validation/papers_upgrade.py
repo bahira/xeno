@@ -127,7 +127,13 @@ for dd in (4, 8, 16, 32, 64):
         print(f"  d={dd:2d} sigma {sigma:5.3f}: opened {100*np.mean(opens):6.2f}%")
 
 # ------------------------------------------------ 4. KD-Quickselect
-print("\n4. KD-Quickselect order vs token order (page radius, chunk open rate)")
+# P2 item 1: KD-Quickselect sur KV réel = OFF par défaut (2-5x pire que l'ordre
+# temporel, real-kv-validation/README.md:127-139); re-mesurer avec --kd.
+KD_OFF = "--kd" not in sys.argv
+if not KD_OFF:
+    print("\n4. KD-Quickselect order vs token order (page radius, chunk open rate)")
+else:
+    print("\n4. KD-Quickselect sur KV réel: OFF par défaut (réactiver: --kd)")
 def kd_order(X, leaf):
     idx = np.arange(len(X))
     def rec(ids, out):
@@ -143,21 +149,22 @@ def kd_order(X, leaf):
     out = []
     rec(idx, out)
     return np.array(out)
-ordr = kd_order(K, CHUNK)
-Kk = K[ordr]
-for name, X in (("token", K), ("KD", Kk)):
-    rad = stats(X, PAGE)[3].mean()
-    opens = []
-    for i in qs:
-        x = K[i]
-        L, U, mu, radc = stats(X, CHUNK)
-        s = -0.5 * ((x[None, :] - X) ** 2).sum(1) / 0.035 ** 2
-        mbest = s.max()
-        d2 = np.maximum(0, (x ** 2).sum() - 2 * (mu @ x) + (mu ** 2).sum(1))
-        dmin = np.maximum(0, np.sqrt(d2) - radc)
-        ub = -0.5 * dmin ** 2 / 0.035 ** 2
-        opens.append((ub >= mbest - 28).mean())
-    print(f"  {name:5s}: page radius {rad:.3f} | sigma=0.035 opened {100*np.mean(opens):6.2f}%")
+if not KD_OFF:
+    ordr = kd_order(K, CHUNK)
+    Kk = K[ordr]
+    for name, X in (("token", K), ("KD", Kk)):
+        rad = stats(X, PAGE)[3].mean()
+        opens = []
+        for i in qs:
+            x = K[i]
+            L, U, mu, radc = stats(X, CHUNK)
+            s = -0.5 * ((x[None, :] - X) ** 2).sum(1) / 0.035 ** 2
+            mbest = s.max()
+            d2 = np.maximum(0, (x ** 2).sum() - 2 * (mu @ x) + (mu ** 2).sum(1))
+            dmin = np.maximum(0, np.sqrt(d2) - radc)
+            ub = -0.5 * dmin ** 2 / 0.035 ** 2
+            opens.append((ub >= mbest - 28).mean())
+        print(f"  {name:5s}: page radius {rad:.3f} | sigma=0.035 opened {100*np.mean(opens):6.2f}%")
 
 # ------------------------------------------------ 5. bucket cancellation
 print("\n5. bucket-factored cancellation on [+1e18, 3.141593, -1e18]")

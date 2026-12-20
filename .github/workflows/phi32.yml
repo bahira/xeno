@@ -1,0 +1,53 @@
+name: phi32-exhaustive
+
+# P1.3: the paper claims phi32 "verified across all 2^32 bit patterns with
+# 0 errors" (XENOTRUEPAPER §5.1). The repo only sweeps phi16 exhaustively plus
+# 8 phi32 edge cases (usecases/xeno_apotheosis #01), so this job re-runs the
+# full 2^32 sweep in C on a clean runner and fails on any error.
+# Wall time measured locally: ~87 s single-thread on a low-end box; a runner
+# is faster. Well under the few-minute budget.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - real-kv-validation/phi32_verify.c
+      - papers/XENOTRUEPAPER.md
+      - .github/workflows/phi32.yml
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Full 2^32 phi32 sweep (inverse / IEEE order / Z inverse)
+        run: |
+          set -e
+          gcc -O2 real-kv-validation/phi32_verify.c -o /tmp/phi32_verify
+          /tmp/phi32_verify
+      - name: Edge patterns under UBSan (the sweep itself is unsigned-arithmetic by construction)
+        run: |
+          set -e
+          cat > /tmp/phi32_edges.c <<'CEOF'
+          #include <stdio.h>
+          #include <stdint.h>
+          static inline int32_t phi32(uint32_t u) {
+              uint32_t m = u & 0x7FFFFFFFu;
+              return ((u >> 31) == 0) ? (int32_t)m : (int32_t)(0u - m - 1u);
+          }
+          static inline uint32_t phi32_inv(int32_t v) {
+              return (v >= 0) ? (uint32_t)v : (0x80000000u | (~(uint32_t)v));
+          }
+          int main(void) {
+              uint32_t edges[8] = {0x00000000U, 0x80000000U, 0x7FFFFFFFU, 0xFFFFFFFFU,
+                                   0x7F800000U, 0xFF800000U, 0x00000001U, 0x80000001U};
+              int err = 0;
+              for (int i = 0; i < 8; i++)
+                  if (phi32_inv(phi32(edges[i])) != edges[i]) err++;
+              printf("phi32 edge errors: %d -> %s\n", err, err ? "FAIL" : "EXACT");
+              return err ? 1 : 0;
+          }
+          CEOF
+          gcc -O1 -g -fsanitize=undefined -fno-sanitize-recover=all -Wall -Wextra -Werror \
+              /tmp/phi32_edges.c -o /tmp/phi32_edges
+          /tmp/phi32_edges

@@ -22,6 +22,7 @@
 #include "../core/bf16/xeno_platform.h"
 
 #include <math.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,7 +280,8 @@ static void test_kronecker_ising(int scale_mode) {
         printf("      18Q (9+9 = 262,144 states) vs BF: E_min=%.6f (err=%.2e) | logZ=%.6f (err=%.2e) | ck_pairs=%llu/%llu\n",
                res.min_energy, eerr, res.log_z, zerr,
                (unsigned long long)res.chunk_pairs_eval, (unsigned long long)res.chunk_pairs_total);
-        CHECK(rc == 0 && eerr < 1e-6 && zerr < 1e-4, "18Q Kronecker parity failed");
+        CHECK(rc == 0 && eerr < 1e-6 && zerr < 1e-4 && zerr <= res.logz_err_bound + 1e-12,
+              "18Q Kronecker parity failed (zerr=%.3e bound=%.3e)", zerr, res.logz_err_bound);
     }
 
     /* Part B: 28Q (14+14 = 268M states in CI) or 36Q (18+18 = 68.7B states in --scale)! */
@@ -306,12 +308,62 @@ static void test_kronecker_ising(int scale_mode) {
         double t0 = xeno_now_sec();
         int rc = xeno_kronecker_ising_solve(nH, nH, h, ne, eu, ev, eJ, 3.0, 12.0, &res);
         double ms = (xeno_now_sec() - t0) * 1e3;
-        printf("      %dQ (%d+%d = %.3e states): E_min=%.6f | logZ=%.4f | Omega_eff=%.2f | pruned=%.4f%% (%llu/%llu ck_pairs) | %.1f ms\n",
+        printf("      %dQ (%d+%d = %.3e states): E_min=%.6f | logZ=%.4f | Omega_eff=%.2f | pruned=%.4f%% (%llu/%llu ck_pairs) | %.1f ms | logZ_err_bound=%.3e\n",
                nTot, nH, nH, pow(2.0, (double)nTot), res.min_energy, res.log_z, res.omega_eff,
                100.0 * (1.0 - (double)res.chunk_pairs_eval / (double)res.chunk_pairs_total),
-               (unsigned long long)res.chunk_pairs_eval, (unsigned long long)res.chunk_pairs_total, ms);
-        CHECK(rc == 0 && res.chunk_pairs_eval < res.chunk_pairs_total / 100ULL,
-              "Large Kronecker solver failed to prune >99%%");
+               (unsigned long long)res.chunk_pairs_eval, (unsigned long long)res.chunk_pairs_total, ms, res.logz_err_bound);
+        CHECK(rc == 0 && res.chunk_pairs_eval < res.chunk_pairs_total / 100ULL &&
+              res.logz_err_bound >= 0.0 && isfinite(res.logz_err_bound) && res.logz_err_bound < 1.0,
+              "Large Kronecker solver failed (prune>99%% or trunc-mass bound invalid %.3e)",
+              res.logz_err_bound);
+    }
+
+    /* Part C: full-Gibbs (no pruning, no window truncation) 24q err=0 vs brute force, re-runnable locally */
+    {
+        const int nH = 12, nTot = 24;
+        uint64_t rng = 0x24C0A05ULL ^ 12;
+        float h[24];
+        for (int i = 0; i < nTot; i++) h[i] = (float)(sm_u01(&rng) - 0.5) * 3.0f;
+        int eu[128], ev[128];
+        float eJ[128];
+        int ne = 0;
+        for (int i = 0; i < nH; i++) {
+            eu[ne] = i; ev[ne] = (i + 1) % nH; eJ[ne] = (float)(sm_u01(&rng) - 0.5) * 1.8f; ne++;
+            eu[ne] = i; ev[ne] = (i + 5) % nH; eJ[ne] = (float)(sm_u01(&rng) - 0.5) * 1.4f; ne++;
+            eu[ne] = nH + i; ev[ne] = nH + ((i + 1) % nH); eJ[ne] = (float)(sm_u01(&rng) - 0.5) * 1.8f; ne++;
+            eu[ne] = nH + i; ev[ne] = nH + ((i + 5) % nH); eJ[ne] = (float)(sm_u01(&rng) - 0.5) * 1.4f; ne++;
+        }
+        for (int e = 0; e < 8; e++) {
+            eu[ne] = (e * 2) % nH; ev[ne] = nH + ((e * 3 + 1) % nH); eJ[ne] = (float)(sm_u01(&rng) - 0.5) * 0.9f; ne++;
+        }
+        const double beta = 4.0;
+        double bf_emin = 1e300;
+        double *E_all = (double *)malloc((size_t)(1u << nTot) * sizeof(double));
+        for (uint32_t m = 0; m < (1u << nTot); m++) {
+            double E = 0.0;
+            for (int i = 0; i < nTot; i++) E += (double)h[i] * (((m >> i) & 1u) ? 1.0 : -1.0);
+            for (int e = 0; e < ne; e++) {
+                double su = ((m >> eu[e]) & 1u) ? 1.0 : -1.0;
+                double sv = ((m >> ev[e]) & 1u) ? 1.0 : -1.0;
+                E += (double)eJ[e] * su * sv;
+            }
+            E_all[m] = E;
+            if (E < bf_emin) bf_emin = E;
+        }
+        double bf_z = 0.0;
+        for (uint32_t m = 0; m < (1u << nTot); m++) bf_z += exp(-beta * (E_all[m] - bf_emin));
+        double bf_logz = (-beta * bf_emin) + log(bf_z);
+        free(E_all);
+        xeno_kronecker_res_t res;
+        int rc = xeno_kronecker_ising_solve(nH, nH, h, ne, eu, ev, eJ, beta, DBL_MAX, &res);
+        double zerr = fabs(res.log_z - bf_logz);
+        double eerr = fabs(res.min_energy - bf_emin);
+        printf("      PartC 24Q full-Gibbs vs BF: E_min=%.6f (err=%.2e) | logZ=%.6f (err=%.2e) | bound=%.1e | pairs=%llu/%llu\n",
+               res.min_energy, eerr, res.log_z, zerr, res.logz_err_bound,
+               (unsigned long long)res.chunk_pairs_eval, (unsigned long long)res.chunk_pairs_total);
+        CHECK(rc == 0 && eerr < 1e-6 && zerr < 1e-9 && res.logz_err_bound == 0.0 &&
+              res.chunk_pairs_eval == res.chunk_pairs_total,
+              "24Q full-Gibbs logZ oracle mismatch (eerr=%.2e zerr=%.2e bound=%.1e)", eerr, zerr, res.logz_err_bound);
     }
 }
 

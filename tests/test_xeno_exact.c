@@ -95,11 +95,19 @@ static int test_associative_bf16_and_int8_split(void) {
     int64_t *m1 = (int64_t *)malloc(rows * sizeof(int64_t));
     int64_t *m4 = (int64_t *)malloc(rows * sizeof(int64_t));
 
+    double  *y8 = (double *)malloc(rows * sizeof(double));
+    int64_t *m8 = (int64_t *)malloc(rows * sizeof(int64_t));
+
     xeno_exact_bf16_gemv(w, x, rows, cols, 1, y1, m1);
     xeno_exact_bf16_gemv(w, x, rows, cols, 4, y4, m4);
+    xeno_exact_bf16_gemv(w, x, rows, cols, 8, y8, m8);
 
     if (memcmp(y1, y4, rows * sizeof(double)) != 0 || memcmp(m1, m4, rows * sizeof(int64_t)) != 0) {
         fprintf(stderr, "FAIL: Associative BF16 GEMV 1T != 4T!\n");
+        return 1;
+    }
+    if (memcmp(y1, y8, rows * sizeof(double)) != 0 || memcmp(m1, m8, rows * sizeof(int64_t)) != 0) {
+        fprintf(stderr, "FAIL: Associative BF16 GEMV 1T != 8T!\n");
         return 1;
     }
 
@@ -122,8 +130,8 @@ static int test_associative_bf16_and_int8_split(void) {
         }
     }
 
-    printf("[PASS] Associative BF16 GEMV (1T==4T bit-exact, max_err=%.2e) & 9-bit->INT8 Split (0 diff)\n", max_err);
-    free(w); free(x); free(y1); free(y4); free(m1); free(m4);
+    printf("[PASS] Associative BF16 GEMV (1T==4T==8T bit-exact, max_err=%.2e) & 9-bit->INT8 Split (0 diff)\n", max_err);
+    free(w); free(x); free(y1); free(y4); free(y8); free(m1); free(m4); free(m8);
     return 0;
 }
 

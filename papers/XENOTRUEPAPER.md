@@ -5,6 +5,8 @@
 
 ---
 
+> **Machine profile (bench-data runner format).** CPU: 8-core `x86_64` AVX2/BMI2/FMA (Intel Haswell per consolidated env `papers/XENO_PAPER_CODEX_v2.md`); OS: Linux; compiler: `GCC 12.2.0`; date: December 2026.
+
 ## Abstract
 
 General-purpose lossless compressors (e.g., `zlib`, `zstd`, `lzma`) ignore IEEE-754 bit structure and impose sequential decoding dependencies that prevent direct execution over compressed streams. Conversely, recent lossless neural-weight formats such as DFloat11, ZipNN, and ZipServ compress BFloat16 (BF16) exponents efficiently for storage or GPU Tensor Cores, yet leave open three systems problems: (i) achieving bit-exact, associative reproducibility across parallel CPU threads; (ii) enabling algebraic verification of compressed matrix-vector products without floating-point error tolerances; and (iii) supporting register-only (`GPR`) entropy decoding for kernel spaces alongside sub-byte SIMD unpacking for out-of-cache CPU compute.

@@ -823,22 +823,35 @@ XPV4S_API int xeno_kronecker_ising_solve(
     uint64_t macro_pruned = 0;
     double gm = -beta * E_best;
     double gl = 0.0, e_acc = 0.0;
+    double mass_out_bound = 0.0;   /* upper bound on excluded Boltzmann mass (pass 1), rel. gm0 */
+    uint64_t n_excl_window = 0ULL; /* states skipped by the frozen window edge */
 
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1 && delta_cut <= 0.0) break;
         double e_cut = (pass == 0) ? E_best : (E_best + margin_E);
+        double E_ref = E_best;   /* frozen window edge for pass 1 (logZ bound soundness) */
         if (pass == 1) {
             gm = -beta * E_best;
             gl = 0.0;
             e_acc = 0.0;
             chunk_pairs_eval = 0;
             macro_pruned = 0;
+            mass_out_bound = 0.0;
+            n_excl_window = 0ULL;
         }
 
         for (int ma = 0; ma < A.n_mac; ma++) {
             for (int mb = 0; mb < B.n_mac; mb++) {
                 double lb_mac = k40_bilinear_lb(&A.mac[ma], &B.mac[mb], d_cut);
-                if (lb_mac > e_cut) { macro_pruned++; continue; }
+                if (lb_mac > e_cut) {
+                    macro_pruned++;
+                    if (pass == 1) {
+                        int64_t cA = A.n_states - ma * K40_MAC_SZ; if (cA > K40_MAC_SZ) cA = K40_MAC_SZ; if (cA < 0) cA = 0;
+                        int64_t cB = B.n_states - mb * K40_MAC_SZ; if (cB > K40_MAC_SZ) cB = K40_MAC_SZ; if (cB < 0) cB = 0;
+                        mass_out_bound += (double)cA * (double)cB * exp(beta * (E_ref - lb_mac));
+                    }
+                    continue;
+                }
 
                 int pa0 = ma * (K40_MAC_SZ / K40_SP_SZ), pa1 = pa0 + (K40_MAC_SZ / K40_SP_SZ);
                 if (pa1 > A.n_sp) pa1 = A.n_sp;
@@ -848,7 +861,14 @@ XPV4S_API int xeno_kronecker_ising_solve(
                 for (int pa = pa0; pa < pa1; pa++) {
                     for (int pb = pb0; pb < pb1; pb++) {
                         double lb_sp = k40_bilinear_lb(&A.sp[pa], &B.sp[pb], d_cut);
-                        if (lb_sp > e_cut) continue;
+                        if (lb_sp > e_cut) {
+                            if (pass == 1) {
+                                int64_t cA = A.n_states - pa * K40_SP_SZ; if (cA > K40_SP_SZ) cA = K40_SP_SZ; if (cA < 0) cA = 0;
+                                int64_t cB = B.n_states - pb * K40_SP_SZ; if (cB > K40_SP_SZ) cB = K40_SP_SZ; if (cB < 0) cB = 0;
+                                mass_out_bound += (double)cA * (double)cB * exp(beta * (E_ref - lb_sp));
+                            }
+                            continue;
+                        }
 
                         int ca0 = pa * (K40_SP_SZ / K40_CK_SZ), ca1 = ca0 + (K40_SP_SZ / K40_CK_SZ);
                         if (ca1 > A.n_ck) ca1 = A.n_ck;
@@ -858,7 +878,14 @@ XPV4S_API int xeno_kronecker_ising_solve(
                         for (int ca = ca0; ca < ca1; ca++) {
                             for (int cb = cb0; cb < cb1; cb++) {
                                 double lb_ck = k40_bilinear_lb(&A.ck[ca], &B.ck[cb], d_cut);
-                                if (lb_ck > e_cut) continue;
+                                if (lb_ck > e_cut) {
+                                    if (pass == 1) {
+                                        int64_t cA = A.n_states - ca * K40_CK_SZ; if (cA > K40_CK_SZ) cA = K40_CK_SZ; if (cA < 0) cA = 0;
+                                        int64_t cB = B.n_states - cb * K40_CK_SZ; if (cB > K40_CK_SZ) cB = K40_CK_SZ; if (cB < 0) cB = 0;
+                                        mass_out_bound += (double)cA * (double)cB * exp(beta * (E_ref - lb_ck));
+                                    }
+                                    continue;
+                                }
 
                                 chunk_pairs_eval++;
                                 int ia0 = ca * K40_CK_SZ, ia1 = ia0 + K40_CK_SZ;
@@ -879,7 +906,7 @@ XPV4S_API int xeno_kronecker_ising_solve(
                                             best_mask = ((uint64_t)B.states[ib].mask << nA) | (uint64_t)A.states[ia].mask;
                                             if (pass == 0) e_cut = E_best;
                                         }
-                                        if (pass == 1 && Et <= E_best + margin_E) {
+                                        if (pass == 1 && Et <= e_cut) {
                                             double sc = -beta * Et;
                                             if (sc > gm) {
                                                 double r = exp(gm - sc);
@@ -889,6 +916,8 @@ XPV4S_API int xeno_kronecker_ising_solve(
                                             double w = exp(sc - gm);
                                             gl += w;
                                             e_acc += w * Et;
+                                        } else if (pass == 1) {
+                                            n_excl_window++;   /* Et > frozen window edge e_cut */
                                         }
                                     }
                                 }
@@ -906,9 +935,17 @@ XPV4S_API int xeno_kronecker_ising_solve(
     double S = beta * (E_bar - F);
     if (S < 0.0) S = 0.0;
 
+    /* Published truncated-mass bound: every excluded state (bound-pruned region or outside the
+     * frozen window edge e_cut) has sc < gm0 - delta_cut <= gm - delta_cut, so its weight relative
+     * to the final normalization is < exp(-delta_cut); region refinements use lb per region.
+     * logZ_true in [log_z, log_z + logz_err_bound]. Full Gibbs (delta_cut = DBL_MAX) gives 0. */
+    double mob = mass_out_bound + (double)n_excl_window * exp(-delta_cut);
+    double logz_err_bound = (gl > 0.0) ? log1p(mob / gl) : HUGE_VAL;
+
     out_res->min_energy         = E_best;
     out_res->best_spins_mask    = best_mask;
     out_res->log_z              = log_z;
+    out_res->logz_err_bound     = logz_err_bound;
     out_res->omega_eff          = exp(S);
     out_res->chunk_pairs_eval   = chunk_pairs_eval;
     out_res->chunk_pairs_total  = (uint64_t)A.n_ck * (uint64_t)B.n_ck;

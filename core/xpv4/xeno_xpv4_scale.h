@@ -114,7 +114,8 @@ XPV4S_API void xeno_giga_query_thermo(
 typedef struct {
     double   min_energy;
     uint64_t best_spins_mask; /* bit i = 1 iff sigma_i = +1, else -1 */
-    double   log_z;           /* ln sum_{a,b} exp(-beta * E(a,b)) */
+    double   log_z;           /* ln sum_{a,b} exp(-beta * E(a,b)) inside the Gibbs window */
+    double   logz_err_bound;  /* rigorous upper bound |logZ_true - log_z| (truncated Boltzmann tail) */
     double   omega_eff;       /* effective state degeneracy exp(S) */
     uint64_t chunk_pairs_eval;
     uint64_t chunk_pairs_total;
@@ -123,7 +124,11 @@ typedef struct {
 
 /* Exact ground-state & partition solver for spins partitioned into Half A [0, nA) and
  * Half B [nA, nA + nB) with bounded cross-cut edges (nA <= 20, nB <= 20, d_cut <= 32).
- * Finds exact min E(a,b) and certified Gibbs log Z(-beta * E(a,b)) without enumerating 2^(nA+nB). */
+ * Finds exact min E(a,b) (pass 0 pruning certified) and Gibbs log Z(-beta * E(a,b)).
+ * logZ is accumulated only inside the window Et <= E_best + delta_cut/beta, so the Boltzmann
+ * tail outside the window is truncated: log_z carries the published bound logz_err_bound
+ * (rigorous upper bound of |logZ_true - log_z|). Full Gibbs without pruning/window truncation:
+ * delta_cut = DBL_MAX opens every pair (logz_err_bound = 0). */
 XPV4S_API int xeno_kronecker_ising_solve(
     int nA,
     int nB,

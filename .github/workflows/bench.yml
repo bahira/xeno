@@ -27,12 +27,18 @@ jobs:
           cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release
           cmake --build build-bench --parallel "$(nproc)" --target bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter
 
+      - name: Build bench_t3 (no CMake target; same recipe as the ci.yml step)
+        run: |
+          mkdir -p build-bench/bin
+          gcc -O3 -c -Dmain=t3_cli_main xeno_t3.c -o /tmp/xeno_t3_bench.o
+          gcc -O3 -Wall -Wextra -Werror benchmarks/bench_t3.c /tmp/xeno_t3_bench.o -o build-bench/bin/bench_t3
+
       - name: Run (raw logs kept)
         run: |
           set -o pipefail   # a missing binary must fail the job, not be hidden by tee
           mkdir -p /tmp/bench-results
           export OMP_NUM_THREADS="$(nproc)"
-          for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter; do
+          for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter bench_t3; do
             echo "=== $t ==="
             ./build-bench/bin/$t 2>&1 | tee "/tmp/bench-results/$t.txt"
           done
@@ -61,7 +67,7 @@ jobs:
             echo '```'
             cat /tmp/bench-results/machine.txt | grep -E 'commit|date|runner|nproc|Model name|MHz'
             echo '```'
-            for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter; do
+            for t in bench_xpv4_cpu bench_eval_chunk bench_int8_prefilter bench_t3; do
               echo "### $t"
               echo '```'
               tail -n 15 "/tmp/bench-results/$t.txt"

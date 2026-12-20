@@ -3,8 +3,10 @@
 
 The Benchmarks workflow archives every raw log under ``runs/<run_id>/`` on the
 ``bench-data`` branch. This tool diffs the current run against the previous one
-using only the stable, machine-parseable metrics XENO itself owns:
-``XPv4=%7.3f ms`` and ``Speedup=%6.2fx`` lines of the XPv4 benchmarks.
+using only the stable, machine-parseable metrics XENO itself owns: ``XPv4=%7.3f ms``
+and ``Speedup=%6.2fx`` lines of the XPv4 benchmarks, plus the machine-stable
+T3-vs-base-243 pack/unpack ratios printed by ``benchmarks/bench_t3.c``
+(absolute MB/s there is machine-dependent and never compared).
 
 Honest by construction:
 - runs from different CPUs are not compared (the runner can change silently);
@@ -24,6 +26,8 @@ from pathlib import Path
 _MS = re.compile(r"XPv4=\s*([0-9.]+)\s*ms")
 _SPEEDUP = re.compile(r"Speedup=\s*([0-9.]+)x")
 _MODEL = re.compile(r"Model name:\s*(.+)")
+_T3PACK = re.compile(r"base-243 is\s+([0-9.]+)x faster to pack")
+_T3UNPACK = re.compile(r"faster to pack,\s*([0-9.]+)x to unpack")
 
 
 def _key(line: str) -> str:
@@ -36,6 +40,16 @@ def parse_metrics(text: str) -> dict[str, dict[str, float]]:
     """Extract {key: {'ms': float, 'speedup': float}} from benchmark output."""
     metrics: dict[str, dict[str, float]] = {}
     for line in text.splitlines():
+        mp, mu = _T3PACK.search(line), _T3UNPACK.search(line)
+        if mp or mu:
+            # bench_t3: only the T3-vs-base-243 ratios are stable across machines
+            # (the bench header says so); absolute MB/s is machine-dependent and
+            # is deliberately not asserted.
+            if mp:
+                metrics.setdefault("bench_t3_pack_ratio", {})["ratio"] = float(mp.group(1))
+            if mu:
+                metrics.setdefault("bench_t3_unpack_ratio", {})["ratio"] = float(mu.group(1))
+            continue
         ms = _MS.search(line)
         sp = _SPEEDUP.search(line)
         if not ms and not sp:
@@ -63,23 +77,26 @@ def compare(
 ) -> list[tuple[str, str, float, float, float, str]]:
     """Return (key, metric, prev, cur, ratio, status) rows; ratio > 1 is slower.
 
-    For ``ms`` a ratio > 1 + budget is a REGRESSION; for ``speedup`` a ratio
-    below 1 / (1 + budget) is one. Everything else is OK or MISSING.
+    For ``ms`` and the bench_t3 ``ratio`` a value ratio > 1 + budget is a
+    REGRESSION; for ``speedup`` a ratio below 1 / (1 + budget) is one.
+    Everything else is OK or MISSING.
     """
     rows = []
     for key in sorted(set(current) | set(previous)):
         cur, prev = current.get(key, {}), previous.get(key, {})
-        for metric in ("ms", "speedup"):
+        for metric in ("ms", "speedup", "ratio"):
             if metric not in cur or metric not in prev:
                 if metric in cur or metric in prev:
                     rows.append((key, metric, prev.get(metric, float("nan")),
                                  cur.get(metric, float("nan")), float("nan"), "MISSING"))
                 continue
             ratio = cur[metric] / prev[metric] if prev[metric] else float("inf")
-            if metric == "ms":
-                bad = ratio > 1 + budget
-            else:
+            if metric == "speedup":
                 bad = ratio < 1 / (1 + budget)
+            else:
+                # ms and bench_t3 ratios: higher is worse (slower / base-243
+                # relatively faster means the T3 codec regressed)
+                bad = ratio > 1 + budget
             rows.append((key, metric, prev[metric], cur[metric], ratio,
                          "REGRESSION" if bad else "OK"))
     return rows

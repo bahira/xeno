@@ -1,6 +1,9 @@
 Kilohertz Closed-Loop Path-Integral Control over 1M Pre-Integrated Rollouts via Isometric Advantage Embedding
 Author: Romain Abdel-Aal
 Date: December 2026
+
+> **Evidence status (pre-publication audit, re-run 2026-12-20).** All §4 timing/frequency numbers (333–6,186 Hz; 2.999 / 0.598 / 0.162 ms per step; 1,748.38 ms offline build; chunk rates 0.65%–3.45%) come from a single C/OpenMP bench on Linux GCC 12.2.0, 8-core `x86_64` AVX2, ASAN/UBSAN clean, whose source is **not in this repository** — single-machine figures, keep the machine profile or re-run before quoting. An independent NumPy port at `N = 2^16` (`scripts/xeno_mppi_pendulum.py`, `docs/goal/RESULTS.md` §M3, re-run here) reproduces **exactness** (`u_pruned == u_brute` to ≤ 1e-15, chunks opened 3.17–4.98%) but **not** the paper's 0.65%–3.16% chunk rates (tree tightness and `N` dependent) and runs ~52–93 ms/step in Python vs the paper's C timings. The sharp-reference "Stabilized" row is **refuted at the 50-step horizon**: the closed loop crosses zero but does not settle (port: θ +2.350 → −1.665 rad over 50 steps, min|θ| = 0.0173; the paper's own 50-step row reads −0.3247 rad, "crossed 0"). Final-state rows are realization-dependent (bench seed unpublished). The identities `K_LQR = +β Cov_p(u0, x0)` and Split-Bound `UB_hybrid` (0 rebuild when α varies) are **reproduced** (0/15,360 violations, `u*` err 2.6e-13); the LQR-over-ZOH direction reproduces under a clean protocol (24.7×–28.2×) but the paper/monographie factor 10.4× is not re-runnable chiffre-à-chiffre (bench absent). Grounded-SPEAR gains kp=1.7222 / kd=8.0402 are falsified (116/260 converged at T=8 s) and are **not** used by this paper.
+
 Abstract
 Model Predictive Path Integral (MPPI) control solves nonlinear stochastic optimal control problems without linearization by evaluating Boltzmann-weighted expectations over sampled forward rollouts. However, online trajectory integration limits real-time GPU implementations to a few thousand rollouts at kilohertz control rates, while naive offline trajectory databases require separate spatial nearest-neighbor filtering and dynamic cost re-weighting.
 We introduce Advantage-Embedded MPPI (XENO-MPPI), an exact CPU-executable closed-loop controller operating at 333–6,186 Hz over 
@@ -160,7 +163,7 @@ exp(−βαΔJ
 t
 ​
  )
- in one pass. On a damped nonlinear pendulum benchmark over 1,048,576 RK4 rollouts on an 8-core x86_64 AVX2 CPU (-fsanitize=address,undefined clean), closed-loop stabilization runs at 2.999 ms/step (333 Hz, 3.45% chunks opened) in broad-kernel mode and 0.162–0.598 ms/step (1,672–6,186 Hz, 0.65%–3.16% chunks opened) at sharp inverse temperature 
+ in one pass. On a damped nonlinear pendulum benchmark over 1,048,576 RK4 rollouts on an 8-core x86_64 AVX2 CPU (-fsanitize=address,undefined clean), closed-loop control runs at 2.999 ms/step (333 Hz, 3.45% chunks opened) in broad-kernel mode and 0.162–0.598 ms/step (1,672–6,186 Hz, 0.65%–3.16% chunks opened) at sharp inverse temperature 
 β
 =
 180
@@ -376,7 +379,7 @@ e
 −28
  
  tail cutoff prunes 96.5%–99.35% of the 1,048,576 RK4 rollouts per cycle with zero approximation error beyond machine-precision tail truncation.
-Kilohertz CPU Validation & Dimensionality Analysis (§4–§5): We demonstrate closed-loop nonlinear pendulum stabilization at 333–6,186 Hz across 1M RK4 trajectories on an 8-core CPU and delineate the state-dimensionality boundary (
+Kilohertz CPU Validation & Dimensionality Analysis (§4–§5): We demonstrate closed-loop nonlinear pendulum control at 333–6,186 Hz across 1M RK4 trajectories on an 8-core CPU and delineate the state-dimensionality boundary (
 d
 ≤
 6
@@ -1451,14 +1454,14 @@ Sharp-Kernel (
 =
 180
 β=180
-, Reference)	(+2.35 rad, -1.8 rad/s)	Stabilized	0.646% (423 / 65,536)	0.598 ms	1,672 Hz
+, Reference)	(+2.35 rad, -1.8 rad/s)	crosses 0 within 50 steps; oscillation persists	0.646% (423 / 65,536)	0.598 ms	1,672 Hz
 Sharp-Kernel (
 β
 =
 180
 β=180
 , 50-Step Verification)†	(+2.35 rad, -1.8 rad/s)	-0.3247 rad (crossed 0)	3.156% (2,068 / 65,536)	0.162 ms	6,186 Hz
-(Offline library build time for 1,048,576 RK4 rollouts + BVH bounds on 8 cores: 1,748.38 ms; † independently verified C/OpenMP 50-step closed-loop run on 8-core AVX2 hardware.)
+(Offline library build time for 1,048,576 RK4 rollouts + BVH bounds on 8 cores: 1,748.38 ms; single-machine Linux GCC 12.2.0 8-core AVX2 profile — see Evidence status; † independently verified C/OpenMP 50-step closed-loop run on 8-core AVX2 hardware; final-state rows are realization-dependent — the bench RNG seed is not published.)
 Notice the physical role of 
 β
 β
@@ -1550,7 +1553,7 @@ UB
 ball,L2
 ​
  
- pruning, closed-loop nonlinear pendulum stabilization runs at 333–6,186 Hz on an 8-core CPU (0.65%–3.45% chunks opened, ASAN/UBSAN clean), providing an exact, training-free kilohertz controller for low-to-moderate-dimensional dynamical systems.
+ pruning, closed-loop nonlinear pendulum control runs at 333–6,186 Hz on an 8-core CPU (0.65%–3.45% chunks opened, ASAN/UBSAN clean), providing an exact, training-free kilohertz controller for low-to-moderate-dimensional dynamical systems.
 References
 [1] H. J. Kappen, "Linear Theory for Control of Nonlinear Stochastic Systems," Physical Review Letters, vol. 95, no. 20, 200201, 2005.
 [2] E. Theodorou, J. Buchli, and S. Schaal, "A Generalized Path Integral Control Approach to Reinforcement Learning," Journal of Machine Learning Research (JMLR), vol. 11, pp. 3137–3181, 2010.

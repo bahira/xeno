@@ -22,7 +22,7 @@ local Markdown documentation.
 | `d128_check.py` | Same bound at D=128 (two KV heads concatenated). |
 | `test_libxpv4_real.py` | The compiled `libxpv4.dll` engine on real keys. |
 | `codec_real.py` | BF16 weights: xeno vs zstd-19 vs deflate-9. |
-| `papers_upgrade.py` | Quantized bounds, `UB_ball,L2`, PCA dimensions, KD-Quickselect, bucket cancellation. |
+| `papers_upgrade.py` | Quantized bounds, `UB_ball,L2`, PCA dimensions, KD-Quickselect (`--kd`, **off par défaut** sur KV réel, règle P2 item 1), bucket cancellation. |
 | `phi32_verify.c` | Exhaustive `2^32` check of the `phi32` bijection and `Z`. |
 
 Run: `python <script>.py [layer] [n_queries] [k]`. No network is used.
@@ -137,6 +137,8 @@ Building pages by recursive median split on the max-spread coordinate
 
 The average page radius goes down only on layer 12, and the opened fraction
 goes up on every layer. Token order (temporal locality) is better here.
+Re-mesure opt-in : `python papers_upgrade.py --kd` (section 4 off par défaut depuis
+2026-12-20, règle P2 item 1 : KD-tree sur KV réel derrière flag).
 
 ## Result 9: exhaustive phi32 bijection (XENO paper Sec 5.1)
 

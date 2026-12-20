@@ -168,7 +168,7 @@ def run_xpv4_mode(
                         q_ptr = q_np[qh, t].ctypes.data_as(fp)
                         lib.xpv4_query_causal(
                             idx, q_ptr, t, ctypes.c_float(beta), 1, ctypes.c_float(delta_cut),
-                            None, None, out_ptr, ctypes.byref(th),
+                            K_h.ctypes.data_as(fp), V_h.ctypes.data_as(fp), out_ptr, ctypes.byref(th),
                         )
                         out_q[qh, t] = out_vec
                         chunks_opened += int(th.chunks_opened)

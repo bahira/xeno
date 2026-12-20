@@ -115,6 +115,8 @@ jobs:
         run: |
           python3 tests/test_bench_regression.py
           python3 docs/data/gen_claims_md.py --check
+      - name: Doc-drift gate (headline chiffres vs the committed manifests)
+        run: python3 scripts/claims_replay.py
       - name: Trust ledger (claims replayed by the real CLI)
         run: |
           python3 tools/trust_ledger.py --xeno-bin ./xeno --out trust_ledger.html
@@ -296,6 +298,12 @@ jobs:
         run: |
           gcc -O3 -mavx2 -mfma -fopenmp -ffp-contract=off -std=c99 -shared -fPIC \
               -Icore core/xeno_xpv4_dll.c -o core/libxeno_xpv4.so -lm
+      - name: Real-KV rotation exactness gate (secret orthogonal rotation, live)
+        if: matrix.python-version == '3.12'
+        run: |
+          gcc -O2 -shared -fPIC -ffp-contract=off -fopenmp -Icore/xpv4 -Icore/bf16 \
+              core/xpv4/xeno_xpv4.c core/xpv4/xeno_xpv4_scale.c -o libxpv4_core.so -lm
+          XPV4_DLL="$PWD/libxpv4_core.so" python real-kv-validation/test_xpv4_rotation.py 20
       - name: Python tests (torch, no compiled library)
         env:
           PYTHONPATH: bindings/python:tools
