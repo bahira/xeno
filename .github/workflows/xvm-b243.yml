@@ -80,11 +80,13 @@ jobs:
           echo "== perplexity stock, served from the .xeno inside the 8 MiB lazy window"
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/ppl-xvm-full.txt 2>&1 || echo "XVM PPL EXIT=$?"
           grep -E 'Final estimate|Maximum resident' /tmp/xvm/ppl-xvm-full.txt | tee /tmp/xvm/ppl-xvm.txt
-          echo "--- tail of the XVM run (errors are not masked)"; tail -6 /tmp/xvm/ppl-xvm-full.txt
+          echo "--- tail of the XVM run (errors are not masked)"; tail -40 /tmp/xvm/ppl-xvm-full.txt
+          grep -iE 'error|fail|abort|assert' /tmp/xvm/ppl-xvm-full.txt | head -5 || true
           echo "== decode with XENO_B243=1 through XVM"
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_B243=1 /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/ppl-b243-xvm-full.txt 2>&1 || echo "XVM B243 PPL EXIT=$?"
           grep -E 'Final estimate|XENO-B243|Maximum resident' /tmp/xvm/ppl-b243-xvm-full.txt | tee /tmp/xvm/ppl-b243-xvm.txt
-          echo "--- tail of the XVM B243 run (errors are not masked)"; tail -6 /tmp/xvm/ppl-b243-xvm-full.txt
+          echo "--- tail of the XVM B243 run (errors are not masked)"; tail -40 /tmp/xvm/ppl-b243-xvm-full.txt
+          grep -iE 'error|fail|abort|assert' /tmp/xvm/ppl-b243-xvm-full.txt | head -5 || true
       - name: Summary
         if: always()
         run: |
