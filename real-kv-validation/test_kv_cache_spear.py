@@ -62,6 +62,7 @@ for keep in (128, 256):
     if QUICK and keep != 128:
         continue
     print(f"\n=== SPEAR KV CACHE on real KV (keep={keep} = {100.0*keep/1024:.1f}% of the prefix) ===")
+    head_cos = {}
     cos = {"spear": [], "h2o": [], "lru": [], "tail": [], "infl": [], "hyb": []}
     for layer, fname in enumerate(LAYERS):
         if QUICK and layer != 0:
@@ -113,11 +114,17 @@ for keep in (128, 256):
                 for name, h in (("spear", spear), ("h2o", h2o), ("lru", lru), ("tail", tail), ("infl", infl), ("hyb", hyb)):
                     o = np.empty(D, dtype=np.float32)
                     lib.xeno_kvcache_attention(h, fptr(Q[t]), fptr(o))
-                    cos[name].append(float(o @ ref) / (float(np.linalg.norm(o)) * den + 1e-12))
+                    c_ = float(o @ ref) / (float(np.linalg.norm(o)) * den + 1e-12)
+                    cos[name].append(c_)
+                    if name == "spear":
+                        head_cos.setdefault(hq, []).append(c_)
             for h in (full, spear, h2o, lru, tail, infl, hyb):
                 lib.xeno_kvcache_free(h)
         print(f"  {fname}: done")
 
+    hm = sorted(float(np.mean(v)) for v in head_cos.values())
+    if hm:
+        print(f"  per-head spear cos: min {hm[0]:.4f} median {hm[len(hm)//2]:.4f} max {hm[-1]:.4f} spread {hm[-1]-hm[0]:.4f}")
     ms, mh, ml, mt = float(np.mean(cos["spear"])), float(np.mean(cos["h2o"])), float(np.mean(cos["lru"])), float(np.mean(cos["tail"]))
     mi = float(np.mean(cos["infl"]))
     mhy = float(np.mean(cos["hyb"]))
