@@ -223,8 +223,6 @@ typedef struct xeno_kvcache xeno_kvcache_t;
 #define XENO_KV_POLICY_LRU   1       /* pure recency: evict the oldest slot */
 #define XENO_KV_POLICY_SPEAR_TAIL 2  /* 4.5*S + A_tail + R: A_tail is the mass from the
                                        recent queries only (decayed, window = recent_window) */
-#define XENO_KV_POLICY_SPEAR_TAIL_EXACT 3 /* same, but A_tail is an exact sliding window
-                                       (ring of recent_window x capacity floats) */
 
 XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window, int policy
