@@ -155,6 +155,31 @@ jobs:
           echo "  roundtrip $sha_rt"
           if ! grep -q '0 mismatches' /tmp/xnt-unpack.txt; then echo "XNT THROUGH XVM: TENSOR MISMATCH"; exit 1; fi
           echo "XNT THROUGH XVM: TENSORS BIT-EXACT (per-tensor sha256, read through the VFS)"
+          echo "== two virtual files served at once in one process (interleaved random reads)"
+          cp model.safetensors.xnt.xeno second.bin.xeno
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=3 XNT_SHA=$sha_xnt python - <<'PY'
+          import hashlib, os, random
+          random.seed(7)
+          A = open("/tmp/xnt/model.safetensors.xnt", "rb")
+          B = open("/tmp/xnt/second.bin", "rb")
+          A.seek(0, 2); size = A.tell()
+          for _ in range(500):
+              off = random.randrange(0, size - 4096)
+              A.seek(off); a = A.read(4096)
+              B.seek(off); b = B.read(4096)
+              assert a == b, f"two virtual files disagree at {off}"
+          A.seek(0)
+          h = hashlib.sha256()
+          while True:
+              c = A.read(1 << 20)
+              if not c:
+                  break
+              h.update(c)
+          exp = os.environ["XNT_SHA"]
+          print("streamed sha256", h.hexdigest(), "expected", exp)
+          assert h.hexdigest() == exp, "stream through the VFS differs from the on-disk .xnt"
+          print("TWO VIRTUAL FILES IN ONE PROCESS: OK, stream bit-exact")
+          PY
       - name: Summary
         if: always()
         run: |
