@@ -1,0 +1,22 @@
+name: heston-pricing-sanity
+
+# P0/P3: repo re-implementation check for XENO-HESTON-COV pricing claims
+# (CORRIGENDUM HESTON-1/2). Sanity gate only; timings machine-dependent, reported.
+on:
+  push:
+    paths:
+      - scripts/xeno_heston_pricing.py
+      - .github/workflows/heston-pricing.yml
+  workflow_dispatch:
+
+jobs:
+  pricing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - run: python scripts/xeno_heston_pricing.py
