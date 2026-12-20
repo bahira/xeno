@@ -282,3 +282,10 @@ softmax line is closed, and the KV policy is at 0.95 cosine at 4x. The speed
 left to win sits in (a) the XVM I/O path (window/readahead/unit size - the sweep
 decides which), (b) VNNI on the few runners that have it, and (c) avoiding
 double decodes when stacking containers.
+
+**[H] Hoelder bound on real KV** (`holder_real_kv.py`, 32 queries, k=32,
+chunk=16): opened chunks - box 87.50 / 99.18 / 96.47 %, Hoelder 100 / 100 /
+100 %, min(box, Hoelder) identical to box on all 3 layers, top-k missed 0 for
+all. Falsified: on real post-RoPE KV the signless Hoelder bound never prunes
+anything the box bound does not (the paper's own sqrt(D) overestimate limit).
+The Codex 96.9 % figure was a pure analytical RoPE stream, not real KV.
