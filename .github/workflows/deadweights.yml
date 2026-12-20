@@ -1,0 +1,61 @@
+name: Deadweights
+
+# Manual only. Downloads Qwen2.5-0.5B and LFM2-350M (~1.3 GB), scans every
+# tensor for dead weights (signed zeros, dead MLP neurons, heads, rank) and
+# verifies the exact prune by logits/perplexity before vs after. CPU only,
+# free on a public repo. The JSON report is uploaded as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      tokens:
+        description: "Sequence length for the verification text"
+        default: "256"
+        required: false
+      models:
+        description: "Space-separated HF model ids"
+        default: "Qwen/Qwen2.5-0.5B LiquidAI/LFM2-350M"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deadweights:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU torch + deps
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -U transformers safetensors numpy
+
+      - name: Scan and verify
+        run: |
+          MODELS=""
+          for m in ${{ inputs.models }}; do MODELS="$MODELS --model $m"; done
+          python tools/deadweight_scan.py $MODELS --tokens ${{ inputs.tokens }} \
+            --out deadweight_report.json 2>&1 | tee /tmp/dw.txt
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -v -E '^(Downloading|Fetching)' /tmp/dw.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deadweight-report
+          path: deadweight_report.json
+          if-no-files-found: warn
