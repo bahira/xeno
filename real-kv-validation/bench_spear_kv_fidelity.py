@@ -51,7 +51,7 @@ def main():
     rng = np.random.default_rng(1234)
     for keep in (128, 256):
         print(f"\n=== REAL KV OUTPUT FIDELITY (prefix=1024, keep={keep} = {100.0*keep/1024:.1f}% / {1024/keep:.1f}x) ===")
-        agg = {p: [] for p in ("spear", "tail", "h2o", "streaming", "random", "oracle")}
+        agg = {p: [] for p in ("spear", "tail", "h2o", "decay85", "decay90", "streaming", "random", "oracle")}
         for fname in LAYERS:
             path = os.path.join(SRC, fname)
             d = np.load(path)
@@ -69,6 +69,15 @@ def main():
 
             A = (past / past.sum()) * half
             A_tail = (tail / tail.sum()) * half
+            # aging: attention mass received from recent queries weighs more,
+            # A_dec[t] = sum over past queries t' of att[t', t] * gamma^(half-1-t')
+            # (the offline form of the online loop's A *= gamma each step).
+            A_dec = {}
+            wv = np.arange(half)
+            for gam in (0.85, 0.90):
+                wgt = gam ** (half - 1 - wv)
+                pw = (att[:, :half, :half] * wgt[None, :, None]).mean(axis=(0, 1))
+                A_dec[gam] = (pw / pw.sum()) * half
             Sbin = np.zeros(half, dtype=np.float64)
             Sbin[:KV_SINK] = 1.0
             R = np.zeros(half, dtype=np.float64)
@@ -81,6 +90,8 @@ def main():
                 "spear": 4.5 * Sbin + A + R,
                 "tail": 4.5 * Sbin + A_tail + R,
                 "h2o": A,
+                "decay85": 4.5 * Sbin + A_dec[0.85],
+                "decay90": 4.5 * Sbin + A_dec[0.90],
                 "streaming": streaming,
                 "random": rng.random(half),
                 "oracle": future,
@@ -120,13 +131,13 @@ def main():
                 agg[name].append(cos.mean())
             print(
                 f"  {fname:<15s} | " + " | ".join(
-                    f"{n} cos {row[n][0]:.4f} rel {row[n][1]:.3f}" for n in ("spear", "tail", "h2o", "streaming", "random", "oracle")
+                    f"{n} cos {row[n][0]:.4f} rel {row[n][1]:.3f}" for n in ("spear", "tail", "h2o", "decay85", "decay90", "streaming", "random", "oracle")
                 )
             )
         means = {p: float(np.mean(v)) for p, v in agg.items()}
         print(
-            f"  {'MEAN (3 layers)':<15s} | " + " | ".join(f"{n} cos {means[n]:.4f}" for n in ("spear", "tail", "h2o", "streaming", "random", "oracle"))
-            + f" | spear-h2o {means['spear'] - means['h2o']:+.4f} | tail-spear {means['tail'] - means['spear']:+.4f}"
+            f"  {'MEAN (3 layers)':<15s} | " + " | ".join(f"{n} cos {means[n]:.4f}" for n in ("spear", "tail", "h2o", "decay85", "decay90", "streaming", "random", "oracle"))
+            + f" | decay85-spear {means['decay85'] - means['spear']:+.4f} | spear-h2o {means['spear'] - means['h2o']:+.4f} | tail-spear {means['tail'] - means['spear']:+.4f}"
         )
 
 
