@@ -163,7 +163,7 @@ def run(mid, args):
         order = torch.argsort(cat["score"].abs(), descending=True)
         n = len(order)
         pick = [int(order[int(q * (n - 1))]) for q in np.linspace(0, 1, args.validate)]
-        pred, meas = [], []
+        pred, meas, pred2 = [], [], []
         with torch.no_grad():
             ce0 = float(ce(model, held))
             for gi in pick:
@@ -171,10 +171,14 @@ def run(mid, args):
                 saved = zero_group(model, pre, i, keys)
                 meas.append(float(ce(model, held)) - ce0)
                 restore(saved)
-                pred.append(-float(cat["score"][gi]))
+                s = float(cat["score"][gi])
+                pred.append(-s)
+                pred2.append(-s + 0.5 * float(cat["fish"][gi]) * float(cat["mag"][gi]) ** 2)
         rep["validate"] = {"n": len(pick), "spearman": spearman(np.array(pred), np.array(meas)),
+                           "spearman_2nd_order": spearman(np.array(pred2), np.array(meas)),
                            "pred": pred, "measured": meas}
-        print(f"validate: {len(pick)} ablations, Spearman(pred, measured dCE) = {rep['validate']['spearman']:.3f}")
+        print(f"validate: {len(pick)} ablations, Spearman(pred, measured dCE) = {rep['validate']['spearman']:.3f}"
+              f"  (with Fisher 2nd order: {rep['validate']['spearman_2nd_order']:.3f})")
 
     if args.boost:
         weak = cat["mag"] < cat["mag"].median()

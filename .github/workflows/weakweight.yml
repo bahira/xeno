@@ -17,7 +17,15 @@ on:
         required: false
       validate:
         description: "Number of ablated groups for the Spearman check"
-        default: "12"
+        default: "24"
+        required: false
+      eta:
+        description: "Boost step size"
+        default: "0.0001"
+        required: false
+      steps:
+        description: "Boost steps"
+        default: "3"
         required: false
 
 permissions:
@@ -47,7 +55,8 @@ jobs:
           MODELS=""
           for m in ${{ inputs.models }}; do MODELS="$MODELS --model $m"; done
           python tools/weakweight_boost.py $MODELS --tokens ${{ inputs.tokens }} \
-            --validate ${{ inputs.validate }} --boost --out weakweight_report.json 2>&1 | tee /tmp/ww.txt
+            --validate ${{ inputs.validate }} --eta ${{ inputs.eta }} \
+            --steps ${{ inputs.steps }} --boost --out weakweight_report.json 2>&1 | tee /tmp/ww.txt
 
       - name: Job summary
         if: always()
