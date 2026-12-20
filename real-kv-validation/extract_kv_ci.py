@@ -39,26 +39,22 @@ S = ids.shape[1]
 print("seq", S, "layer", LAYER, flush=True)
 
 captured = {}
+calls = {"n": 0}
 orig = F.scaled_dot_product_attention
 
-def spy(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, **kw):
-    captured.setdefault("q", []).append(q.detach().float().cpu().numpy())
-    captured.setdefault("k", []).append(k.detach().float().cpu().numpy())
-    return orig(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p,
-                is_causal=is_causal, **kw)
+def patched(query, key, value, *a, **kw):
+    if calls["n"] == LAYER:
+        captured["q"] = query.detach().to(torch.float32).cpu()[0]  # [H, S, D]
+        captured["k"] = key.detach().to(torch.float32).cpu()[0]
+    calls["n"] += 1
+    return orig(query, key, value, *a, **kw)
 
-F.scaled_dot_product_attention = spy
+F.scaled_dot_product_attention = patched
 with torch.no_grad():
     model(ids)
 F.scaled_dot_product_attention = orig
 
-# the calls come layer by layer: keep the LAYER-th block of captures
-n_layers = model.config.num_hidden_layers
-per_layer = len(captured["q"]) // n_layers
-qs = captured["q"][LAYER * per_layer:(LAYER + 1) * per_layer]
-ks = captured["k"][LAYER * per_layer:(LAYER + 1) * per_layer]
-# concat the captured blocks per tensor (one capture per attention call in the layer)
-q = np.concatenate([x.reshape(-1, x.shape[-2], x.shape[-1]) for x in qs], axis=0)
-k = np.concatenate([x.reshape(-1, x.shape[-2], x.shape[-1]) for x in ks], axis=0)
+q = captured["q"].permute(1, 0, 2).numpy()  # [S, Hq, D]
+k = captured["k"].permute(1, 0, 2).numpy()  # [S, Hkv, D]
 np.savez(OUT, q=q.astype(np.float32), k=k.astype(np.float32))
 print("wrote", OUT, q.shape, k.shape, flush=True)

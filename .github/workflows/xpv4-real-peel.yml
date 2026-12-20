@@ -40,10 +40,11 @@ jobs:
           set -o pipefail
           for L in 0 12 23; do
             cp /tmp/kvx/kv_layer$L.npz real-kv-validation/
-            echo "===== layer $L k=32"
-            python real-kv-validation/xpv4_real_peel.py $L 32 32 || echo "LAYER $L FAILED"
-            echo "===== layer $L k=1"
-            python real-kv-validation/xpv4_real_peel.py $L 32 1 || echo "LAYER $L FAILED"
+            ( cd real-kv-validation && \
+              echo "===== layer $L k=32" && \
+              python xpv4_real_peel.py $L 32 32 || echo "LAYER $L FAILED" && \
+              echo "===== layer $L k=1" && \
+              python xpv4_real_peel.py $L 32 1 || echo "LAYER $L FAILED" )
           done | tee /tmp/peel.txt
       - name: Summary
         if: always()
