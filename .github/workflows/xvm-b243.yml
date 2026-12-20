@@ -124,6 +124,12 @@ jobs:
             grep -E 'Elapsed \(wall' /tmp/xvm/sweep-ra$RA.txt || true
             grep -E 'Maximum resident' /tmp/xvm/sweep-ra$RA.txt || true
           done
+          echo "== window 8 MiB, hot-set LFU eviction"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_WINDOW_MB=8 XENO_OS_HOTSET=1 /usr/bin/time -v \
+            /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 > /tmp/xvm/sweep-hot.txt 2>&1 || echo "HOT EXIT=$?"
+          grep -E 'Final estimate' /tmp/xvm/sweep-hot.txt || true
+          grep -E 'Elapsed \(wall' /tmp/xvm/sweep-hot.txt || true
+          grep -E 'Maximum resident' /tmp/xvm/sweep-hot.txt || true
           echo "== 32 KiB unit container (XNF2), window 8 MiB - unit-size lever"
           $GITHUB_WORKSPACE/xenofs_pack qwen05-tq1_0-plain.gguf qwen05-tq1_0-blk.gguf.xeno
           LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 /usr/bin/time -v \

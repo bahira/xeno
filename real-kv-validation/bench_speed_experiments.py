@@ -141,18 +141,25 @@ def exp_recall(q, k):
         print(f"    {g}  {name:<5s} {kk:4d}   {r:.4f}  {m:.4f}")
 
 
-def exp_online(q, k):
-    """6. Tail warm-up in an online decode loop with eviction (mass metric)."""
+def exp_online(q, k, pp):
+    """6. Tail warm-up in an online decode loop with eviction (mass metric).
+
+    3bis: a frozen prefill prior (the past-view mass, normalized) added to the
+    online score - the prefill ranking is free when decoding starts, and the
+    online A alone measured no better than h2o.
+    """
     S, H, D = q.shape
     half = S // 2
     scale = 1.0 / np.sqrt(D)
-    pols = ("spear", "tail", "h2o")
+    pols = ("spear", "tail", "h2o", "prior", "prior_lite")
     res = {p: [] for p in pols}
     for h in range(H):
         kk = k[:, h, :]
+        pre = pp[h].mean(axis=0)
+        pre = pre / pre.sum() * half
+        pre = np.concatenate([pre, np.zeros(S - half)])
         A = {p: np.zeros(S) for p in pols}
         At = {p: np.zeros(S) for p in pols}
-        live = {p: [] for p in pols}
         keep = {p: set(range(KV_SINK)) for p in pols}
         mass = {p: [] for p in pols}
         for t in range(half, S):
@@ -169,13 +176,17 @@ def exp_online(q, k):
                 s = 4.5 * (idx < KV_SINK) + A[pol][:t + 1] + (idx >= t - RECENT_WIN)
                 if pol == "tail":
                     s += At[pol][:t + 1]
+                if pol == "prior":
+                    s += pre[:t + 1]
+                if pol == "prior_lite":
+                    s += 0.25 * A[pol][:t + 1] + pre[:t + 1]
                 if len(keep[pol]) > KEEP:
                     order = np.argpartition(-s, KEEP - 1)[:KEEP]
                     keep[pol] = set(order.tolist())
         for pol in pols:
             res[pol].append(np.mean(mass[pol]))
     for pol in pols:
-        print(f"    online {pol:<5s} mean retained mass {np.mean(res[pol]):.4f}  per layer {[round(x, 4) for x in res[pol]]}")
+        print(f"    online {pol:<10s} mean retained mass {np.mean(res[pol]):.4f}  per layer {[round(float(x), 4) for x in res[pol]]}")
 
 
 def main():
@@ -191,7 +202,7 @@ def main():
             exp_recall(q, k)
         if "6" in WHICH:
             print("  [6] online decode loop with eviction")
-            exp_online(q, k)
+            exp_online(q, k, pp)
 
 
 if __name__ == "__main__":

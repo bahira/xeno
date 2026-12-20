@@ -161,6 +161,7 @@ typedef struct entry {
     uint8_t shift;               // XNF2
     uint8_t *pwritten;           // bitmap : unité résidente dans le memfd
     uint32_t *ring;              // file FIFO des unités résidentes (lazy) -> éviction bornée
+    uint32_t *fcnt;              // compteur de fautes par unité (hot-set LFU, XENO_OS_HOTSET)
     uint32_t rcap, rhead, rcnt, win; // capacité, tête (plus ancienne), nb, budget en unités
     uint8_t *wk;                 // workspace (XN2G lazy)
     uint64_t last_unit;          // dernière unité servie (readahead séquentiel)
@@ -380,6 +381,9 @@ static void unit_evict(entry_t *e, uint64_t u) {
 }
 static int unit_make_resident(entry_t *e, uint64_t u) {
     if (unit_pwritten(e, u)) return 0;
+    if (hotset_on() && !e->fcnt) e->fcnt = calloc(e->n_units, sizeof(uint32_t));
+    // shortcut: fcnt is never freed - entries live for the process lifetime
+    if (e->fcnt) e->fcnt[u]++;
     if (unit_decode(e, u) != 0) return -1;
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
     if (pw(e->own_fd, e->cc_buf, (size_t)(e2 - s), s) != (ssize_t)(e2 - s)) return -1;
@@ -391,11 +395,33 @@ static int unit_make_resident(entry_t *e, uint64_t u) {
     return 0;
 }
 // évince les plus anciennes au-delà du budget, sans toucher aux unités épinglées [p0, p1]
+// Hot-set : XENO_OS_HOTSET=1 évince l'unité la moins fautée (LFU) au lieu de la plus
+// ancienne. Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+static int hotset_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("XENO_OS_HOTSET"); v = s ? atoi(s) : 0; }
+    return v;
+}
 static void evict_excess(entry_t *e, uint64_t p0, uint64_t p1) {
     if (!e->lazy || !e->ring) return;
     while (e->rcnt > e->win) {
         uint64_t u = e->ring[e->rhead];
         if (u >= p0 && u <= p1) break;       // les épinglées sont les plus récentes : stop
+        if (hotset_on() && e->fcnt) {
+            // victime = résidente la moins fautée (égalité : la plus ancienne)
+            uint32_t bi = 0, bf = e->fcnt[u];
+            for (uint32_t i = 1; i < e->rcnt; i++) {
+                uint64_t v = e->ring[(e->rhead + i) % e->rcap];
+                if (v >= p0 && v <= p1) continue;
+                if (e->fcnt[v] < bf) { bf = e->fcnt[v]; bi = i; }
+            }
+            if (bi) {
+                uint32_t tmp = e->ring[e->rhead];
+                e->ring[e->rhead] = e->ring[(e->rhead + bi) % e->rcap];
+                e->ring[(e->rhead + bi) % e->rcap] = tmp;
+            }
+            u = e->ring[e->rhead];
+        }
         unit_evict(e, u);
         e->rhead = (e->rhead + 1) % e->rcap; e->rcnt--;
     }
