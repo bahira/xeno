@@ -94,6 +94,14 @@ def exp_pool(pp, pf, sbin, rec):
     idx = np.argpartition(-fmflat, budget - 1)[:budget]
     ub[idx // half, idx % half] = True
     ret_ub = [fm[h, ub[h]].sum() / fm[h].sum() for h in range(H)]
+    # per-head allocation from prefill statistics (R(D) lesson: not uniform)
+    eff = np.array([np.exp(-np.sum((Ah[h] / Ah[h].sum()) * np.log(Ah[h] / Ah[h].sum() + 1e-12))) for h in range(H)])
+    w = eff / eff.sum()
+    bh = np.maximum(8, np.round(budget * w).astype(int))
+    ret_alloc = []
+    for h in range(H):
+        idx = np.argpartition(-sc[h], bh[h] - 1)[: bh[h]]
+        ret_alloc.append(fm[h, idx].sum() / fm[h].sum())
     tail_fixed = []
     for h in range(H):
         idx = np.argpartition(-(4.5 * sbin + tailh[h] + rec), KEEP - 1)[:KEEP]
@@ -102,6 +110,7 @@ def exp_pool(pp, pf, sbin, rec):
     print(f"    fixed hybrid  mean {f(ret_fixed)[0]:.4f} min {f(ret_fixed)[1]:.4f} spread {f(ret_fixed)[2]:.4f}")
     print(f"    shared pool   mean {f(ret_pool)[0]:.4f} min {f(ret_pool)[1]:.4f} spread {f(ret_pool)[2]:.4f}  (delta mean {f(ret_pool)[0] - f(ret_fixed)[0]:+.4f})")
     print(f"    fixed tail    mean {f(tail_fixed)[0]:.4f} min {f(tail_fixed)[1]:.4f}")
+    print(f"    alloc by effcount mean {f(ret_alloc)[0]:.4f} min {f(ret_alloc)[1]:.4f}  (delta mean {f(ret_alloc)[0] - f(ret_fixed)[0]:+.4f}, budgets {bh.tolist()})")
     print(f"    oracle alloc  mean {f(ret_ub)[0]:.4f} min {f(ret_ub)[1]:.4f}")
 
 

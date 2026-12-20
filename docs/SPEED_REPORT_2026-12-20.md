@@ -221,6 +221,28 @@ chunk opening on real attention) gives these transferable items:
    oracle headroom (+8 to +22 pt) is exactly where a Dinkelbach allocation
    could go.
 
+Follow-ups measured or blocked after this batch:
+
+- **Per-head KV allocation by effective count** (the R(D) lesson: int8 spends
+  512 bits where 344.8 suffice): measured and **falsified** - allocating the
+  same total budget proportionally to `exp(H(prefill mass))` gives -6.5 / -1.8
+  / -6.5 pt vs uniform (layers 0/12/23). Flat heads get large budgets but
+  their future mass does not follow prefill flatness. Only the oracle
+  allocator (+10 to +22 pt) knows where the mass will go.
+- **Non-temporal stores in the fault path** (XENOTRUEPAPER: vmovntdq 1.72x DRAM
+  by skipping RFO): BLOCKED as a one-liner - our handler writes the decoded
+  unit with `pwrite` (a kernel-side copy), and vmovntdq applies only to stores
+  we execute ourselves. Prerequisite: a mapped-memcpy write path.
+- **Histogram softmax** (GIGA-1B: <=256 weighted terms instead of 16k exp):
+  BLOCKED in the kernel - the B243 dot returns logits; the exp loop lives in
+  the softmax caller (the llama.cpp hook), so the change is in the hook, not
+  in the measured kernels.
+- **lnZ from the XPv4 binding**: an API change in `core/xpv4` (CI-verified),
+  not a drop-in - it unblocks causality and the certified sensitivity bound.
+- **Sorted exact early-break** (transfer tensor): needs a per-query stored and
+  sorted ub array (a buffer plus a sort pass); exactness-preserving but not a
+  two-line change.
+
 ## 4. Levers, ranked
 
 1. Window size - **measured, closed**: 8 -> 64 MiB buys 4.3 % for +114 MB (section
