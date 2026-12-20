@@ -35,7 +35,7 @@ jobs:
           git fetch --depth 1 origin $LLAMACPP_REV
           git checkout FETCH_HEAD
           cp /tmp/xeno-llamacpp/xeno_t3.c /tmp/xeno-llamacpp/xeno_b243.c /tmp/llama.cpp/ggml/src/ggml-cpu/
-          cp /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_t3_ggml_hook.c /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_b243_ggml_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_t3_ggml_hook.c /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_b243_ggml_hook.c /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_spear_softmax_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
           git apply /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_t3_ggml.patch
           cmake -B build -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
           cmake --build build -j "$(nproc)" --target llama-cli llama-perplexity llama-quantize llama-bench
