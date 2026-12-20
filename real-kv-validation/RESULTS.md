@@ -968,12 +968,17 @@ the full cache:
 | 128 (8x) | **0.8884** | 0.7662 | +0.1222 |
 | 256 (4x) | **0.9321** | 0.8259 | +0.1062 |
 
-- LRU and tail (run 50581354617, policy variants of the same cache):
+- LRU and tail (policy variants of the same cache; tail/lru from run 50581354617, infl from run 50582392603):
 
-| keep | spear | tail (EMA) | tailx (exact) | h2o | lru |
+| keep | spear | tail (EMA) | h2o | lru | infl |
 |---:|---:|---:|---:|---:|---:|
-| 128 (8x) | 0.8884 | **0.8991** | 0.8980 | 0.7662 | 0.5060 |
-| 256 (4x) | 0.9321 | **0.9441** | 0.9401 | 0.8259 | 0.5623 |
+| 128 (8x) | 0.8884 | **0.8991** | 0.7662 | 0.5060 | 0.8769 |
+| 256 (4x) | 0.9321 | **0.9441** | 0.8259 | 0.5623 | 0.9402 |
+
+- The exact leave-one-out influence policy (evict the slot whose removal changes
+  the output least, `p/(1-p)*||v_s-o||`) is **parity with SPEAR, not a win**:
+  -1.1 pt at 8x and +0.8 pt at 4x (run 50582392603). The one-head smoke that
+  showed +12.8 pts did not hold. Tail stays the best policy.
 
 - The tail policy (A from a decayed window over the recent queries, the
   MFlashKV warm-up) gains +1.1/+1.2 pts over SPEAR, but the exact offline tail
