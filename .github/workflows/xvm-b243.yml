@@ -1,0 +1,86 @@
+name: xvm-b243
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/xvm-b243.yml']
+
+permissions:
+  contents: write
+
+env:
+  LLAMACPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  MODEL_GGUF: qwen2.5-0.5b-instruct-fp16.gguf
+  MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-fp16.gguf
+
+jobs:
+  xvm-b243:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build libxenofs (the XVM lazy VFS)
+        run: |
+          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl
+          gcc -O2 -mavx2 -mbmi2 -mfma tests/xenofs_genpack.c -o genpack -lm
+          gcc -O2 osfs/xenofs_pack.c -o xenofs_pack -lm
+      - name: Clone the B243 hook repo
+        run: |
+          git clone --depth 1 https://github.com/bahira/xeno-llamacpp /tmp/xeno-llamacpp
+      - name: Clone llama.cpp at the pinned revision and apply the hooks
+        run: |
+          git init /tmp/llama.cpp
+          cd /tmp/llama.cpp
+          git remote add origin https://github.com/ggml-org/llama.cpp
+          git fetch --depth 1 origin $LLAMACPP_REV
+          git checkout FETCH_HEAD
+          cp /tmp/xeno-llamacpp/xeno_t3.c /tmp/xeno-llamacpp/xeno_b243.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          cp /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_t3_ggml_hook.c /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_b243_ggml_hook.c /tmp/llama.cpp/ggml/src/ggml-cpu/
+          git apply /tmp/xeno-llamacpp/integrations/llama.cpp-t3/xeno_t3_ggml.patch
+          cmake -B build -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
+          cmake --build build -j "$(nproc)" --target llama-cli llama-perplexity llama-quantize llama-bench
+      - name: Model cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/xeno-models
+          key: xvm-b243-model-v1
+      - name: Quantize to TQ1_0 and pack into .xeno (generic XN2G)
+        run: |
+          mkdir -p ~/.cache/xeno-models /tmp/xvm
+          [ -f ~/.cache/xeno-models/$MODEL_GGUF ] || curl -fL --retry 3 -o ~/.cache/xeno-models/$MODEL_GGUF "$MODEL_URL"
+          /tmp/llama.cpp/build/bin/llama-quantize ~/.cache/xeno-models/$MODEL_GGUF /tmp/xvm/qwen05-tq1_0.gguf TQ1_0 2>&1 | tail -2
+          sha256sum /tmp/xvm/qwen05-tq1_0.gguf | tee /tmp/xvm/plain.sha
+          ./xenofs_pack /tmp/xvm/qwen05-tq1_0.gguf /tmp/xvm/qwen05-tq1_0.gguf.xeno -g
+          ls -la /tmp/xvm
+      - name: XVM bit-exactness on the real ternary GGUF
+        run: |
+          cd /tmp/xvm
+          echo "virtual-stream sha256 via LD_PRELOAD (only the .xeno exists):"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8 sha256sum qwen05-tq1_0.gguf
+          echo "plain-file sha256 (reference):"
+          cat plain.sha
+      - name: Inference through XVM, bounded RSS (the gate)
+        run: |
+          cd /tmp/xvm
+          export XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=8
+          echo "== perplexity stock, plain file (reference RSS)"
+          /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|Maximum resident' | tee /tmp/xvm/ppl-plain.txt
+          echo "== perplexity stock, served from the .xeno inside the 8 MiB lazy window"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|Maximum resident' | tee /tmp/xvm/ppl-xvm.txt
+          echo "== decode with XENO_B243=1 through XVM"
+          LD_PRELOAD=$GITHUB_WORKSPACE/libxenofs.so XENO_B243=1 /usr/bin/time -v /tmp/llama.cpp/build/bin/llama-perplexity -m qwen05-tq1_0.gguf -f /tmp/xeno-llamacpp/docs/TERNARY_ENTROPY_CODEC.md -c 128 -t 2 2>&1 | grep -E 'Final estimate|XENO-B243|Maximum resident' | tee /tmp/xvm/ppl-b243-xvm.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## XVM x B243 (run ${{ github.run_id }})"
+            echo '```'
+            cat /tmp/xvm/plain.sha
+            echo '--- ppl plain'
+            cat /tmp/xvm/ppl-plain.txt
+            echo '--- ppl xvm'
+            cat /tmp/xvm/ppl-xvm.txt
+            echo '--- ppl b243 xvm'
+            cat /tmp/xvm/ppl-b243-xvm.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
