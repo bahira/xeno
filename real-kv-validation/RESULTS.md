@@ -1,5 +1,20 @@
 # Measured multi-scale results (this machine, 2-core Windows)
 
+## XPv4 dual quantized + 1-Spike Peel on real attention (CI run 50568476449, ubuntu runner)
+
+`xpv4_real_peel.py` (workflow xpv4-real-peel.yml): quantized dual bounds (XPv4 Thm 1-2,
+int16 query / int8 block, eta=1+1e-6) on real post-RoPE Q/K of Qwen2.5-0.5B-Instruct,
+2048 tokens, layers 0/12/23, 2 KV heads x 14 query heads, causal prefixes, temporal
+chunks of 16, top-k exactness asserted against the brute-force oracle (64 query-head
+pairs per layer). Top-k missed is 0 everywhere (no-peel and peel, k=1 and k=32), as
+the theorem requires; chunks opened: layer 0 k=32 100.00 %, k=1 99.55 %; layer 12 k=32
+99.88 %, k=1 96.07 %; layer 23 k=32 100.00 %, k=1 99.20 %; the peel changed nothing
+(it never fired at the 2x-median-radius threshold on these keys). Verdict: the bound
+is exact but prunes nothing on real inner-product attention - consistent with
+README.md Result 2: XPv4 inner-product retrieval does not transfer to real attention
+decode on this model. The isometric UB_ball,L2 regime that pruned in the audits
+(sigma=0.025 sharp RBF) is a retrieval regime, not the model's own softmax attention.
+
 All numbers below are produced by the scripts in this folder and in the repo root,
 on real Qwen2.5-0.5B-Instruct weights or on the real `libxpv4.dll` engine.
 Nothing is copied from a paper.
