@@ -330,6 +330,7 @@ XENO_V3_EXPORT size_t xeno_loopkv_prune_l2_pages(
  * ========================================================================= */
 struct xeno_kvcache {
     size_t   capacity, dim, sink, recent, len;
+    int      policy;
     uint64_t next_pos;      /* global position of the next appended token */
     size_t   evictions;
     float   *k, *v;         /* capacity x dim */
@@ -342,7 +343,7 @@ struct xeno_kvcache {
 };
 
 XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
-    size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window
+    size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window, int policy
 ) {
     if (capacity == 0 || dim == 0) return NULL;
     if (sink_tokens + recent_window > capacity) return NULL;
@@ -350,6 +351,7 @@ XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
     if (!c) return NULL;
     c->capacity = capacity; c->dim = dim;
     c->sink = sink_tokens; c->recent = recent_window;
+    c->policy = policy;
     c->k         = (float *)malloc(capacity * dim * sizeof(float));
     c->v         = (float *)malloc(capacity * dim * sizeof(float));
     c->attn_sum  = (float *)calloc(capacity, sizeof(float));
@@ -379,6 +381,11 @@ XENO_V3_EXPORT size_t xeno_kvcache_evictions(const xeno_kvcache_t *c) { return c
 
 static size_t kvcache_pick_victim(xeno_kvcache_t *c) {
     const size_t n = c->len;
+    if (c->policy == XENO_KV_POLICY_LRU) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < n; i++) if (c->pos[i] < c->pos[oldest]) oldest = i;
+        return oldest;
+    }
     for (size_t i = 0; i < n; i++) c->ord[i] = i;
     /* insertion sort by position (slots are few; order is nearly sorted) */
     for (size_t i = 1; i < n; i++) {

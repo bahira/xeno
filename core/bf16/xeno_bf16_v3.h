@@ -219,8 +219,11 @@ XENO_V3_EXPORT size_t xeno_loopkv_prune_l2_pages(
  * xeno_loopkv_evict_scores_f32). One cache per attention head (dim = head dim). */
 typedef struct xeno_kvcache xeno_kvcache_t;
 
+#define XENO_KV_POLICY_SPEAR 0  /* 4.5*S + A + R (sink/recent bonuses apply) */
+#define XENO_KV_POLICY_LRU   1  /* pure recency: evict the oldest slot */
+
 XENO_V3_EXPORT xeno_kvcache_t *xeno_kvcache_new(
-    size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window
+    size_t capacity, size_t dim, size_t sink_tokens, size_t recent_window, int policy
 );
 XENO_V3_EXPORT void   xeno_kvcache_free(xeno_kvcache_t *c);
 XENO_V3_EXPORT size_t xeno_kvcache_len(const xeno_kvcache_t *c);

@@ -11,6 +11,7 @@ Protocol (incremental, strictly causal - mirrors xpv4_real_peel.py's split):
 Policies compared (same code path, different parameters):
   spear = xeno_kvcache_new(keep, D, sink=4, recent=40)   -> 4.5*S + A + R
   h2o   = xeno_kvcache_new(keep, D, sink=0, recent=0)    -> A only
+  lru   = xeno_kvcache_new(keep, D, 0, 0, policy=LRU)     -> pure recency baseline
 
 Usage: python real-kv-validation/test_kv_cache_spear.py <libloopkv.so|.dll> [npz-dir] [--quick]
 """
@@ -31,7 +32,7 @@ lib = ctypes.CDLL(LIB)
 F, FP = ctypes.c_float, ctypes.POINTER(ctypes.c_float)
 SZ = ctypes.c_size_t
 lib.xeno_kvcache_new.restype = ctypes.c_void_p
-lib.xeno_kvcache_new.argtypes = [SZ, SZ, SZ, SZ]
+lib.xeno_kvcache_new.argtypes = [SZ, SZ, SZ, SZ, ctypes.c_int]
 lib.xeno_kvcache_free.argtypes = [ctypes.c_void_p]
 lib.xeno_kvcache_len.restype = SZ
 lib.xeno_kvcache_len.argtypes = [ctypes.c_void_p]
@@ -60,7 +61,7 @@ for keep in (128, 256):
     if QUICK and keep != 128:
         continue
     print(f"\n=== SPEAR KV CACHE on real KV (keep={keep} = {100.0*keep/1024:.1f}% of the prefix) ===")
-    cos = {"spear": [], "h2o": []}
+    cos = {"spear": [], "h2o": [], "lru": []}
     for layer, fname in enumerate(LAYERS):
         if QUICK and layer != 0:
             continue
@@ -80,15 +81,16 @@ for keep in (128, 256):
             V = np.ascontiguousarray(v[:, hq // group, :])
             Q = np.ascontiguousarray(q[:, hq, :])
 
-            full = lib.xeno_kvcache_new(S, D, KV_SINK, RECENT_WIN)
-            spear = lib.xeno_kvcache_new(keep, D, KV_SINK, RECENT_WIN)
-            h2o = lib.xeno_kvcache_new(keep, D, 0, 0)
-            assert full and spear and h2o
+            full = lib.xeno_kvcache_new(S, D, KV_SINK, RECENT_WIN, 0)
+            spear = lib.xeno_kvcache_new(keep, D, KV_SINK, RECENT_WIN, 0)
+            h2o = lib.xeno_kvcache_new(keep, D, 0, 0, 0)
+            lru = lib.xeno_kvcache_new(keep, D, 0, 0, 1)
+            assert full and spear and h2o and lru
             out = np.empty(D, dtype=np.float32)
             for t in range(half):
                 lib.xeno_kvcache_attention(full, fptr(Q[t]), fptr(out))
                 lib.xeno_kvcache_append(full, fptr(K[t]), fptr(V[t]))
-                for h in (spear, h2o):
+                for h in (spear, h2o, lru):
                     lib.xeno_kvcache_attention(h, fptr(Q[t]), fptr(out))
                     assert lib.xeno_kvcache_len(h) <= keep, "cache exceeded its capacity"
                     lib.xeno_kvcache_append(h, fptr(K[t]), fptr(V[t]))
@@ -104,16 +106,16 @@ for keep in (128, 256):
                     print(f"  FAIL attention vs numpy layer {layer} head {hq} t {t}: max err {err:.2e}")
                     fails += 1
                 den = np.linalg.norm(ref) + 1e-12
-                for name, h in (("spear", spear), ("h2o", h2o)):
+                for name, h in (("spear", spear), ("h2o", h2o), ("lru", lru)):
                     o = np.empty(D, dtype=np.float32)
                     lib.xeno_kvcache_attention(h, fptr(Q[t]), fptr(o))
                     cos[name].append(float(o @ ref) / (float(np.linalg.norm(o)) * den + 1e-12))
-            for h in (full, spear, h2o):
+            for h in (full, spear, h2o, lru):
                 lib.xeno_kvcache_free(h)
         print(f"  {fname}: done")
 
-    ms, mh = float(np.mean(cos["spear"])), float(np.mean(cos["h2o"]))
-    print(f"  MEAN cos over {len(cos['spear'])} queries | spear {ms:.4f} | h2o {mh:.4f} | spear-h2o {ms-mh:+.4f}")
+    ms, mh, ml = float(np.mean(cos["spear"])), float(np.mean(cos["h2o"])), float(np.mean(cos["lru"]))
+    print(f"  MEAN cos over {len(cos['spear'])} queries | spear {ms:.4f} | h2o {mh:.4f} | lru {ml:.4f} | spear-h2o {ms-mh:+.4f} | spear-lru {ms-ml:+.4f}")
     if ms < mh - 0.02:
         print("  FAIL: spear is worse than h2o beyond tolerance")
         fails += 1

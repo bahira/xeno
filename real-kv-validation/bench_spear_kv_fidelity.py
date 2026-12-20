@@ -10,7 +10,9 @@ Protocol mirrors xpv4_real_peel.py / bench_spear_kv_evict.py: real post-RoPE KV,
 causal split at half = S/2, features (S, A, R) built from the PAST view only,
 future view used for scoring - strictly causal, zero leakage.
 
-Policies: spear (4.5*S + A + R), h2o (A), streaming (sink+recent), random, oracle
+Policies: spear (4.5*S + A + R), tail (4.5*S + A_tail + R with A_tail taken from the
+last 64 prefix tokens only - the MFlashKV-style prefill warm-up), h2o (A), streaming
+(sink+recent), random, oracle
 (oracle ranks by the future mass it is allowed to see - an upper bound, not a policy).
 
 Usage: python real-kv-validation/bench_spear_kv_fidelity.py [dir-with-npz]
@@ -24,6 +26,7 @@ SRC = sys.argv[1] if len(sys.argv) > 1 else HERE
 LAYERS = ["kv_layer0.npz", "kv_layer12.npz", "kv_layer23.npz"]
 KV_SINK = 4
 RECENT_WIN = 40
+TAIL_TOKENS = 64  # prefill tail used by the MFlashKV-style warm-up policy
 
 
 def head_attention(q, k, mask=None):
@@ -48,7 +51,7 @@ def main():
     rng = np.random.default_rng(1234)
     for keep in (128, 256):
         print(f"\n=== REAL KV OUTPUT FIDELITY (prefix=1024, keep={keep} = {100.0*keep/1024:.1f}% / {1024/keep:.1f}x) ===")
-        agg = {p: [] for p in ("spear", "h2o", "streaming", "random", "oracle")}
+        agg = {p: [] for p in ("spear", "tail", "h2o", "streaming", "random", "oracle")}
         for fname in LAYERS:
             path = os.path.join(SRC, fname)
             d = np.load(path)
@@ -62,8 +65,10 @@ def main():
             att = head_attention(q, k, mask)          # [Hq, S, S]
             past = att[:, :half, :half].mean(axis=(0, 1))   # key received mass (past view)
             future = att[:, half:, :half].mean(axis=(0, 1)) # key future mass (scoring only)
+            tail = att[:, half - TAIL_TOKENS:, :half].mean(axis=(0, 1)) # last prefill tokens only
 
             A = (past / past.sum()) * half
+            A_tail = (tail / tail.sum()) * half
             Sbin = np.zeros(half, dtype=np.float64)
             Sbin[:KV_SINK] = 1.0
             R = np.zeros(half, dtype=np.float64)
@@ -74,6 +79,7 @@ def main():
 
             policies = {
                 "spear": 4.5 * Sbin + A + R,
+                "tail": 4.5 * Sbin + A_tail + R,
                 "h2o": A,
                 "streaming": streaming,
                 "random": rng.random(half),
@@ -114,13 +120,13 @@ def main():
                 agg[name].append(cos.mean())
             print(
                 f"  {fname:<15s} | " + " | ".join(
-                    f"{n} cos {row[n][0]:.4f} rel {row[n][1]:.3f}" for n in ("spear", "h2o", "streaming", "random", "oracle")
+                    f"{n} cos {row[n][0]:.4f} rel {row[n][1]:.3f}" for n in ("spear", "tail", "h2o", "streaming", "random", "oracle")
                 )
             )
         means = {p: float(np.mean(v)) for p, v in agg.items()}
         print(
-            f"  {'MEAN (3 layers)':<15s} | " + " | ".join(f"{n} cos {means[n]:.4f}" for n in ("spear", "h2o", "streaming", "random", "oracle"))
-            + f" | spear-h2o {means['spear'] - means['h2o']:+.4f}"
+            f"  {'MEAN (3 layers)':<15s} | " + " | ".join(f"{n} cos {means[n]:.4f}" for n in ("spear", "tail", "h2o", "streaming", "random", "oracle"))
+            + f" | spear-h2o {means['spear'] - means['h2o']:+.4f} | tail-spear {means['tail'] - means['spear']:+.4f}"
         )
 
 
