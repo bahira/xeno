@@ -979,6 +979,11 @@ the full cache:
   50583249895) is the best measured policy, but the margin over tail is thin
   (+0.25/+0.13 pt on 672 queries - within noise, not a proven gain). The solid
   ranking is hyb >= tail > spear > infl > h2o >> lru.
+- Per-head spread of spear (run 50583967906): 0.176 at keep=128 (min 0.7877,
+  median 0.8895, max 0.9638) and 0.109 at keep=256 - heads are genuinely
+  heterogeneous, so a shared cross-head pool (MFlashKV's global LRU finding)
+  has room to reallocate slots. That requires a block-allocator restructure of
+  the cache, not another policy.
 
 - The exact leave-one-out influence policy (evict the slot whose removal changes
   the output least, `p/(1-p)*||v_s-o||`) is **parity with SPEAR, not a win**:
