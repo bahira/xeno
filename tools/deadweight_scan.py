@@ -255,6 +255,53 @@ def run_model(mid, args):
     print(f"verify on {v['tokens']} tokens: max|dlogit| {v['max_abs_logit_delta']:.3e}  "
           f"cos {v['logit_cosine']:.9f}  PPL {v['ppl_before']:.4f} -> {v['ppl_after']:.4f}  "
           f"forward {v['ms_before']:.0f} -> {v['ms_after']:.0f} ms")
+
+    # ---- self-test: the prune path on known-dead neurons ----
+    # Real models may have nothing dead (then the prune above was a no-op and
+    # proves nothing). Inject k zero gate rows per unit: the scan must find
+    # exactly those, and pruning them must reproduce the original logits.
+    if args.self_test and units:
+        k = args.self_test
+        rng = np.random.default_rng(0)
+        inj = 0
+        for pre, g, u, d in units:
+            w = model.get_submodule(g[: -len(".weight")]).weight
+            idx = rng.choice(w.shape[0], k, replace=False)
+            with torch.no_grad():
+                w[idx] = 0
+            inj += k
+        sd2 = dict(model.state_dict())
+        dead2 = {}
+        for pre, g, u, d in units:
+            dead2[pre] = mlp_dead_mask(f32(sd2[g]), f32(sd2[u]) if u else None, f32(sd2[d]))
+        found = int(sum(m.sum() for m in dead2.values()))
+        for pre, m in dead2.items():
+            keep = ~m
+            for sub in ("gate_proj", "up_proj", "w1", "w3", "fc1"):
+                try:
+                    mod = model.get_submodule(pre + "." + sub)
+                except AttributeError:
+                    continue
+                if mod.weight.shape[0] == m.size:
+                    mod.weight = torch.nn.Parameter(mod.weight.data[keep].contiguous())
+            for sub in ("down_proj", "w2", "fc2"):
+                try:
+                    mod = model.get_submodule(pre + "." + sub)
+                except AttributeError:
+                    continue
+                if mod.weight.shape[1] == m.size:
+                    mod.weight = torch.nn.Parameter(mod.weight.data[:, keep].contiguous())
+        logits2, _ = eval_model(model, ids)
+        a2, b2 = logits0.reshape(-1).double(), logits2.reshape(-1).double()
+        cos2 = float(torch.dot(a2, b2) / (a2.norm() * b2.norm()))
+        dmax = float((logits2 - logits0).abs().max())
+        rep["self_test"] = {"injected": inj, "found": found,
+                            "cos": cos2, "max_abs_logit_delta": dmax}
+        ok = found == inj and cos2 > 1 - 1e-6
+        print(f"self-test: injected {inj}, found {found}, cos {cos2:.9f}, "
+              f"max|dlogit| {dmax:.3e}  {'PASS' if ok else 'FAIL'}")
+        if not ok:
+            sys.exit(1)
     return rep
 
 
@@ -264,6 +311,9 @@ def main():
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--text", default="README.md")
+    ap.add_argument("--self-test", type=int, default=0, metavar="K",
+                    help="inject K dead neurons per MLP unit, then check the scan "
+                         "finds exactly them and the prune reproduces the logits")
     ap.add_argument("--out", default="deadweight_report.json")
     args = ap.parse_args()
     import os

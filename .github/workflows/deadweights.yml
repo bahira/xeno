@@ -42,7 +42,7 @@ jobs:
           MODELS=""
           for m in ${{ inputs.models }}; do MODELS="$MODELS --model $m"; done
           python tools/deadweight_scan.py $MODELS --tokens ${{ inputs.tokens }} \
-            --out deadweight_report.json 2>&1 | tee /tmp/dw.txt
+            --self-test 3 --out deadweight_report.json 2>&1 | tee /tmp/dw.txt
 
       - name: Job summary
         if: always()
