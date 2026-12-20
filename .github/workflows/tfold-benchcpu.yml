@@ -14,8 +14,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Clone TensorFold fork (resynced)
-        run: git clone --depth 1 https://github.com/bahira/TensorFold /tmp/tfold
+      - name: Clone TensorFold fork, pre-resync branch (the Python engine the spear bench imports still exists there)
+        run: git clone --depth 1 --branch backup-pre-resync https://github.com/bahira/TensorFold /tmp/tfold
       - name: Install numpy only
         run: pip install numpy 2>&1 | tail -1
       - name: CPU features
