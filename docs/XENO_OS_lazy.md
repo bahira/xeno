@@ -135,4 +135,10 @@ chargeait jamais (exit 1, RSS 86 Mo). Depuis l'interposition de `fileno` (commit
 - Charge puremmap (touches aléatoires sur 4 GiB, `hwm.py`) : VmHWM 34 Mo en fenêtre
   8 MiB, 117 Mo en 64 MiB, 808 Mo en eager ; sha256 pleine lecture bit-identique dans
   les deux modes.
+- `.xnt` servi par XVM (run 50590911480) : un shard `model.safetensors` réel
+  (4,13 MB, tiny Llama) packé en `.xnt` puis compressé en `.xnt.xeno` (XN2G,
+  2 chunks de 2 MiB), dépaqueté à travers le VFS en fenêtre 3 MiB (éviction
+  réelle) : 21 tenseurs, **0 mismatch** (sha256 par tenseur). Le fichier
+  safetensors reconstruit diffère au niveau octets (le header est réécrit par
+  `save_file`) - le critère correct est par tenseur, pas le sha du conteneur.
 
