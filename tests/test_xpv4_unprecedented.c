@@ -24,6 +24,7 @@
 #include <math.h>
 #include <float.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +58,8 @@ static int g_fails = 0;
  * Test 1: XENO-100M-BITBUCKET (Dual Bitmask ∩ Weighted Hamming + 8B LUT)
  * ============================================================================ */
 static void test_bitbucket(int scale_mode) {
-    const uint64_t N = scale_mode ? (4ULL << 20) : (262144ULL); /* 256K CI / 4.19M scale */
+    uint64_t N = scale_mode ? (4ULL << 20) : (262144ULL); /* 256K CI / 4.19M scale */
+    { const char *e = getenv("XPV4_BB_N"); if (scale_mode && e && e[0]) { unsigned long long v = strtoull(e, 0, 10); if (v > 0) N = (uint64_t)v; } }
     printf("[1/4] XENO-100M-BITBUCKET (64-bit bipolar, 8 B/vec, N=%llu)...\n", (unsigned long long)N);
 
     uint64_t rng = 0xB17B0C4E7ULL;
@@ -154,7 +156,8 @@ static void test_bitbucket(int scale_mode) {
  * Test 2: XENO-GIGA-1B (1-Byte Residual IVF + 256-Bit Mask + Histogram Softmax)
  * ============================================================================ */
 static void test_giga_ivf(int scale_mode) {
-    const uint32_t NB = scale_mode ? 4096u : 512u;
+    uint32_t NB = scale_mode ? 4096u : 512u;
+    { const char *e = getenv("XPV4_GIGA_NB"); if (scale_mode && e && e[0]) { unsigned long v = strtoul(e, 0, 10); if (v > 0) NB = (uint32_t)v; } }
     const uint32_t BKT_SZ = 1024u;
     const uint64_t N = (uint64_t)NB * (uint64_t)BKT_SZ; /* 524K CI / 4.19M scale */
     const int D = 64;

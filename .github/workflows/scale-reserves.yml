@@ -1,0 +1,36 @@
+name: scale-reserves (bitbucket 100M / giga scale closure)
+on:
+  workflow_dispatch:
+    inputs:
+      bb_n:
+        description: XPV4_BB_N override (bitbucket vectors)
+        required: false
+        default: '100663296'
+      giga_nb:
+        description: XPV4_GIGA_NB override (giga buckets)
+        required: false
+        default: '65536'
+jobs:
+  scale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure Release
+        run: cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DXENO_ENABLE_OPENMP=ON -DXENO_BUILD_BENCHMARKS=OFF
+      - name: Build test_xpv4_unprecedented
+        run: cmake --build build-rel --target test_xpv4_unprecedented --parallel
+      - name: Run --scale with reserve closures (bitbucket 100.66M, giga NB=65536)
+        env:
+          XPV4_BB_N: ${{ inputs.bb_n }}
+          XPV4_GIGA_NB: ${{ inputs.giga_nb }}
+        run: |
+          set -o pipefail
+          BIN=$(find build-rel -name test_xpv4_unprecedented -type f | head -1)
+          echo "binary: $BIN"
+          "$BIN" --scale 2>&1 | tee scale-reserves.log
+          echo "EXIT=$?"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scale-reserves-log
+          path: scale-reserves.log
