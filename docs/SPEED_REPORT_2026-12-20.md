@@ -187,6 +187,40 @@ Status of each, with the measured number when there is one:
 7. **B243 weight-patch format** - not executed (a format demo, no measurable
    speed lever behind it yet).
 
+## 3e. Mined from the paper batch (2026-12-20)
+
+Crossing the papers with our measured walls (decode faults, KV online policies,
+chunk opening on real attention) gives these transferable items:
+
+1. **Sign-safe outward slack** (Arbitrary-Subset Marginalization paper):
+   multiplying a bound by eta > 1 shifts a *negative* bound toward -infinity.
+   AUDIT: our C is clean - all six eta uses in `core/xpv4/xeno_xpv4.c` are on
+   non-negative magnitudes (`max_abs/127`, `eps_q1`, `sqrt(max_r2)` via
+   `nextafterf(..., FLT_MAX)`), so eta always relaxes outward.
+2. **Aging instead of frequency or hard windows** (from the MPPI advantage
+   embedding: an exponential coordinate replaces a fixed window). Measured on
+   the online KV loop, `bench_speed_experiments.py` policy `decay`
+   (gamma = 0.95 on the accumulated attention): **the first online KV policy
+   that wins** - retained mass 0.5801 / 0.7973 / 0.4016 vs spear 0.4761 /
+   0.6070 / 0.3950 (mean 0.593 vs 0.493, +10 pt), on all 3 layers. One gamma
+   only, no v locally (mass metric) - to confirm at 4x/8x budgets and with the
+   output cosine before any hook. It mirrors the hot-set LFU lesson: aging is
+   what LFU lacked.
+3. **Cutoff from the error budget** (DP-Oracle: `cut(eps,delta) = eps/2 +
+   ln(N/delta)` instead of a fixed 28): proposed - sweep delta_cut on real KV
+   and measure opened % vs the actual logZ error against FP64. The
+   privacy-pruning impossibility (100 % opens at strong guarantees) explains
+   our 96-100 % open rate as a mass constraint, not a tuning failure.
+4. **Cheap first-pass bound tier** (100M bitbucket: bitmask intersection and
+   weighted Hamming bounds on 8-byte signatures): proposed - a signature bound
+   in front of the ball bound, measurable as how many chunks it prunes that
+   the ball bound opens.
+5. **Certified denominator lower bound for ratio criteria** (acoustic surgery:
+   `LB(Q) = max(0, |<Q,mu>| - ||Q|| R)`): proposed for ratio-based eviction
+   (mass per byte) - the allocation in exp 1 is a fractional problem and the
+   oracle headroom (+8 to +22 pt) is exactly where a Dinkelbach allocation
+   could go.
+
 ## 4. Levers, ranked
 
 1. Window size - **measured, closed**: 8 -> 64 MiB buys 4.3 % for +114 MB (section
