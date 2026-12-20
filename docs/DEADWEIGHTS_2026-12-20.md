@@ -32,6 +32,23 @@ are from the run log and the uploaded `deadweight_report.json`.
 | Duplicate tensors | embed_tokens == lm_head (tied) |
 | Output check (no-op prune) | max abs delta logit 0, cos 1.000000000, PPL 8.3594 unchanged, forward 1558 -> 1556 ms |
 
+## Qwen3.5-0.8B (1,006,672,704 params) and LFM2.5-350M (421,592,832 params)
+
+Run 50653097201, same harness:
+
+| Measure | Qwen3.5-0.8B | LFM2.5-350M |
+|---|---|---|
+| Exact zeros (IEEE, incl. -0.0) | 0 | 0 |
+| Exactly dead MLP neurons | 0 of 86,016 | 0 of 73,728 |
+| Exact-zero heads | 0 | 0 |
+| Effective rank at 99 % energy | median 925 | median 949 |
+| Duplicate tensors | embed == lm_head (tied) | embed == lm_head (tied) |
+| Self-test (inject / find / cos) | 72/72, 1.000000000 PASS | 48/48, 1.000000000 PASS |
+
+The picture is the same on every model we can run: no exactly-dead
+structure to remove, tied embeddings as the only duplication, and rank as
+the only compressible axis.
+
 ## What it means
 
 - **The exact-zero story does not reproduce here.** On both dense models
