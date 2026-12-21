@@ -1,0 +1,4 @@
+n=64 Mi trits | roundtrip=OK | median of 3
+T3     pack:   336.0 MB/s (1.5701 b/w)  unpack:   245.8 MB/s
+base243 pack:  7346.3 MB/s (1.6000 b/w)  unpack:  7829.8 MB/s
+base-243 is  21.9x faster to pack,  31.9x to unpack than T3 (stable across machines)

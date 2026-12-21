@@ -1,0 +1,12 @@
+exactness [uniform  ] gamma 0/1 x20 queries: OK (0 mismatch)
+exactness [clustered] gamma 0/1 x20 queries: OK (0 mismatch)
+exactness [gaussian ] gamma 0/1 x20 queries: OK (0 mismatch)
+
+--- streaming, N=1M, D=64, k=8, gamma=0 ---
+brute FP32   : 6.8 ms  (268 MB read)
+INT8+rerank  : 2.7 ms  (75 MB scan + 150 candidates re-ranked)
+candidate fraction: 0.014 % of vectors re-ranked
+key-bytes ratio (INT8 scan vs FP32): 3.56x less
+speedup: 2.54x
+
+EXACTNESS: PASS (INT8 prefilter + FP32 re-rank == brute force)
