@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Build osfs
-        run: gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl -Wall
+        run: gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl -lm -Wall
       - name: osfs_lazy_test.sh x20 (item #17: target 20/20)
         run: |
           pass=0

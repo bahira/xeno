@@ -10,7 +10,7 @@ jobs:
         run: |
           gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp cli/xeno.c cli/xeno_bf16.c cli/miniz/miniz.c cli/miniz/miniz_tdef.c cli/miniz/miniz_tinfl.c usecases/part3/external/unified4k_selfspec.c -DUNIFIED4K_LIB -o xeno -lm -Wall
           gcc -O2 -mavx2 -mfma -fopenmp core/xeno_lib.c -o xeno_lib -lm -Wall
-          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl -Wall
+          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl -lm -Wall
       - name: Build without OpenMP (the Windows CI configuration)
         run: |
           # The windows job compiles without -fopenmp on purpose (libgomp packaging),
