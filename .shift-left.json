@@ -1,0 +1,16 @@
+{
+  "allow_binaries": [
+    "bin/*.exe",
+    "core/*.dll",
+    "core/*.exe",
+    "shor-cpu/*.exe",
+    "tests/*.exe",
+    "usecases/xeno_kernel/tools/SDL3.dll",
+    "video/xeno_video.dll",
+    "xeno_py/xeno_py/xeno_core.dll",
+    "data/*"
+  ],
+  "skip_python_paths": [
+    "data/corpus/*.py"
+  ]
+}
