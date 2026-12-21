@@ -188,6 +188,44 @@ Zero-dependency pure C99 stdio MCP server ([`tools/xeno_xpv4_mcp.c`](tools/xeno_
 
 ---
 
+---
+
+## 2026-12-21 Update: `XENO-PTE`, `XENO-LAZARUS`, `XPv4-ADAPTIVE` & `asm v7`
+
+Merged in [PR #92](https://github.com/bahira/xeno/pull/92) (`b63ba1b`, 6/6 post-merge CI workflows green including `macos-arm64`). All new ideas are strictly clean-room (zero `MITNC-1.0` code copied).
+
+```mermaid
+flowchart LR
+  A["Compressed .xeno / XNF2"] --> B["asm v7 AVX2 (4.7 GB/s)"]
+  B --> C["XENO-PTE (XPTE)<br/>9.6x-15.7x zero-copy"]
+  B --> D["XENO-LAZARUS<br/>CRC32C MITM (2.98 ms)"]
+  A --> E["XPv4-ADAPTIVE (0x00040101u)<br/>Needles 20.5x-43.0x"]
+```
+
+| Milestone | File(s) | Verified Result (Xeon 2.0 GHz / CI) | Notes |
+| :--- | :--- | :--- | :--- |
+| **`M1` `XENO-PTE`** | `osfs/xeno_pte_adapter.h` | **`313.6–402.3 µs`** vs `3 174–6 308 µs` `memcpy` (**`9.6×–15.7×`**) | `sysconf(_SC_PAGESIZE)` aware (4K Linux / 16K macOS ARM64), `Private_Dirty=0 kB`, 5 CRC32C corruptions rejected |
+| **`M2` `XENO-LAZARUS`** | `core/crc32c.h`, `core/xeno_crc32c_heal.h` | **`7.05–8.11 ms`** (16 MiB `heal_4bytes`), MITM 256⁴ **`2.98–3.40 ms`** | End-to-end `LD_PRELOAD XENO_OS_HEAL=1` restores exact SHA-256 |
+| **`M10` `XPv4-ADAPTIVE`** | `xl_v04_bucket_xpv4.h` (`10b5527a...`) | Needles **`20.5×–43.0×`** (`SOA3`); Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | Probes `P<=2` SPs, switches to flat scan when pruning `< 12.5%`; `100%` exact + Freivalds PASS |
+| **`asm v7` Fix** | `osfs/asm/xeno_v7_dec_blk_asm.S` | **`2.9 → 4.7 GB/s`** (**`+62%`**, **`1.62×`**, bit-exact) | `vbroadcasti128` + `.p2align 5` removes YMM false dependency; matches C intrinsics |
+
+Verified MD5 parity: **`11/11`** files identical with `bahira/xeno-osfs` (`tests/osfs_lazy_test.sh` `28/28`, `osfs_test.sh` `17/17`), and **`3/3`** identical on `xl_v04_bucket_xpv4.h` (`xeno`, `xeno-lang`, `SpearVM`).
+
+## XENO Ecosystem
+
+| Repository | Role | Live GitHub Pages |
+| :--- | :--- | :--- |
+| **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
+| **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.4.2 AI-native language → C99 / AVX-512 `vpternlogd` / CUDA `lop3` / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
+| **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
+| **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |
+| **[`bahira/kernel-forge`](https://github.com/bahira/kernel-forge)** | Certified minimax kernels (Bernstein + exact rational) & `KILO-PDF` `/FunctionType 4` | **[bahira.github.io/kernel-forge](https://bahira.github.io/kernel-forge/)** |
+| **[`bahira/xeno-kernel`](https://github.com/bahira/xeno-kernel)** | Bare-metal UEFI x86-64 microkernel decoding `XENO` containers (`xeno_core.h`) | **[bahira.github.io/xeno-kernel](https://bahira.github.io/xeno-kernel/)** |
+
+---
+
 ## Ecosystem, Support & Citation
 
 | Project | Repository | Role |
