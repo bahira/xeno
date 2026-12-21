@@ -46,12 +46,14 @@ def test_index_drives_names_and_roundtrip(tmp_path, monkeypatch):
     assert q.TOTAL_SHARDS == 2
     assert q.shard_name(2) == "custom-00002-of-00002.safetensors"
 
+    rt = tmp_path / "roundtrip"
     for n in (1, 2):
         q.pack_shard(n)
-        q.unpack_shard(n)
+        out = q.unpack_shard(n, out_dir=rt)
+        assert out.name == q.shard_name(n)
 
     for name in shards:
-        got = load_file(str(d / ("roundtrip-" + name)))
+        got = load_file(str(rt / name))
         exp = load_file(str(d / name))
         assert got.keys() == exp.keys()
         for k in exp:

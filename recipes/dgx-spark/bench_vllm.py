@@ -88,13 +88,20 @@ def main() -> int:
     ap.add_argument("--prompt-chars", type=int, default=4000)
     ap.add_argument("--timeout", type=float, default=1800)
     ap.add_argument("--api-key", default="x")
+    ap.add_argument("--chat", action="store_true", help="use /v1/chat/completions instead of /v1/completions")
     ap.add_argument("--out", default="results/bench.json")
     args = ap.parse_args()
 
-    url = args.base_url.rstrip("/") + "/completions"
+    endpoint = "/chat/completions" if args.chat else "/completions"
+    url = args.base_url.rstrip("/") + endpoint
     prompt = (PROMPT_SEED * (args.prompt_chars // len(PROMPT_SEED) + 1))[: args.prompt_chars]
-    payload = {"model": args.model, "prompt": prompt, "max_tokens": args.max_tokens,
-               "temperature": 0.0, "stream": True, "stream_options": {"include_usage": True}}
+    if args.chat:
+        payload = {"model": args.model, "messages": [{"role": "user", "content": prompt}],
+                   "max_tokens": args.max_tokens, "temperature": 0.0, "stream": True,
+                   "stream_options": {"include_usage": True}}
+    else:
+        payload = {"model": args.model, "prompt": prompt, "max_tokens": args.max_tokens,
+                   "temperature": 0.0, "stream": True, "stream_options": {"include_usage": True}}
     lock = threading.Lock()
 
     def one():
@@ -140,8 +147,8 @@ def main() -> int:
         "host": {"platform": platform.platform(), "machine": platform.machine(),
                  "python": platform.python_version()},
         "gpu": gpu_info(),
-        "server": {"base_url": args.base_url, "model": args.model},
-        "config": {"max_tokens": args.max_tokens, "prompt_chars": args.prompt_chars},
+        "server": {"base_url": args.base_url, "model": args.model, "endpoint": endpoint},
+        "config": {"max_tokens": args.max_tokens, "prompt_chars": args.prompt_chars, "chat": bool(args.chat)},
         "levels": levels,
     }
     out = Path(args.out)

@@ -568,9 +568,13 @@ class XntShardWriter:
         self._fp.truncate()
 
     # -- entries -----------------------------------------------------------
-    def add_bf16(self, name: str, t: torch.Tensor) -> dict:
+    def add_bf16(self, name: str, t: torch.Tensor, *, mode3: bool = False) -> dict:
         xp = _xp()
-        payload, off = xp.compress_bf16(t.view(torch.uint16).reshape(-1).numpy())
+        arr = t.view(torch.uint16).reshape(-1).numpy()
+        if mode3 and hasattr(xp, "v7") and hasattr(xp.v7, "compress_bf16_v7e4"):
+            payload, off = xp.v7.compress_bf16_v7e4(arr)
+        else:
+            payload, off = xp.compress_bf16(arr)
         return self._append(name, t, [memoryview(payload), off],
                             method="bf16", n=int(t.numel()),
                             payload_len=len(payload), off_len=len(off))
@@ -612,7 +616,7 @@ class XntShardWriter:
         return self.out
 
 
-def pack_shard(n: int) -> Path:
+def pack_shard(n: int, *, mode3: bool = False) -> Path:
     from safetensors import safe_open
     raw = WORK / shard_name(n)
     if not raw.exists():
@@ -627,7 +631,7 @@ def pack_shard(n: int) -> Path:
                 t = f.get_tensor(name).contiguous()
                 if t.dtype == torch.bfloat16:
                     mark = writer.mark()
-                    e = writer.add_bf16(name, t)
+                    e = writer.add_bf16(name, t, mode3=mode3)
                     if e["stored_len"] < e["raw_len"]:
                         continue
                     writer.rollback(mark)  # tiny tensor: padding can expand
@@ -641,20 +645,18 @@ def pack_shard(n: int) -> Path:
     return out
 
 
-def unpack_shard(n: int) -> None:
+def unpack_shard(n: int, *, out_dir: Union[str, Path, None] = None, prefix: str = "") -> Path:
     from safetensors.torch import save_file
     src = WORK / (shard_name(n) + ".xnt")
-    tensors, bad = {}, 0
-    for name, t in iter_xnt_tensors(src, device="cpu", verify=False):
+    tensors = {}
+    for name, t in iter_xnt_tensors(src, device="cpu", verify=True):
         tensors[name] = t
-    # Re-verify hashes explicitly for diagnostic mismatch count
-    for e in _open_shard(src)[3]:
-        if tensor_digest(tensors[e["name"]]) != e["sha256"]:
-            bad += 1
-            print(f"  MISMATCH {e['name']}")
-    out = WORK / ("roundtrip-" + shard_name(n))
+    target_dir = Path(out_dir) if out_dir is not None else WORK
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out = target_dir / (prefix + shard_name(n))
     save_file(tensors, str(out))
-    print(f"  unpacked {len(tensors)} tensors, {bad} mismatches -> {out.name}", flush=True)
+    print(f"  unpacked {len(tensors)} tensors, 0 mismatches (sha256 verified) -> {out.name}", flush=True)
+    return out
 
 
 def bench_file(path: Path, sample: int = 0) -> None:
@@ -726,12 +728,15 @@ def main():
     ap.add_argument("cmd", choices=["pack", "unpack", "export", "bench"])
     ap.add_argument("--shards", default="", help="shard range (pack/unpack)")
     ap.add_argument("--work", help="directory holding the safetensors shards and .xnt outputs")
+    ap.add_argument("--out-dir", help="optional output directory for unpack/export")
     ap.add_argument("--index", help="model.safetensors.index.json (shard names and count)")
     ap.add_argument("--repo", help="HF repo id to download missing shards from")
     ap.add_argument("--file", help="safetensors file to bench")
     ap.add_argument("--sample", type=int, default=0, help="bench only the N largest tensors")
     ap.add_argument("--repo-id", default="ichibanm/Qwen4-35B-A3B-XENO")
     ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--mode3", action="store_true",
+                    help="fast direct mode-3 (v7e4 4-stream range coder) pack with mode-2 raw fallback")
     ap.add_argument("--verify", action="store_true",
                     help="re-read each packed shard and check every tensor sha256 before publishing")
     ap.add_argument("--cleanup", action="store_true",
@@ -758,7 +763,7 @@ def main():
     for n in parse_shards(args.shards):
         print(f"[{n}/{TOTAL_SHARDS}] {shard_name(n)}", flush=True)
         if args.cmd == "pack":
-            p = pack_shard(n)
+            p = pack_shard(n, mode3=args.mode3)
             if args.verify:
                 cnt = sum(1 for _ in iter_xnt_tensors(p, verify=True))
                 print(f"  verified {cnt} tensors, sha256 OK", flush=True)
@@ -771,7 +776,7 @@ def main():
                 (WORK / shard_name(n)).unlink(missing_ok=True)
                 p.unlink(missing_ok=True)
         else:  # unpack / export: rebuild plain safetensors
-            unpack_shard(n)
+            unpack_shard(n, out_dir=args.out_dir)
 
 
 if __name__ == "__main__":

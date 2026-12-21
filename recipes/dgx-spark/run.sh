@@ -10,8 +10,7 @@ check() {
   case "$(uname -m)" in
     x86_64|amd64) echo "xnt decode: supported (x86_64 + AVX2)" ;;
     aarch64|arm64)
-      echo "xnt decode: BLOCKED here - xeno_py/xeno_cross.h is AVX2-only (no NEON path)."
-      echo "             inspect/serve/bench still work; see README 'Porting notes'." ;;
+      echo "xnt decode: supported (aarch64 + NEON)" ;;
     *) echo "xnt decode: unknown arch $(uname -m)" ;;
   esac
   if command -v nvidia-smi >/dev/null; then
