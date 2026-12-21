@@ -520,11 +520,14 @@ class XVMEventArena:
         slab_max_events: int = 64,
         slab_max_bytes: Optional[int] = None,
         compression_level: int = 6,
+        max_backing_bytes: Optional[int] = None,
     ) -> None:
         if budget_bytes <= 0:
             raise ValueError("budget_bytes must be > 0")
         if slab_max_events <= 0:
             raise ValueError("slab_max_events must be > 0")
+        if max_backing_bytes is not None and max_backing_bytes <= 0:
+            raise ValueError("max_backing_bytes must be > 0")
 
         self.budget_bytes = int(budget_bytes)
         self.slab_max_events = int(slab_max_events)
@@ -535,6 +538,7 @@ class XVMEventArena:
             else default_slab_cap
         )
         self.compression_level = int(compression_level)
+        self.max_backing_bytes = int(max_backing_bytes) if max_backing_bytes is not None else None
 
         self._lock = threading.RLock()
         self._slabs: Dict[int, _XVMSlab] = {}
@@ -549,6 +553,7 @@ class XVMEventArena:
         self._compressed_total_bytes = 0
         self._raw_total_bytes = 0
         self._evictions = 0
+        self._backing_evictions = 0
         self._restores = 0
         self._sha256_verified = 0
 
@@ -584,6 +589,32 @@ class XVMEventArena:
             self._resident_bytes -= victim.raw_size
             self._evictions += 1
 
+    def _evict_backing_until_fits(self, needed_compressed: int) -> None:
+        """Drop oldest unpinned slabs (cold first) when ``max_backing_bytes`` is configured."""
+        if self.max_backing_bytes is None:
+            return
+        if needed_compressed > self.max_backing_bytes:
+            raise ValueError(
+                f"Compressed slab size ({needed_compressed} B) exceeds "
+                f"max_backing_bytes ({self.max_backing_bytes} B)"
+            )
+        while self._compressed_total_bytes + needed_compressed > self.max_backing_bytes:
+            candidates = [
+                self._slabs[sid] for sid in self._slab_order if not self._slabs[sid].pinned
+            ]
+            if not candidates:
+                raise MemoryError("XVM backing cap exhausted: all slabs are pinned")
+            # Drop already-evicted cold slabs first, then least-recently-used.
+            victim = min(candidates, key=lambda s: (1 if s.is_resident else 0, s.last_access_tick))
+            if victim.is_resident:
+                self._resident_bytes -= victim.raw_size
+                victim.raw_bytes = None
+            self._compressed_total_bytes -= victim.compressed_size
+            self._raw_total_bytes -= victim.raw_size
+            self._slabs.pop(victim.slab_id)
+            self._slab_order.remove(victim.slab_id)
+            self._backing_evictions += 1
+
     def put_slab(
         self,
         payload: Union[bytes, bytearray, Sequence[Any]],
@@ -593,7 +624,8 @@ class XVMEventArena:
     ) -> int:
         """
         Compress, hash (SHA-256), and admit a slab into the fixed-RAM window.
-        Evicts cold slabs via ``xl_xvm_pick_victim`` if needed to honor ``budget_bytes``.
+        Evicts cold slabs via ``xl_xvm_pick_victim`` if needed to honor ``budget_bytes``,
+        and drops oldest unpinned slabs if ``max_backing_bytes`` is configured.
         """
         if isinstance(payload, (bytes, bytearray)):
             raw = bytes(payload)
@@ -614,6 +646,7 @@ class XVMEventArena:
 
         with self._lock:
             self._tick += 1
+            self._evict_backing_until_fits(len(compressed))
             self._evict_until_fits(raw_size)
 
             slab_id = self._next_slab_id
@@ -637,6 +670,8 @@ class XVMEventArena:
             self._compressed_total_bytes += slab.compressed_size
             self._raw_total_bytes += raw_size
             assert self._resident_bytes <= self.budget_bytes
+            if self.max_backing_bytes is not None:
+                assert self._compressed_total_bytes <= self.max_backing_bytes
             return slab_id
 
     def append_event(self, event: Any) -> Optional[int]:
@@ -747,6 +782,7 @@ class XVMEventArena:
             )
             return {
                 "budget_bytes": self.budget_bytes,
+                "max_backing_bytes": self.max_backing_bytes,
                 "resident_bytes": self._resident_bytes,
                 "utilization": self._resident_bytes / self.budget_bytes,
                 "raw_total_bytes": self._raw_total_bytes,
@@ -757,6 +793,7 @@ class XVMEventArena:
                 "evicted_slab_count": total_slabs - resident_count,
                 "pending_events": len(self._pending_events),
                 "evictions": self._evictions,
+                "backing_evictions": self._backing_evictions,
                 "restores": self._restores,
                 "sha256_verified": self._sha256_verified,
                 "backend": xl_backend_name(),
