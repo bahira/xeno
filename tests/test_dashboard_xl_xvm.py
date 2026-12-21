@@ -267,3 +267,25 @@ def test_xvm_arena_guards_pinning_and_oversized_slab() -> None:
     # Both resident slabs are now pinned -> inserting another must raise MemoryError
     with pytest.raises(MemoryError, match="pinned"):
         arena.put_slab(b"d" * 512)
+
+
+def test_xvm_arena_max_backing_bytes() -> None:
+    rng = random.Random(12345)
+    arena = core.XVMEventArena(budget_bytes=8192, max_backing_bytes=6000)
+    sids = []
+    for _ in range(12):
+        # Incompressible payload so compressed_size ~= raw_size (~2048 B)
+        payload = bytes(rng.randrange(256) for _ in range(2048))
+        sids.append(arena.put_slab(payload))
+        st = arena.stats()
+        assert st["resident_bytes"] <= 8192
+        assert st["compressed_total_bytes"] <= 6000
+    st = arena.stats()
+    assert st["max_backing_bytes"] == 6000
+    assert st["backing_evictions"] > 0
+    assert sids[0] not in arena.slab_ids()
+    assert sids[-1] in arena.slab_ids()
+    with pytest.raises(ValueError, match="max_backing_bytes"):
+        arena.put_slab(bytes(rng.randrange(256) for _ in range(7000)))
+    with pytest.raises(ValueError, match="max_backing_bytes"):
+        core.XVMEventArena(budget_bytes=4096, max_backing_bytes=0)
