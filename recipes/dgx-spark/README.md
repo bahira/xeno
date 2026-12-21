@@ -15,9 +15,10 @@ This recipe is honest about one hard fact first, then gives you everything that 
 |---|---|---|
 | **Inspect the `.xnt` artifact** (headers, per-shard ratios, integrity) | ✅ yes | `inspect_xnt.py` is pure Python, no AVX2 needed |
 | **Serve Qwen4 with vLLM + full benchmark + charts** | ✅ yes | vLLM supports GB10 (`sm_121`) on arm64 since the 2026 releases |
-| **Native XNT streaming decode** (`load_xnt_into_model`) | ✅ yes, slower | `xeno_cross.h` now has a portable scalar fallback (Arm64) next to the AVX2 kernels; parity-tested bit-exactly against AVX2 |
-| **Unpack `.xnt` → `.safetensors` on the Spark** | ✅ yes, slower | same portable path |
-| **NEON-optimized decode** | ⏳ next step | the scalar path is correct but not tuned; see "Arm64 status" |
+| **Native XNT streaming decode** (`load_xnt_into_model`) | ✅ yes | `xeno_cross.h` uses portable Arm64 decode (`-mcpu=native`, `schedule(dynamic, 4)`, zero-copy `xeno_v7_dec_ptrs`, `>> 12`): **5.82 GB/s** on `mode 3` across all 33 shards, bit-exact (`0` SHA-256 mismatches); see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md) |
+| **Batched CUDA `sm_121` XNT1 decode** (`xeno_xnt_cuda_v3.cu`) | ✅ yes | Single-grid batched shard decoder (`0 B` spill, `40` regs): **38.59 GB/s** kernel (`2.95 s` for `113.64 GB` `mode 3`, peak `40.26 GB/s`, shard 33 `39.0×` vs serial launches); see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md) |
+| **Unpack `.xnt` → `.safetensors` on the Spark** | ✅ yes | Same bit-exact path; unpack now defaults to `shard_name(n)` so `model.safetensors.index.json` resolves directly |
+| **NEON-optimized CPU decode** | ⏳ next step | Portable C path is tuned (`3.18 → 5.82 GB/s` on `mode 3`); hand-tuned NEON kernels remain future work |
 
 The `.xnt` format and payloads are unchanged. On x86_64 the AVX2 path is used exactly
 as before; on Arm64 the scalar fallback decodes the same bytes bit-exactly. Expect the

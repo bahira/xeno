@@ -30,6 +30,8 @@ def _build():
         flags.append("-fopenmp")
     if platform.machine().lower() in ("x86_64", "amd64") and not os.environ.get("XENO_FORCE_SCALAR"):
         flags += ["-mavx2", "-mbmi2", "-mfma"]  # ARM64 NEON uses <arm_neon.h> automatically without x86 flags
+    elif platform.machine().lower() in ("aarch64", "arm64") and not os.environ.get("XENO_FORCE_SCALAR"):
+        flags += ["-mcpu=native", "-fno-math-errno"]
     for d in (os.path.join(_HERE, "_build"), os.path.join(tempfile.gettempdir(), "xeno_py_build")):
         try:
             os.makedirs(d, exist_ok=True)
@@ -55,6 +57,9 @@ def load():
     lib.xeno_compress_bf16_best.restype = ctypes.c_size_t
     lib.xeno_decompress_bf16_best.argtypes = lib.xeno_decompress_bf16.argtypes
     lib.xeno_decompress_bf16_best.restype = None
+    if hasattr(lib, "xeno_compress_bf16_v7e4"):
+        lib.xeno_compress_bf16_v7e4.argtypes = lib.xeno_compress_bf16.argtypes
+        lib.xeno_compress_bf16_v7e4.restype = ctypes.c_size_t
     return lib
 
 lib = load()
@@ -103,6 +108,21 @@ def _decompress(payload, off_bytes, n, fn):
 def compress_bf16(w):
     """Compress a uint16 BF16 array. Per block picks v7, entropy-coded or raw. -> (bytes, offsets)"""
     return _compress(w, lib.xeno_compress_bf16_best)
+
+def compress_bf16_v7e4(w):
+    """Fast direct mode-3 (v7e4 4-stream range coder) compression with mode-2 raw fallback."""
+    fn = getattr(lib, "xeno_compress_bf16_v7e4", None)
+    if fn is not None:
+        return _compress(w, fn)
+    prev = os.environ.get("XENO_PREFER_V7E4")
+    os.environ["XENO_PREFER_V7E4"] = "1"
+    try:
+        return _compress(w, lib.xeno_compress_bf16_best)
+    finally:
+        if prev is None:
+            os.environ.pop("XENO_PREFER_V7E4", None)
+        else:
+            os.environ["XENO_PREFER_V7E4"] = prev
 
 def decompress_bf16(payload, off_bytes, n):
     """Inverse of compress_bf16. n = original element count."""
