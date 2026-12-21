@@ -27,3 +27,4 @@ jobs:
         run: |
           lean --version
           lean AegisV10.lean
+          lean XPv4BucketSoundness.lean
