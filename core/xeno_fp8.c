@@ -317,43 +317,92 @@ static int rans16_4s_decode(const uint8_t *src, size_t src_len, uint8_t *out, si
  *   [0]      uint8_t k (number of unique scales, 1..16)
  *   [1..k]   uint8_t palette[k]
  *   [k+1..]  bit-packed indices (bits = 0 if k==1, 1 if k<=2, 2 if k<=4, 4 if k<=16)
+ * Mode 3 (XNF8_SC_DELTA_SPAN):
+ *   [0]      uint8_t base_exp (min_exp)
+ *   [1]      uint8_t bits (1 if span <= 1, 2 if span <= 3)
+ *   [2..]    bit-packed (sc[i] - base_exp)
  */
 static int scale_encode(const uint8_t *sc, size_t n_sc, uint8_t *dst, size_t dst_cap, uint8_t *out_mode) {
     uint8_t pal[16];
     int k = 0;
     uint8_t map[256];
     memset(map, 0xFF, sizeof(map));
+    uint8_t min_exp = 255u;
+    uint8_t max_exp = 0u;
     for (size_t i = 0; i < n_sc; ++i) {
         uint8_t v = sc[i];
+        if (v < min_exp) min_exp = v;
+        if (v > max_exp) max_exp = v;
         if (map[v] == 0xFFu) {
-            if (k >= 16) {
+            if (k < 16) {
+                map[v] = (uint8_t)k;
+                pal[k++] = v;
+            } else {
                 k = 17;
-                break;
             }
-            map[v] = (uint8_t)k;
-            pal[k++] = v;
         }
     }
 
+    size_t best_len = n_sc;
+    uint8_t best_mode = XNF8_SC_RAW;
+    int pal_bits = 0;
+    size_t pal_packed = 0u;
+
     if (k <= 16) {
-        int bits = (k <= 1) ? 0 : (k <= 2) ? 1 : (k <= 4) ? 2 : 4;
-        size_t packed_len = (bits == 0) ? 0u : ((n_sc * (size_t)bits + 7u) / 8u);
-        size_t total = 1u + (size_t)k + packed_len;
-        if (total < n_sc && total <= dst_cap) {
-            dst[0] = (uint8_t)k;
-            memcpy(dst + 1, pal, (size_t)k);
-            uint8_t *p = dst + 1 + k;
-            memset(p, 0, packed_len);
-            if (bits == 1) {
-                for (size_t i = 0; i < n_sc; ++i) p[i >> 3] |= (uint8_t)(map[sc[i]] << (i & 7u));
-            } else if (bits == 2) {
-                for (size_t i = 0; i < n_sc; ++i) p[i >> 2] |= (uint8_t)(map[sc[i]] << ((i & 3u) * 2u));
-            } else if (bits == 4) {
-                for (size_t i = 0; i < n_sc; ++i) p[i >> 1] |= (uint8_t)(map[sc[i]] << ((i & 1u) * 4u));
-            }
-            *out_mode = XNF8_SC_PALETTE;
-            return (int)total;
+        pal_bits = (k <= 1) ? 0 : (k <= 2) ? 1 : (k <= 4) ? 2 : 4;
+        pal_packed = (pal_bits == 0) ? 0u : ((n_sc * (size_t)pal_bits + 7u) / 8u);
+        size_t pal_total = 1u + (size_t)k + pal_packed;
+        if (pal_total < best_len && pal_total <= dst_cap) {
+            best_len = pal_total;
+            best_mode = XNF8_SC_PALETTE;
         }
+    }
+
+    uint8_t delta_bits = 0u;
+    size_t delta_packed = 0u;
+    if (n_sc > 0u && (uint32_t)(max_exp - min_exp) <= 3u) {
+        delta_bits = ((uint32_t)(max_exp - min_exp) <= 1u) ? 1u : 2u;
+        delta_packed = (n_sc * (size_t)delta_bits + 7u) / 8u;
+        size_t delta_total = 2u + delta_packed;
+        /* Strictly smaller than both XNF8_SC_PALETTE and XNF8_SC_RAW */
+        if (delta_total < best_len && delta_total <= dst_cap) {
+            best_len = delta_total;
+            best_mode = XNF8_SC_DELTA_SPAN;
+        }
+    }
+
+    if (best_mode == XNF8_SC_DELTA_SPAN) {
+        dst[0] = min_exp;
+        dst[1] = delta_bits;
+        uint8_t *p = dst + 2u;
+        memset(p, 0, delta_packed);
+        if (delta_bits == 1u) {
+            for (size_t i = 0; i < n_sc; ++i) {
+                p[i >> 3] |= (uint8_t)(((uint32_t)(sc[i] - min_exp)) << (i & 7u));
+            }
+        } else {
+            for (size_t i = 0; i < n_sc; ++i) {
+                p[i >> 2] |= (uint8_t)(((uint32_t)(sc[i] - min_exp)) << ((i & 3u) * 2u));
+            }
+        }
+        *out_mode = XNF8_SC_DELTA_SPAN;
+        return (int)best_len;
+    }
+
+    if (best_mode == XNF8_SC_PALETTE) {
+        dst[0] = (uint8_t)k;
+        memcpy(dst + 1, pal, (size_t)k);
+        uint8_t *p = dst + 1 + k;
+        memset(p, 0, pal_packed);
+        if (pal_bits == 1) {
+            for (size_t i = 0; i < n_sc; ++i) p[i >> 3] |= (uint8_t)(map[sc[i]] << (i & 7u));
+        } else if (pal_bits == 2) {
+            for (size_t i = 0; i < n_sc; ++i) p[i >> 2] |= (uint8_t)(map[sc[i]] << ((i & 3u) * 2u));
+        } else if (pal_bits == 4) {
+            for (size_t i = 0; i < n_sc; ++i) p[i >> 1] |= (uint8_t)(map[sc[i]] << ((i & 1u) * 4u));
+        }
+        *out_mode = XNF8_SC_PALETTE;
+        return (int)best_len;
     }
 
     if (dst_cap < n_sc) return -1;
@@ -392,6 +441,29 @@ static int scale_decode(uint8_t sc_mode, const uint8_t *src, size_t src_len, uin
                 uint8_t idx = (uint8_t)((p[i >> 1] >> ((i & 1u) * 4u)) & 15u);
                 if (idx >= k) return XNF8_ERR_FMT;
                 dst[i] = pal[idx];
+            }
+        }
+        return XNF8_OK;
+    }
+    if (sc_mode == XNF8_SC_DELTA_SPAN) {
+        if (src_len < 2u) return XNF8_ERR_FMT;
+        uint8_t base = src[0];
+        uint8_t bits = src[1];
+        if (bits != 1u && bits != 2u) return XNF8_ERR_FMT;
+        size_t packed_len = (n_sc * (size_t)bits + 7u) / 8u;
+        if (src_len < 2u + packed_len) return XNF8_ERR_BOUNDS;
+        const uint8_t *p = src + 2u;
+        if (bits == 1u) {
+            for (size_t i = 0; i < n_sc; ++i) {
+                uint32_t d = (uint32_t)((p[i >> 3] >> (i & 7u)) & 1u);
+                if ((uint32_t)base + d > 255u) return XNF8_ERR_FMT;
+                dst[i] = (uint8_t)((uint32_t)base + d);
+            }
+        } else {
+            for (size_t i = 0; i < n_sc; ++i) {
+                uint32_t d = (uint32_t)((p[i >> 2] >> ((i & 3u) * 2u)) & 3u);
+                if ((uint32_t)base + d > 255u) return XNF8_ERR_FMT;
+                dst[i] = (uint8_t)((uint32_t)base + d);
             }
         }
         return XNF8_OK;
@@ -1253,4 +1325,66 @@ int xnf8_verify_engram_pair(
     if (out_rows_checked) *out_rows_checked = checked;
     if (out_bad_rows) *out_bad_rows = bad;
     return (rc == XNF8_OK && bad == 0) ? XNF8_OK : (rc != XNF8_OK ? rc : XNF8_ERR_CRC);
+}
+
+/* ---- Step-scoped Engram prefetch cache (O(1) generation-stamped reset) ---- */
+
+static inline uint32_t xnf8_step_cache_idx(uint64_t key) {
+    uint64_t h = key * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 32;
+    return (uint32_t)h & XNF8_STEP_CACHE_MASK;
+}
+
+void xnf8_step_cache_init(Xnf8StepPrefetchCache *cache) {
+    if (!cache) return;
+    memset(cache, 0, sizeof(*cache));
+    cache->cur_gen = 1u;
+}
+
+void xnf8_step_cache_reset_gen(Xnf8StepPrefetchCache *cache) {
+    if (!cache) return;
+    cache->cur_gen++;
+    if (cache->cur_gen == 0u) {
+        /* Safe wraparound: clear only generation stamps, never stale payload bytes */
+        for (size_t i = 0u; i < XNF8_STEP_CACHE_SLOTS; ++i) {
+            cache->slots[i].gen = 0u;
+        }
+        cache->cur_gen = 1u;
+    }
+}
+
+int xnf8_step_cache_put(Xnf8StepPrefetchCache *cache, uint64_t key, const uint8_t *data, size_t len) {
+    if (!cache || !data) return XNF8_ERR_ARG;
+    if (len > XNF8_ROW_BYTES) return XNF8_ERR_BOUNDS;
+    if (cache->cur_gen == 0u) {
+        xnf8_step_cache_reset_gen(cache);
+    }
+    Xnf8StepPrefetchSlot *slot = &cache->slots[xnf8_step_cache_idx(key)];
+    slot->key = key;
+    slot->gen = cache->cur_gen;
+    slot->len = (uint32_t)len;
+    if (len > 0u) {
+        memcpy(slot->data, data, len);
+    }
+    return XNF8_OK;
+}
+
+int xnf8_step_cache_get(Xnf8StepPrefetchCache *cache, uint64_t key, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    if (!cache || !dst) return XNF8_ERR_ARG;
+    if (cache->cur_gen == 0u) {
+        cache->misses++;
+        return 0;
+    }
+    const Xnf8StepPrefetchSlot *slot = &cache->slots[xnf8_step_cache_idx(key)];
+    if (slot->gen == cache->cur_gen && slot->key == key) {
+        if (dst_cap < (size_t)slot->len) return XNF8_ERR_BOUNDS;
+        if (slot->len > 0u) {
+            memcpy(dst, slot->data, (size_t)slot->len);
+        }
+        if (out_len) *out_len = (size_t)slot->len;
+        cache->hits++;
+        return 1;
+    }
+    cache->misses++;
+    return 0;
 }

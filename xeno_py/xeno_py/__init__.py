@@ -14,6 +14,18 @@ from .pack_store import (
     PackProcessGuard,
     evaluate_smoke_gate,
 )
+from .tage_ras import (
+    GeometricTagePredictor,
+    StructuralRas,
+    TageRasDrafter,
+)
+from .ds41_jewels import (
+    SplitNibbleCertHead,
+    OcoDepthCalibrator,
+    MoeTetrisAllocator,
+    NumericQuarantineGuard,
+    NumericalFaultError,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -55,6 +67,14 @@ __all__ = [
     "deduplicate_shared_shards",
     "PackProcessGuard",
     "evaluate_smoke_gate",
+    "GeometricTagePredictor",
+    "StructuralRas",
+    "TageRasDrafter",
+    "SplitNibbleCertHead",
+    "OcoDepthCalibrator",
+    "MoeTetrisAllocator",
+    "NumericQuarantineGuard",
+    "NumericalFaultError",
     "lib",
     "native",
     "XenoInfLinear",

@@ -276,6 +276,14 @@ target_include_directories(test_dflash_tree PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_dflash_tree PRIVATE xeno_compile_opts)
 add_test(NAME dflash_tree_falsification COMMAND test_dflash_tree)
 
+# Header-only DeepSeek-V4.1 algorithmic jewels test (core/xeno_ds41_jewels.h)
+add_executable(test_ds41_jewels
+    tests/test_ds41_jewels.c
+)
+target_include_directories(test_ds41_jewels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_ds41_jewels PRIVATE xeno_compile_opts)
+add_test(NAME ds41_jewels_verification COMMAND test_ds41_jewels)
+
 if(NOT MSVC)
     # libFuzzer / standalone C99 fuzz harness (core/xeno_xpv4_mmap.h + core/xeno_cross.h)
     add_executable(fuzz_xeno

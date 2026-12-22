@@ -26,6 +26,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +53,7 @@ extern "C" {
 #define XNF8_SC_RAW           0u
 #define XNF8_SC_PALETTE       1u
 #define XNF8_SC_RLE_PALETTE   2u
+#define XNF8_SC_DELTA_SPAN    3u
 
 #define XNF8_FLAG_CRC32C      (1u << 0)
 
@@ -186,6 +188,53 @@ int xnf8_read_groups_batch(
     size_t *out_unique_reads
 );
 int xnf8_read_rows(const xnf8_file_t *xf, uint64_t local_row_start, uint64_t count, uint8_t *dst_rows);
+
+/*
+ * Decode UE8M0 unsigned 8-bit exponent scale to IEEE-754 float32:
+ *   e == 0   -> 2^-127 (0x00400000u subnormal exact)
+ *   e == 255 -> 0.0f   (NaN sentinel)
+ *   else     -> ((uint32_t)e << 23) = 2^(e - 127)
+ */
+static inline float xnf8_decode_ue8m0_f32(uint8_t e) {
+    uint32_t bits;
+    if (e == 0u) {
+        bits = 0x00400000u;
+    } else if (e == 255u) {
+        bits = 0x00000000u;
+    } else {
+        bits = (uint32_t)e << 23;
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+/*
+ * Step-scoped Engram prefetch cache (2048 direct-mapped slots).
+ * Uses O(1) generation-stamped invalidation (zero memset per step),
+ * handling 32-bit generation wraparound safely.
+ */
+#define XNF8_STEP_CACHE_SLOTS 2048u
+#define XNF8_STEP_CACHE_MASK  (XNF8_STEP_CACHE_SLOTS - 1u)
+
+typedef struct Xnf8StepPrefetchSlot {
+    uint64_t key;
+    uint32_t gen;
+    uint32_t len;
+    uint8_t  data[XNF8_ROW_BYTES];
+} Xnf8StepPrefetchSlot;
+
+typedef struct Xnf8StepPrefetchCache {
+    uint32_t cur_gen;
+    uint32_t hits;
+    uint32_t misses;
+    Xnf8StepPrefetchSlot slots[XNF8_STEP_CACHE_SLOTS];
+} Xnf8StepPrefetchCache;
+
+void xnf8_step_cache_init(Xnf8StepPrefetchCache *cache);
+void xnf8_step_cache_reset_gen(Xnf8StepPrefetchCache *cache);
+int  xnf8_step_cache_put(Xnf8StepPrefetchCache *cache, uint64_t key, const uint8_t *data, size_t len);
+int  xnf8_step_cache_get(Xnf8StepPrefetchCache *cache, uint64_t key, uint8_t *dst, size_t dst_cap, size_t *out_len);
 
 #ifdef __cplusplus
 }

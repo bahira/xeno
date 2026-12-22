@@ -190,6 +190,231 @@ static int test_container_roundtrip(void) {
     return 0;
 }
 
+static int test_delta_span_mode(void) {
+    const uint32_t rows = 64u; /* n_sc = 512 */
+    const size_t raw_bytes = (size_t)rows * XNF8_ROW_BYTES;
+    size_t cap = xnf8_max_compressed_size(rows) + 512u;
+    uint8_t *src = (uint8_t *)malloc(raw_bytes);
+    uint8_t *comp = (uint8_t *)malloc(cap);
+    uint8_t *dec = (uint8_t *)malloc(raw_bytes);
+    if (!src || !comp || !dec) {
+        free(src); free(comp); free(dec);
+        return 1;
+    }
+    fill_engram_like(src, rows);
+
+    /* Case A: 3 distinct exponents spanning 2 (119, 120, 121) -> DELTA_SPAN(bits=2) beats PALETTE by 2B */
+    for (uint32_t r = 0u; r < rows; ++r) {
+        uint8_t *sc = src + (size_t)r * XNF8_ROW_BYTES + XNF8_ROW_VALUES;
+        for (uint32_t s = 0u; s < XNF8_ROW_SCALES; ++s) {
+            sc[s] = (uint8_t)(119u + ((r + s) % 3u));
+        }
+    }
+    int n3 = xnf8_compress_group(src, rows, comp, cap, XNF8_FLAG_CRC32C);
+    if (n3 <= 0 || comp[0] != XNF8_MODE_SPLIT_RANS || comp[2] != XNF8_SC_DELTA_SPAN) {
+        fprintf(stderr, "FAIL [delta_span_3]: n=%d mode=%u sc=%u (expected sc=%u)\n",
+                n3, comp[0], comp[2], XNF8_SC_DELTA_SPAN);
+        free(src); free(comp); free(dec); return 1;
+    }
+    uint32_t exp_len3 = (uint32_t)comp[4] | ((uint32_t)comp[5] << 8) | ((uint32_t)comp[6] << 16) | ((uint32_t)comp[7] << 24);
+    uint32_t sc_len3  = (uint32_t)comp[8] | ((uint32_t)comp[9] << 8) | ((uint32_t)comp[10] << 16) | ((uint32_t)comp[11] << 24);
+    const size_t n_sm = ((size_t)rows * XNF8_ROW_VALUES) >> 1;
+    const uint8_t *sc_pkt3 = comp + XNF8_PACKET_HDR_BYTES + n_sm + exp_len3;
+    const uint32_t expected_sc_len3 = 2u + (rows * XNF8_ROW_SCALES * 2u + 7u) / 8u; /* 130 vs palette 132 */
+    if (sc_len3 != expected_sc_len3 || sc_pkt3[0] != 119u || sc_pkt3[1] != 2u) {
+        fprintf(stderr, "FAIL [delta_span_3]: sc_len=%u (exp %u) base=%u bits=%u\n",
+                sc_len3, expected_sc_len3, sc_pkt3[0], sc_pkt3[1]);
+        free(src); free(comp); free(dec); return 1;
+    }
+    if (xnf8_decompress_group(comp, (size_t)n3, rows, dec, raw_bytes) != XNF8_OK ||
+        memcmp(src, dec, raw_bytes) != 0) {
+        fprintf(stderr, "FAIL [delta_span_3]: roundtrip mismatch\n");
+        free(src); free(comp); free(dec); return 1;
+    }
+
+    /* Case B: 2 adjacent exponents (120, 121) -> DELTA_SPAN(bits=1) beats PALETTE by 1B */
+    for (uint32_t r = 0u; r < rows; ++r) {
+        uint8_t *sc = src + (size_t)r * XNF8_ROW_BYTES + XNF8_ROW_VALUES;
+        for (uint32_t s = 0u; s < XNF8_ROW_SCALES; ++s) {
+            sc[s] = (uint8_t)(120u + ((r + s) & 1u));
+        }
+    }
+    int n2 = xnf8_compress_group(src, rows, comp, cap, XNF8_FLAG_CRC32C);
+    if (n2 <= 0 || comp[0] != XNF8_MODE_SPLIT_RANS || comp[2] != XNF8_SC_DELTA_SPAN) {
+        fprintf(stderr, "FAIL [delta_span_2]: n=%d mode=%u sc=%u\n", n2, comp[0], comp[2]);
+        free(src); free(comp); free(dec); return 1;
+    }
+    uint32_t exp_len2 = (uint32_t)comp[4] | ((uint32_t)comp[5] << 8) | ((uint32_t)comp[6] << 16) | ((uint32_t)comp[7] << 24);
+    uint32_t sc_len2  = (uint32_t)comp[8] | ((uint32_t)comp[9] << 8) | ((uint32_t)comp[10] << 16) | ((uint32_t)comp[11] << 24);
+    const uint8_t *sc_pkt2 = comp + XNF8_PACKET_HDR_BYTES + n_sm + exp_len2;
+    const uint32_t expected_sc_len2 = 2u + (rows * XNF8_ROW_SCALES + 7u) / 8u; /* 66 vs palette 67 */
+    if (sc_len2 != expected_sc_len2 || sc_pkt2[0] != 120u || sc_pkt2[1] != 1u) {
+        fprintf(stderr, "FAIL [delta_span_2]: sc_len=%u (exp %u) base=%u bits=%u\n",
+                sc_len2, expected_sc_len2, sc_pkt2[0], sc_pkt2[1]);
+        free(src); free(comp); free(dec); return 1;
+    }
+    if (xnf8_decompress_group(comp, (size_t)n2, rows, dec, raw_bytes) != XNF8_OK ||
+        memcmp(src, dec, raw_bytes) != 0) {
+        fprintf(stderr, "FAIL [delta_span_2]: roundtrip mismatch\n");
+        free(src); free(comp); free(dec); return 1;
+    }
+
+    /* Case C: 4 distinct exponents spanning 3 (252..255) -> DELTA_SPAN(bits=2) beats PALETTE by 3B */
+    for (uint32_t r = 0u; r < rows; ++r) {
+        uint8_t *sc = src + (size_t)r * XNF8_ROW_BYTES + XNF8_ROW_VALUES;
+        for (uint32_t s = 0u; s < XNF8_ROW_SCALES; ++s) {
+            sc[s] = (uint8_t)(252u + ((r + s) & 3u));
+        }
+    }
+    int n4 = xnf8_compress_group(src, rows, comp, cap, XNF8_FLAG_CRC32C);
+    if (n4 <= 0 || comp[0] != XNF8_MODE_SPLIT_RANS || comp[2] != XNF8_SC_DELTA_SPAN) {
+        fprintf(stderr, "FAIL [delta_span_4]: n=%d mode=%u sc=%u\n", n4, comp[0], comp[2]);
+        free(src); free(comp); free(dec); return 1;
+    }
+    if (xnf8_decompress_group(comp, (size_t)n4, rows, dec, raw_bytes) != XNF8_OK ||
+        memcmp(src, dec, raw_bytes) != 0) {
+        fprintf(stderr, "FAIL [delta_span_4]: roundtrip mismatch\n");
+        free(src); free(comp); free(dec); return 1;
+    }
+
+    /* Case D: Corrupt bits=3 rejected cleanly with XNF8_ERR_FMT */
+    uint32_t exp_len4 = (uint32_t)comp[4] | ((uint32_t)comp[5] << 8) | ((uint32_t)comp[6] << 16) | ((uint32_t)comp[7] << 24);
+    comp[XNF8_PACKET_HDR_BYTES + n_sm + exp_len4 + 1u] = 3u;
+    if (xnf8_decompress_group(comp, (size_t)n4, rows, dec, raw_bytes) != XNF8_ERR_FMT) {
+        fprintf(stderr, "FAIL [delta_span_corrupt_bits]: expected XNF8_ERR_FMT\n");
+        free(src); free(comp); free(dec); return 1;
+    }
+
+    /* Case E: span=0 (constant scale) stays PALETTE (2B < 66B) */
+    for (uint32_t r = 0u; r < rows; ++r) {
+        memset(src + (size_t)r * XNF8_ROW_BYTES + XNF8_ROW_VALUES, 127, XNF8_ROW_SCALES);
+    }
+    int n0 = xnf8_compress_group(src, rows, comp, cap, 0u);
+    if (n0 <= 0 || comp[0] != XNF8_MODE_SPLIT_RANS || comp[2] != XNF8_SC_PALETTE) {
+        fprintf(stderr, "FAIL [delta_span_const]: expected PALETTE, got sc=%u\n", comp[2]);
+        free(src); free(comp); free(dec); return 1;
+    }
+    if (xnf8_decompress_group(comp, (size_t)n0, rows, dec, raw_bytes) != XNF8_OK ||
+        memcmp(src, dec, raw_bytes) != 0) {
+        fprintf(stderr, "FAIL [delta_span_const]: roundtrip mismatch\n");
+        free(src); free(comp); free(dec); return 1;
+    }
+
+    /* Case F: 2 scales spanning 3 (100, 103) -> PALETTE(1+2+64=67B) beats DELTA_SPAN(2+128=130B) */
+    for (uint32_t r = 0u; r < rows; ++r) {
+        uint8_t *sc = src + (size_t)r * XNF8_ROW_BYTES + XNF8_ROW_VALUES;
+        for (uint32_t s = 0u; s < XNF8_ROW_SCALES; ++s) {
+            sc[s] = ((r + s) & 1u) ? 103u : 100u;
+        }
+    }
+    int ns = xnf8_compress_group(src, rows, comp, cap, 0u);
+    if (ns <= 0 || comp[0] != XNF8_MODE_SPLIT_RANS || comp[2] != XNF8_SC_PALETTE) {
+        fprintf(stderr, "FAIL [delta_span_sparse2]: expected PALETTE, got sc=%u\n", comp[2]);
+        free(src); free(comp); free(dec); return 1;
+    }
+    if (xnf8_decompress_group(comp, (size_t)ns, rows, dec, raw_bytes) != XNF8_OK ||
+        memcmp(src, dec, raw_bytes) != 0) {
+        fprintf(stderr, "FAIL [delta_span_sparse2]: roundtrip mismatch\n");
+        free(src); free(comp); free(dec); return 1;
+    }
+
+    free(src); free(comp); free(dec);
+    printf("PASS [delta_span_mode]: 1b(66B<67B), 2b(130B<132B/133B), const->PALETTE, sparse2->PALETTE, memcmp==0\n");
+    return 0;
+}
+
+static int test_decode_ue8m0(void) {
+    float f0 = xnf8_decode_ue8m0_f32(0u);
+    float f1 = xnf8_decode_ue8m0_f32(1u);
+    float f127 = xnf8_decode_ue8m0_f32(127u);
+    float f254 = xnf8_decode_ue8m0_f32(254u);
+    float f255 = xnf8_decode_ue8m0_f32(255u);
+    uint32_t u0 = 0u, u1 = 0u, u127 = 0u, u254 = 0u, u255 = 0u;
+    memcpy(&u0, &f0, 4);
+    memcpy(&u1, &f1, 4);
+    memcpy(&u127, &f127, 4);
+    memcpy(&u254, &f254, 4);
+    memcpy(&u255, &f255, 4);
+    if (u0 != 0x00400000u || u1 != 0x00800000u || u127 != 0x3F800000u ||
+        u254 != 0x7F000000u || u255 != 0x00000000u) {
+        fprintf(stderr, "FAIL [decode_ue8m0]: u0=0x%08x u1=0x%08x u127=0x%08x u254=0x%08x u255=0x%08x\n",
+                u0, u1, u127, u254, u255);
+        return 1;
+    }
+    printf("PASS [decode_ue8m0]: 0->0x00400000(2^-127) 127->1.0f 255->0.0f sentinel OK\n");
+    return 0;
+}
+
+static int test_step_prefetch_cache(void) {
+    Xnf8StepPrefetchCache *cache = (Xnf8StepPrefetchCache *)malloc(sizeof(*cache));
+    if (!cache) return 1;
+    xnf8_step_cache_init(cache);
+
+    uint8_t row_a[XNF8_ROW_BYTES], row_b[XNF8_ROW_BYTES], out[XNF8_ROW_BYTES];
+    for (size_t i = 0u; i < XNF8_ROW_BYTES; ++i) {
+        row_a[i] = (uint8_t)(i ^ 0x5Au);
+        row_b[i] = (uint8_t)(i ^ 0xA5u);
+    }
+    size_t out_len = 0u;
+
+    /* Initial miss */
+    if (xnf8_step_cache_get(cache, 42ULL, out, sizeof(out), &out_len) != 0) {
+        fprintf(stderr, "FAIL [step_cache]: expected initial miss\n");
+        free(cache); return 1;
+    }
+    /* Put and hit */
+    if (xnf8_step_cache_put(cache, 42ULL, row_a, sizeof(row_a)) != XNF8_OK) {
+        fprintf(stderr, "FAIL [step_cache]: put failed\n");
+        free(cache); return 1;
+    }
+    memset(out, 0, sizeof(out));
+    if (xnf8_step_cache_get(cache, 42ULL, out, sizeof(out), &out_len) != 1 ||
+        out_len != sizeof(row_a) || memcmp(out, row_a, sizeof(row_a)) != 0) {
+        fprintf(stderr, "FAIL [step_cache]: expected hit with exact payload\n");
+        free(cache); return 1;
+    }
+
+    /* O(1) gen reset invalidates immediately */
+    xnf8_step_cache_reset_gen(cache);
+    if (xnf8_step_cache_get(cache, 42ULL, out, sizeof(out), &out_len) != 0) {
+        fprintf(stderr, "FAIL [step_cache]: expected miss after reset_gen\n");
+        free(cache); return 1;
+    }
+
+    /* Test 32-bit wraparound: entry stamped at gen=1 must NOT falsely hit after 0xFFFFFFFF -> 0 -> 1 */
+    xnf8_step_cache_init(cache);
+    if (xnf8_step_cache_put(cache, 99ULL, row_b, sizeof(row_b)) != XNF8_OK) {
+        fprintf(stderr, "FAIL [step_cache]: wraparound put failed\n");
+        free(cache); return 1;
+    }
+    cache->cur_gen = 0xFFFFFFFFu;
+    xnf8_step_cache_reset_gen(cache);
+    if (cache->cur_gen != 1u) {
+        fprintf(stderr, "FAIL [step_cache]: cur_gen after wraparound = %u (exp 1)\n", cache->cur_gen);
+        free(cache); return 1;
+    }
+    if (xnf8_step_cache_get(cache, 99ULL, out, sizeof(out), &out_len) != 0) {
+        fprintf(stderr, "FAIL [step_cache]: stale gen=1 entry hit after wraparound\n");
+        free(cache); return 1;
+    }
+    /* Fresh put after wraparound works */
+    if (xnf8_step_cache_put(cache, 99ULL, row_a, 128u) != XNF8_OK ||
+        xnf8_step_cache_get(cache, 99ULL, out, sizeof(out), &out_len) != 1 ||
+        out_len != 128u || memcmp(out, row_a, 128u) != 0) {
+        fprintf(stderr, "FAIL [step_cache]: post-wraparound put/get failed\n");
+        free(cache); return 1;
+    }
+    /* Oversized length rejected */
+    if (xnf8_step_cache_put(cache, 1ULL, row_a, XNF8_ROW_BYTES + 1u) != XNF8_ERR_BOUNDS) {
+        fprintf(stderr, "FAIL [step_cache]: expected XNF8_ERR_BOUNDS for oversized put\n");
+        free(cache); return 1;
+    }
+
+    free(cache);
+    printf("PASS [step_prefetch_cache]: 2048 slots O(1) gen-reset hit/miss/wraparound OK\n");
+    return 0;
+}
+
 int main(void) {
     int fail = 0;
 
@@ -224,6 +449,15 @@ int main(void) {
 
     /* 5. Full container file pack/verify/straddled read */
     fail |= test_container_roundtrip();
+
+    /* 6. XNF8_SC_DELTA_SPAN hybrid 1b/2b mode */
+    fail |= test_delta_span_mode();
+
+    /* 7. xnf8_decode_ue8m0_f32 bit-exact decode */
+    fail |= test_decode_ue8m0();
+
+    /* 8. Xnf8StepPrefetchCache O(1) gen-reset & wraparound */
+    fail |= test_step_prefetch_cache();
 
     if (fail) {
         fprintf(stderr, "XNF8 TESTS FAILED\n");
