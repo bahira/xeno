@@ -429,3 +429,21 @@ if(XENO_BUILD_BENCHMARKS AND XENO_X86_SIMD)
     target_link_libraries(bench_loopmax_xeno PRIVATE xeno_spear_v3 xeno_compile_opts)
     add_test(NAME frontier_loopmax_xeno COMMAND bench_loopmax_xeno --ci)
 endif()
+
+# =============================================================================
+# XNF8 (XENO-FP8): Lossless FP8 E4M3 + UE8M0 codec & sector-aligned container
+# Portable across x86_64 and aarch64 (NEON + scalar C99)
+# =============================================================================
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    add_library(xeno_fp8 SHARED core/xeno_fp8.c)
+    target_include_directories(xeno_fp8 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core")
+    target_link_libraries(xeno_fp8 PRIVATE xeno_compile_opts Threads::Threads)
+
+    add_executable(xeno-xnf8 cli/xeno_xnf8.c)
+    target_link_libraries(xeno-xnf8 PRIVATE xeno_fp8 xeno_compile_opts Threads::Threads)
+
+    add_executable(test_xnf8 tests/test_xnf8.c)
+    target_link_libraries(test_xnf8 PRIVATE xeno_fp8 xeno_compile_opts Threads::Threads)
+    add_test(NAME xnf8_lossless_fp8_ue8m0 COMMAND test_xnf8)
+endif()
