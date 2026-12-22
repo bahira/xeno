@@ -268,6 +268,14 @@ if(XENO_HAS_OPENMP)
 endif()
 add_test(NAME xpv4_mmap_parity COMMAND test_xpv4_mmap)
 
+# Header-only DFlash2 speculative tree engine test (core/xeno_dflash_tree.h)
+add_executable(test_dflash_tree
+    tests/test_dflash_tree.c
+)
+target_include_directories(test_dflash_tree PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_dflash_tree PRIVATE xeno_compile_opts)
+add_test(NAME dflash_tree_falsification COMMAND test_dflash_tree)
+
 if(NOT MSVC)
     # libFuzzer / standalone C99 fuzz harness (core/xeno_xpv4_mmap.h + core/xeno_cross.h)
     add_executable(fuzz_xeno
