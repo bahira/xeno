@@ -1718,15 +1718,21 @@ static void print_health_json(void) {
 #else
     const char *plat = "posix";
 #endif
-    int has_avx2 = 0, has_bmi2 = 0, has_fma = 0, force_scalar = 0, has_omp = 0;
+    int has_avx2 = 0, has_avx512 = 0, has_bmi2 = 0, has_fma = 0, has_neon = 0, force_scalar = 0, has_omp = 0;
 #if defined(__AVX2__)
     has_avx2 = 1;
+#endif
+#if defined(__AVX512F__)
+    has_avx512 = 1;
 #endif
 #if defined(__BMI2__)
     has_bmi2 = 1;
 #endif
 #if defined(__FMA__)
     has_fma = 1;
+#endif
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    has_neon = 1;
 #endif
 #if defined(XENO_FORCE_SCALAR)
     force_scalar = 1;
@@ -1736,18 +1742,21 @@ static void print_health_json(void) {
 #endif
     printf(
         "{\"status\":\"ok\",\"server\":\"%s\",\"version\":\"%s\",\"platform\":\"%s\","
-        "\"simd\":{\"avx2\":%s,\"bmi2\":%s,\"fma\":%s,\"force_scalar\":%s,"
-        "\"xeno_have_avx2\":%d,\"openmp\":%s},"
+        "\"simd\":{\"avx2\":%s,\"avx512\":%s,\"bmi2\":%s,\"fma\":%s,\"neon\":%s,\"force_scalar\":%s,"
+        "\"xeno_have_avx2\":%d,\"xeno_have_neon\":%d,\"openmp\":%s},"
         "\"limits\":{\"max_dim\":%u,\"superpage_vecs\":%u,\"chunk_vecs\":%u,"
         "\"mmap_page_bytes\":%llu,\"v7_block_weights\":%u}}\n",
         XENO_MCP_SERVER_NAME,
         XENO_MCP_SERVER_VERSION,
         plat,
         has_avx2 ? "true" : "false",
+        has_avx512 ? "true" : "false",
         has_bmi2 ? "true" : "false",
         has_fma ? "true" : "false",
+        has_neon ? "true" : "false",
         force_scalar ? "true" : "false",
         XENO_HAVE_AVX2,
+        XENO_HAVE_NEON,
         has_omp ? "true" : "false",
         XENO_XPV4_MAX_D,
         XENO_XPV4_SUPERPAGE,

@@ -171,8 +171,11 @@ def test_cli_version_and_health(mcp_bin):
     assert data["server"] == "xeno-xpv4"
     assert data["version"] == "1.0.0"
     assert isinstance(data["simd"]["avx2"], bool)
+    assert isinstance(data["simd"]["avx512"], bool)
     assert isinstance(data["simd"]["bmi2"], bool)
     assert isinstance(data["simd"]["fma"], bool)
+    assert isinstance(data["simd"]["neon"], bool)
+    assert isinstance(data["simd"]["xeno_have_neon"], int)
     assert data["simd"]["force_scalar"] is False
     assert data["limits"]["max_dim"] == 512
     assert data["limits"]["mmap_page_bytes"] == 4096
