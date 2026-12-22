@@ -284,6 +284,17 @@ target_include_directories(test_ds41_jewels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_ds41_jewels PRIVATE xeno_compile_opts)
 add_test(NAME ds41_jewels_verification COMMAND test_ds41_jewels)
 
+# Header-only SimpleLoop looped-LLM runtime engine test (core/xeno_loop_engine.h)
+add_executable(test_loop_engine
+    tests/test_loop_engine.c
+)
+target_include_directories(test_loop_engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_loop_engine PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_loop_engine PRIVATE -ffp-contract=off)
+endif()
+add_test(NAME loop_engine_verification COMMAND test_loop_engine)
+
 if(NOT MSVC)
     # libFuzzer / standalone C99 fuzz harness (core/xeno_xpv4_mmap.h + core/xeno_cross.h)
     add_executable(fuzz_xeno

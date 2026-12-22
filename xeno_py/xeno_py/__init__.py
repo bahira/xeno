@@ -26,6 +26,19 @@ from .ds41_jewels import (
     NumericQuarantineGuard,
     NumericalFaultError,
 )
+from .loop_runtime import (
+    LoopSpec,
+    KVSlotSpec,
+    StateSlotSpec,
+    CacheLayout,
+    StateCheckpoints,
+    DepthSortedBatch,
+    DepthHeadConfig,
+    DepthHead,
+    DepthNamespacedRadixKVCache,
+    split3_bf16,
+    gemv_split3_bf16,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -75,6 +88,17 @@ __all__ = [
     "MoeTetrisAllocator",
     "NumericQuarantineGuard",
     "NumericalFaultError",
+    "LoopSpec",
+    "KVSlotSpec",
+    "StateSlotSpec",
+    "CacheLayout",
+    "StateCheckpoints",
+    "DepthSortedBatch",
+    "DepthHeadConfig",
+    "DepthHead",
+    "DepthNamespacedRadixKVCache",
+    "split3_bf16",
+    "gemv_split3_bf16",
     "lib",
     "native",
     "XenoInfLinear",
