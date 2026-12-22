@@ -406,3 +406,89 @@ def test_hot_tier_vocab_head_exactness_pruning_and_fwht():
         assert misses == 0
         assert saw_cold_winner
         assert total_pruned > 0
+
+
+def test_select_selector_dtype_thresholds():
+    from xeno_py.dflash_tree import select_selector_dtype
+
+    assert select_selector_dtype(8.0, is_uma=False) == "q4_0"
+    assert select_selector_dtype(12.0, is_uma=False) == "q4_0"
+    assert select_selector_dtype(16.0, is_uma=False) == "bf16"
+    assert select_selector_dtype(32.0, is_uma=False) == "bf16"
+    assert select_selector_dtype(8.0, is_uma=True) == "bf16"
+    assert select_selector_dtype(16.0, is_uma=True) == "bf16"
+
+
+def test_suffix_automaton_drafter_scaling_match_and_reset():
+    import time
+    from xeno_py.dflash_tree import SuffixAutomatonDrafter
+
+    rng = np.random.default_rng(17)
+    pattern = [10, 20, 30, 40, 50, 60, 70, 80]
+    ctx = rng.integers(100, 140, size=16384, dtype=np.int64).tolist()
+    ctx[4000:4008] = pattern
+    ctx[-5:] = pattern[:5]
+
+    sam = SuffixAutomatonDrafter(max_branches=3, max_depth=6)
+    t0 = time.perf_counter()
+    sam.extend_many(ctx)
+    dt = time.perf_counter() - t0
+    assert dt < 0.5, f"SAM extend_many took {dt:.3f}s (expected < 0.5s)"
+
+    mlen, _ = sam.longest_suffix_match(pattern[:5])
+    assert mlen == 5
+
+    tree = sam.draft_tree(ctx, k=10, max_depth=4)
+    assert tree.token_ids.size >= 2
+    assert int(tree.parents[0]) == -1
+    assert np.all(tree.parents[1:] < np.arange(1, tree.token_ids.size))
+    # First continuation after [10..50] must propose 60.
+    depth1 = tree.token_ids[tree.parents == 0].tolist()
+    assert 60 in depth1
+
+    sam.reset()
+    assert sam.longest_suffix_match(pattern[:5]) == (0, -1)
+    empty_tree = sam.draft_tree(ctx, k=8)
+    assert empty_tree.token_ids.size == 0
+    print(f"sam_16k_build_ms={dt * 1000.0:.2f} match_len={mlen}")
+
+
+def test_hybrid_dflash_sam_drafter_boosts_repeated_spans():
+    from xeno_py.dflash_tree import HybridDFlashSAMDrafter, SuffixAutomatonDrafter, verify_tree_greedy
+
+    repeated = [1, 2, 3, 4, 5, 6, 7, 8]
+    ctx = [90, 91] + repeated + [92, 93, 1, 2, 3]
+    sam = SuffixAutomatonDrafter(max_branches=2, max_depth=5)
+    sam.extend_many(ctx)
+    hybrid = HybridDFlashSAMDrafter(sam=sam, blend_weight=0.70)
+
+    # Neural drafter is wrong on the continuation (proposes 200+ instead of [4,5,6,7,8]).
+    neural_ids = np.array([[200, 201], [202, 203], [204, 205], [206, 207]], dtype=np.int64)
+    neural_probs = np.array([[0.6, 0.4], [0.6, 0.4], [0.6, 0.4], [0.6, 0.4]], dtype=np.float64)
+
+    tree = hybrid.draft_hybrid_tree(ctx, neural_ids, neural_probs, k=8)
+    assert int(tree.parents[0]) == -1
+    assert np.all(tree.parents[1:] < np.arange(1, tree.token_ids.size))
+    assert np.all(tree.path_probs[1:] <= tree.path_probs[tree.parents[1:]] + 1e-12)
+
+    # Ground-truth continuation follows repeated span [4, 5, 6, 7, 8].
+    vocab = 256
+    target_logits = np.full((tree.token_ids.size, vocab), -10.0, dtype=np.float64)
+    expected_seq = [4, 5, 6, 7, 8]
+    # Point each matched node to the next token in expected_seq.
+    for i in range(tree.token_ids.size):
+        if i == 0:
+            target_logits[i, expected_seq[0]] = 10.0
+        else:
+            tok = int(tree.token_ids[i])
+            if tok in expected_seq:
+                pos = expected_seq.index(tok)
+                if pos + 1 < len(expected_seq):
+                    target_logits[i, expected_seq[pos + 1]] = 10.0
+
+    emitted, path = verify_tree_greedy(tree, target_logits)
+    assert len(emitted) >= 4
+    assert emitted[: len(expected_seq)] == expected_seq[: len(emitted)]
+    assert path[0] == 0
+    print(f"hybrid_sam_emitted={len(emitted)} tokens={emitted}")
+

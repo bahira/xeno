@@ -208,3 +208,123 @@ def test_multi_agent_swarm_hit_rate_and_cost_savings():
         f"ratio={st['compression_ratio']:.4f} "
         f"cost_savings={savings['savings_ratio']:.4f}"
     )
+
+
+def test_transactional_prefix_rollback_preserves_shared_trunk():
+    block_tokens = 16
+    dim = 128
+    trunk = np.arange(32, dtype=np.int64)
+    branch = np.concatenate([trunk, np.arange(500, 532, dtype=np.int64)])
+    kt, vt = _make_kv_blocks(2, block_tokens, dim, seed=31)
+    kb, vb = _make_kv_blocks(4, block_tokens, dim, seed=32)
+    kb[0], vb[0], kb[1], vb[1] = kt[0], vt[0], kt[1], vt[1]
+
+    cache = XenoPrefixKVCache(block_tokens=block_tokens, compress=True)
+    cache.insert_prefix(trunk, kt, vt)
+    base_stats = cache.stats()
+
+    tx = cache.begin_tx()
+    cache.insert_prefix_tx(tx, branch, kb, vb)
+    assert cache.stats()["blocks"] == 4
+    removed = cache.rollback_tx(tx)
+    assert removed == 2
+    after = cache.stats()
+    assert after["blocks"] == base_stats["blocks"]
+    assert after["compressed_bytes"] == base_stats["compressed_bytes"]
+    assert after["raw_bytes"] == base_stats["raw_bytes"]
+    assert cache.match_prefix(trunk)["matched_tokens"] == 32
+    assert cache.match_prefix(branch)["matched_tokens"] == 32
+
+    # Committed transaction stays resident.
+    tx2 = cache.begin_tx()
+    cache.insert_prefix_tx(tx2, branch, kb, vb)
+    assert cache.commit_tx(tx2) == 2
+    assert cache.match_prefix(branch)["matched_tokens"] == 64
+
+
+def test_reasoning_history_restorer_recovers_full_prefix_hit():
+    from xeno_py.prefix_kv_cache import ReasoningHistoryRestorer
+
+    block_tokens = 16
+    dim = 128
+    sys_turn = np.arange(1, 17, dtype=np.int64)
+    user_turn = np.arange(17, 33, dtype=np.int64)
+    think_tokens = np.arange(900, 932, dtype=np.int64)  # 32 stripped reasoning tokens
+    answer_turn = np.arange(33, 49, dtype=np.int64)
+
+    full_history = np.concatenate([sys_turn, user_turn, think_tokens, answer_turn])  # 80 tok = 5 blks
+    kf, vf = _make_kv_blocks(5, block_tokens, dim, seed=55)
+
+    cache = XenoPrefixKVCache(block_tokens=block_tokens, compress=True)
+    cache.insert_prefix(full_history, kf, vf)
+
+    restorer = ReasoningHistoryRestorer()
+    stripped_turns = [sys_turn, user_turn, answer_turn]
+    restorer.record(stripped_turns, full_history)
+
+    # Without restoration, stripping block 2..3 kills prefix reuse after block 1!
+    raw_stripped = np.concatenate(stripped_turns)
+    assert cache.match_prefix(raw_stripped)["matched_tokens"] == 32
+
+    # With restoration, exact full prefix (80 tokens = 100%) hits!
+    restored, was_restored = restorer.restore_or_passthrough(stripped_turns)
+    assert was_restored is True
+    assert cache.match_prefix(restored)["matched_tokens"] == 80
+    assert restorer.restored_hits == 1
+
+    # Unseen history passes through untouched.
+    unseen, was_unseen = restorer.restore_or_passthrough([sys_turn, np.arange(70, 86)])
+    assert was_unseen is False and len(unseen) == 32
+
+
+def test_detect_host_kv_budget_bytes_cgroup_and_host(tmp_path: Path):
+    from xeno_py.prefix_kv_cache import detect_host_kv_budget_bytes
+
+    gib = 1024 ** 3
+    cg_max = tmp_path / "memory.max"
+    cg_cur = tmp_path / "memory.current"
+    meminfo = tmp_path / "meminfo"
+    cg_max.write_text(str(24 * gib))
+    cg_cur.write_text(str(8 * gib))
+    meminfo.write_text(f"MemAvailable: {64 * 1024 * 1024} kB\n")
+
+    # Cgroup free = 16 GiB < MemAvailable 64 GiB -> budget = (16 GiB - 0.5 GiB) * 0.25.
+    b = detect_host_kv_budget_bytes(
+        fraction=0.25,
+        headroom_bytes=gib // 2,
+        cgroup_v2_max_path=cg_max,
+        cgroup_v2_cur_path=cg_cur,
+        cgroup_v1_max_path=tmp_path / "missing_v1_max",
+        cgroup_v1_cur_path=tmp_path / "missing_v1_cur",
+        meminfo_path=meminfo,
+    )
+    assert b == int((16 * gib - gib // 2) * 0.25)
+
+    # When cgroup v2 says "max", falls back cleanly to MemAvailable.
+    cg_max.write_text("max\n")
+    b_max = detect_host_kv_budget_bytes(
+        fraction=0.25,
+        headroom_bytes=gib,
+        cgroup_v2_max_path=cg_max,
+        cgroup_v2_cur_path=cg_cur,
+        cgroup_v1_max_path=tmp_path / "missing_v1_max",
+        cgroup_v1_cur_path=tmp_path / "missing_v1_cur",
+        meminfo_path=meminfo,
+    )
+    assert b_max == int((64 * gib - gib) * 0.25)
+
+    # Real host smoke check returns non-negative int.
+    assert detect_host_kv_budget_bytes() >= 0
+
+
+def test_v7_multidim_non_multiple_of_blk_regression():
+    from xeno_py import v7
+
+    rng = np.random.default_rng(2026)
+    for shape in [(16, 128), (17, 1000), (4, 8, 64)]:
+        x_u16 = f32_to_bf16_u16(rng.standard_normal(shape, dtype=np.float32) * 0.2)
+        c, off = v7.compress_bf16(x_u16)
+        r = v7.decompress_bf16(c, off, x_u16.size).reshape(shape)
+        assert np.array_equal(x_u16, r), f"mismatch on shape {shape}"
+        assert len(c) < x_u16.nbytes * 16  # guards against 51,006x ND pad explosion
+

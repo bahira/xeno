@@ -16,7 +16,36 @@ import numpy as np
 
 from . import v7
 
-__all__ = ["CompressedExpertStore", "ExpertPager"]
+__all__ = ["CompressedExpertStore", "ExpertPager", "PackedNibbleLRU8Set"]
+
+
+class PackedNibbleLRU8Set:
+    """8-way packed 32-bit nibble LRU matching C99 ``XenoNibbleLRU8`` bit-for-bit."""
+
+    def __init__(self, initial_ranks: int = 0x76543210) -> None:
+        self.ranks: int = int(initial_ranks) & 0xFFFFFFFF
+
+    def touch(self, way: int) -> int:
+        w = int(way) & 7
+        r = self.ranks
+        target = (r >> (w * 4)) & 0xF
+        nxt = 0
+        for i in range(8):
+            ri = (r >> (i * 4)) & 0xF
+            if i == w:
+                ri = 0
+            elif ri < target:
+                ri += 1
+            nxt |= ri << (i * 4)
+        self.ranks = nxt & 0xFFFFFFFF
+        return self.ranks
+
+    def victim(self) -> int:
+        r = self.ranks
+        for i in range(8):
+            if ((r >> (i * 4)) & 0xF) == 7:
+                return i
+        return 7
 
 
 class CompressedExpertStore:
@@ -133,6 +162,56 @@ class ExpertPager:
             "prefetch_waits": self.prefetch_waits,
             "evictions": self.evictions,
         }
+
+    def seed_from_prefill(self, routing_counts):
+        """Decode and cache top-routed prefill experts up to ``self.budget``.
+
+        Warns Turn-1 decode by eliminating cold-expert decode stalls for the
+        hottest experts identified during prefill. Returns list of seeded IDs.
+        """
+        ranked = sorted(
+            ((int(cnt), int(eid)) for eid, cnt in dict(routing_counts).items() if cnt > 0),
+            key=lambda item: (-item[0], item[1]),
+        )
+        seeded = []
+        used = 0
+        for _, eid in ranked:
+            need = self.store.raw_bytes(eid)
+            if used + need > self.budget:
+                continue
+            self.get(eid)
+            used += need
+            seeded.append(eid)
+            if used >= self.budget:
+                break
+        return seeded
+
+    def pin_cache_complement(self, vram_resident_ids, priority_order=None):
+        """Pin host-RAM complement experts even when VRAM holds 0 expert slots.
+
+        Fixes the 0-slot cliff where empty ``vram_resident_ids`` would otherwise
+        skip host pinning and thrash cold storage on Turn-1.
+        """
+        in_vram = {int(e) for e in vram_resident_ids}
+        order = (
+            [int(e) for e in priority_order]
+            if priority_order is not None
+            else self.store.ids()
+        )
+        pinned = []
+        used = 0
+        for eid in order:
+            if eid in in_vram:
+                continue
+            need = self.store.raw_bytes(eid)
+            if used + need > self.budget:
+                continue
+            self.get(eid)
+            used += need
+            pinned.append(eid)
+            if used >= self.budget:
+                break
+        return pinned
 
     def close(self):
         self._pool.shutdown(wait=True)

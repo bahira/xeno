@@ -1166,6 +1166,132 @@ static inline void xeno_df_gemm_f32_tree(
 #endif
 }
 
+/* ============================================================================
+ * 8-Way Packed 32-Bit Nibble LRU (Strata-inspired, zero extra pointers)
+ * Each 4-bit nibble w holds recency rank of way w in [0..7] (0=MRU, 7=LRU).
+ * Initial state 0x76543210u is the identity permutation.
+ * ============================================================================ */
+
+typedef struct XenoNibbleLRU8 {
+    uint32_t ranks;
+} XenoNibbleLRU8;
+
+static inline void xeno_nibble_lru8_init(uint32_t *ranks) {
+    if (ranks) *ranks = 0x76543210u;
+}
+
+static inline uint32_t xeno_nibble_lru8_touch(uint32_t *ranks, uint32_t way) {
+    uint32_t r = *ranks;
+    uint32_t shift = (way & 7u) * 4u;
+    uint32_t target = (r >> shift) & 0xFu;
+    uint32_t next = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        uint32_t s = i * 4u;
+        uint32_t ri = (r >> s) & 0xFu;
+        if (i == (way & 7u)) {
+            ri = 0u;
+        } else if (ri < target) {
+            ri += 1u;
+        }
+        next |= (ri << s);
+    }
+    *ranks = next;
+    return next;
+}
+
+static inline uint32_t xeno_nibble_lru8_victim(uint32_t ranks) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (((ranks >> (i * 4u)) & 0xFu) == 7u) return i;
+    }
+    return 7u;
+}
+
+/* ============================================================================
+ * Zero-I2F Magic-Bit Signed Int-to-Float (0-ULP exact on [-4194304, +4194303])
+ * Strict-aliasing safe via memcpy. Uses IEEE-754 exponent 0x4B400000 (2^23 * 1.5).
+ * ============================================================================ */
+
+static inline float xeno_fast_i2f_magic(int32_t v) {
+    uint32_t u = 0x4B400000u + (uint32_t)v;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f - 12582912.0f;
+}
+
+/* ============================================================================
+ * 4-Row Blocked Tree GEMM (loads X[m,k] once for 4 weight rows W[n..n+3,k])
+ * W [N x K_dim], X [M_tree x K_dim] -> Y [M_tree x N]
+ * ============================================================================ */
+
+static inline void xeno_df_gemm_f32_tree_x4(
+    const float *W,
+    const float *X,
+    float *Y,
+    uint32_t N,
+    uint32_t K_dim,
+    uint32_t M_tree
+) {
+    if (!W || !X || !Y || N == 0u || K_dim == 0u || M_tree == 0u) return;
+
+    uint32_t n = 0u;
+    for (; n + 4u <= N; n += 4u) {
+        const float *w0 = W + (size_t)(n + 0u) * K_dim;
+        const float *w1 = W + (size_t)(n + 1u) * K_dim;
+        const float *w2 = W + (size_t)(n + 2u) * K_dim;
+        const float *w3 = W + (size_t)(n + 3u) * K_dim;
+
+        for (uint32_t m = 0u; m < M_tree; ++m) {
+            const float *xm = X + (size_t)m * K_dim;
+#if XENO_DF_USE_AVX2
+            __m256 a0 = _mm256_setzero_ps();
+            __m256 a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps();
+            __m256 a3 = _mm256_setzero_ps();
+            uint32_t k = 0u;
+            for (; k + 8u <= K_dim; k += 8u) {
+                __m256 xv = _mm256_loadu_ps(xm + k);
+                a0 = xeno_df_fmadd_ps(_mm256_loadu_ps(w0 + k), xv, a0);
+                a1 = xeno_df_fmadd_ps(_mm256_loadu_ps(w1 + k), xv, a1);
+                a2 = xeno_df_fmadd_ps(_mm256_loadu_ps(w2 + k), xv, a2);
+                a3 = xeno_df_fmadd_ps(_mm256_loadu_ps(w3 + k), xv, a3);
+            }
+            float s0 = xeno_df_hsum_ps(a0);
+            float s1 = xeno_df_hsum_ps(a1);
+            float s2 = xeno_df_hsum_ps(a2);
+            float s3 = xeno_df_hsum_ps(a3);
+            for (; k < K_dim; ++k) {
+                float xk = xm[k];
+                s0 += w0[k] * xk;
+                s1 += w1[k] * xk;
+                s2 += w2[k] * xk;
+                s3 += w3[k] * xk;
+            }
+#else
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (uint32_t k = 0u; k < K_dim; ++k) {
+                float xk = xm[k];
+                s0 += w0[k] * xk;
+                s1 += w1[k] * xk;
+                s2 += w2[k] * xk;
+                s3 += w3[k] * xk;
+            }
+#endif
+            float *ym = Y + (size_t)m * N + n;
+            ym[0] = s0;
+            ym[1] = s1;
+            ym[2] = s2;
+            ym[3] = s3;
+        }
+    }
+
+    for (; n < N; ++n) {
+        const float *wn = W + (size_t)n * K_dim;
+        for (uint32_t m = 0u; m < M_tree; ++m) {
+            Y[(size_t)m * N + n] = xeno_df_dot_f32(wn, X + (size_t)m * K_dim, K_dim);
+        }
+    }
+}
+
 #if defined(__cplusplus)
 }
 #endif

@@ -72,3 +72,61 @@ def test_pager_rejects_expert_larger_than_budget_and_store_compresses():
     with ExpertPager(store, budget_bytes=originals[0].nbytes // 2) as pager:
         with pytest.raises(MemoryError):
             pager.get(0)
+
+
+def test_packed_nibble_lru8_matches_reference():
+    from xeno_py.expert_pager import PackedNibbleLRU8Set
+
+    lru = PackedNibbleLRU8Set()
+    assert lru.ranks == 0x76543210
+    assert lru.victim() == 7
+    ref = list(range(8))
+    rng = np.random.default_rng(7)
+    for _ in range(500):
+        way = int(rng.integers(0, 8))
+        old_r = ref[way]
+        for i in range(8):
+            if i == way:
+                ref[i] = 0
+            elif ref[i] < old_r:
+                ref[i] += 1
+        lru.touch(way)
+        got_ranks = [(lru.ranks >> (i * 4)) & 0xF for i in range(8)]
+        assert got_ranks == ref
+        assert lru.victim() == ref.index(7)
+
+
+def test_seed_from_prefill_warms_turn1_hits():
+    store, originals = _make_store(n_experts=8)
+    budget = 3 * originals[0].nbytes
+    routing = {0: 2, 1: 1, 2: 50, 3: 5, 4: 40, 5: 3, 6: 60, 7: 0}
+    with ExpertPager(store, budget_bytes=budget) as pager:
+        seeded = pager.seed_from_prefill(routing)
+        assert seeded == [6, 2, 4]
+        assert pager.resident <= budget
+        misses_before = pager.stats()["misses"]
+        hits_before = pager.stats()["hits"]
+        for eid in (6, 2, 4):
+            assert np.array_equal(pager.get(eid), originals[eid])
+        assert pager.stats()["misses"] == misses_before
+        assert pager.stats()["hits"] == hits_before + 3
+
+
+def test_pin_cache_complement_handles_zero_and_nonzero_vram_slots():
+    store, originals = _make_store(n_experts=6)
+    budget = 3 * originals[0].nbytes
+
+    # 0 VRAM slots (the Strata #10531 cliff): still pins full host complement!
+    with ExpertPager(store, budget_bytes=budget) as pager:
+        pinned = pager.pin_cache_complement(set())
+        assert pinned == [0, 1, 2]
+        assert pager.resident == budget
+        assert np.array_equal(pager.get(0), originals[0])
+
+    # Non-empty VRAM set {0, 1}: pins strictly non-VRAM complement experts.
+    with ExpertPager(store, budget_bytes=budget) as pager:
+        pinned2 = pager.pin_cache_complement({0, 1})
+        assert pinned2 == [2, 3, 4]
+        assert 0 not in pinned2 and 1 not in pinned2
+        assert pager.resident == budget
+

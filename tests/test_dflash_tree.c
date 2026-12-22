@@ -633,6 +633,129 @@ static void test_gemm_tree_and_bench(void) {
     free(Wb); free(Xb); free(Yb);
 }
 
+static void test_nibble_lru8(void) {
+    uint32_t ranks = 0u;
+    xeno_nibble_lru8_init(&ranks);
+    assert(ranks == 0x76543210u);
+    assert(xeno_nibble_lru8_victim(ranks) == 7u);
+
+    uint32_t ref[8];
+    for (uint32_t i = 0u; i < 8u; ++i) ref[i] = i;
+
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    for (uint32_t step = 0u; step < 10000u; ++step) {
+        uint32_t way = (uint32_t)(rng_next(&rng) & 7u);
+        uint32_t old_r = ref[way];
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (i == way) ref[i] = 0u;
+            else if (ref[i] < old_r) ref[i] += 1u;
+        }
+        xeno_nibble_lru8_touch(&ranks, way);
+
+        uint32_t seen_mask = 0u;
+        uint32_t ref_victim = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            uint32_t ri = (ranks >> (i * 4u)) & 0xFu;
+            assert(ri < 8u);
+            assert(ri == ref[i]);
+            seen_mask |= (1u << ri);
+            if (ref[i] == 7u) ref_victim = i;
+        }
+        assert(seen_mask == 0xFFu);
+        assert(xeno_nibble_lru8_victim(ranks) == ref_victim);
+    }
+    printf("[8] nibble_lru8: PASS (10000 touches, exact permutation & victim match)\n");
+}
+
+static void test_fast_i2f_magic(void) {
+    const int32_t bounds[] = {-4194304, -4194303, -100000, -1, 0, 1, 100000, 4194302, 4194303};
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(bounds) / sizeof(bounds[0])); ++i) {
+        int32_t v = bounds[i];
+        float got = xeno_fast_i2f_magic(v);
+        float expected = (float)v;
+        uint32_t ug = 0u, ue = 0u;
+        memcpy(&ug, &got, sizeof(ug));
+        memcpy(&ue, &expected, sizeof(ue));
+        assert(ug == ue);
+    }
+    uint64_t rng = 0x13579BDF2468ACE0ULL;
+    for (uint32_t i = 0u; i < 100000u; ++i) {
+        int32_t v = (int32_t)(rng_next(&rng) % 8388608u) - 4194304;
+        float got = xeno_fast_i2f_magic(v);
+        float expected = (float)v;
+        uint32_t ug = 0u, ue = 0u;
+        memcpy(&ug, &got, sizeof(ug));
+        memcpy(&ue, &expected, sizeof(ue));
+        assert(ug == ue);
+    }
+    printf("[9] fast_i2f_magic: PASS (bounds + 100000 samples, 0-ULP bit-exact)\n");
+}
+
+static void test_gemm_tree_x4(void) {
+    uint64_t rng = 0xABCD1234EF567890ULL;
+    const uint32_t N_chk = 67u;
+    const uint32_t K_chk = 131u;
+    float *W = (float *)malloc((size_t)N_chk * K_chk * sizeof(float));
+    float *X = (float *)malloc((size_t)32u * K_chk * sizeof(float));
+    float *Y_ref = (float *)malloc((size_t)32u * N_chk * sizeof(float));
+    float *Y_x4 = (float *)malloc((size_t)32u * N_chk * sizeof(float));
+    assert(W && X && Y_ref && Y_x4);
+    for (uint32_t i = 0u; i < N_chk * K_chk; ++i) W[i] = rng_f32_sym(&rng);
+    for (uint32_t i = 0u; i < 32u * K_chk; ++i) X[i] = rng_f32_sym(&rng);
+
+    float max_diff = 0.0f;
+    for (uint32_t M = 1u; M <= 32u; ++M) {
+        xeno_df_gemm_f32_tree(W, X, Y_ref, N_chk, K_chk, M);
+        xeno_df_gemm_f32_tree_x4(W, X, Y_x4, N_chk, K_chk, M);
+        for (uint32_t i = 0u; i < M * N_chk; ++i) {
+            float d = fabsf(Y_x4[i] - Y_ref[i]);
+            if (d > max_diff) max_diff = d;
+        }
+    }
+    free(W); free(X); free(Y_ref); free(Y_x4);
+    assert(max_diff <= 1e-5f);
+
+    const uint32_t N_b = 2048u;
+    const uint32_t K_b = 1024u;
+    const uint32_t B_Ms[] = {1u, 8u, 15u, 32u};
+    const uint32_t ITERS = 20u;
+    float *Wb = (float *)malloc((size_t)N_b * K_b * sizeof(float));
+    float *Xb = (float *)malloc((size_t)32u * K_b * sizeof(float));
+    float *Yb = (float *)malloc((size_t)32u * N_b * sizeof(float));
+    assert(Wb && Xb && Yb);
+    for (uint32_t i = 0u; i < N_b * K_b; ++i) Wb[i] = rng_f32_sym(&rng) * 0.1f;
+    for (uint32_t i = 0u; i < 32u * K_b; ++i) Xb[i] = rng_f32_sym(&rng) * 0.1f;
+
+    printf("[10] gemm_f32_tree_x4 correctness (N=%u, K=%u, M=1..32): max|diff|=%.3e (limit <= 1e-5)\n",
+           N_chk, K_chk, max_diff);
+    printf("     Side-by-side (%ux%u f32, %u iters, %s):\n",
+           N_b, K_b, ITERS, XENO_DF_USE_AVX2 ? "AVX2" : "SCALAR");
+    printf("     %-4s  %12s  %12s  %10s\n", "M", "tree ms", "x4 ms", "x4/tree");
+    for (uint32_t bi = 0u; bi < 4u; ++bi) {
+        uint32_t M = B_Ms[bi];
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            xeno_df_gemm_f32_tree(Wb, Xb, Yb, N_b, K_b, M);
+            xeno_df_gemm_f32_tree_x4(Wb, Xb, Yb, N_b, K_b, M);
+            g_bench_sink += Yb[w % N_b];
+        }
+        double t0 = now_sec();
+        for (uint32_t it = 0u; it < ITERS; ++it) {
+            xeno_df_gemm_f32_tree(Wb, Xb, Yb, N_b, K_b, M);
+            g_bench_sink += Yb[(it * 7u) % (M * N_b)];
+        }
+        double ms_t = ((now_sec() - t0) / (double)ITERS) * 1000.0;
+
+        t0 = now_sec();
+        for (uint32_t it = 0u; it < ITERS; ++it) {
+            xeno_df_gemm_f32_tree_x4(Wb, Xb, Yb, N_b, K_b, M);
+            g_bench_sink += Yb[(it * 7u) % (M * N_b)];
+        }
+        double ms_x4 = ((now_sec() - t0) / (double)ITERS) * 1000.0;
+        printf("     %-4u  %12.3f  %12.3f  %9.2fx\n", M, ms_t, ms_x4, ms_t / ms_x4);
+    }
+    free(Wb); free(Xb); free(Yb);
+}
+
 int main(void) {
     printf("=== xeno_dflash_tree (%s) ===\n", XENO_DF_USE_AVX2 ? "AVX2" : "SCALAR");
     test_optimal_tree_k();
@@ -642,6 +765,9 @@ int main(void) {
     test_vocab_hot();
     test_conv_state();
     test_gemm_tree_and_bench();
+    test_nibble_lru8();
+    test_fast_i2f_magic();
+    test_gemm_tree_x4();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

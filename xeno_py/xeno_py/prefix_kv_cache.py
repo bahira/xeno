@@ -625,3 +625,179 @@ class XenoPrefixKVCache:
                 else:
                     raise ValueError(f"Orphaned block {digest[:12]} in vault")
         return cache
+
+    def begin_tx(self) -> int:
+        """Start a transactional insert session so cancelled runs roll back cleanly."""
+        if not hasattr(self, "_tx_next"):
+            self._tx_next = 1
+            self._tx_logs: Dict[int, List[str]] = {}
+        tx_id = self._tx_next
+        self._tx_next += 1
+        self._tx_logs[tx_id] = []
+        return tx_id
+
+    def insert_prefix_tx(
+        self,
+        tx_id: int,
+        token_ids: Sequence[int] | np.ndarray,
+        k_blocks: Sequence[np.ndarray],
+        v_blocks: Sequence[np.ndarray],
+        conv_states: Optional[Sequence[Optional[np.ndarray]]] = None,
+        salt: bytes = b"",
+    ) -> Dict[str, Any]:
+        """Insert prefix blocks associated with an open transaction."""
+        if not hasattr(self, "_tx_logs") or tx_id not in self._tx_logs:
+            raise KeyError(f"Unknown or closed transaction id: {tx_id}")
+        before = set(self.blocks.keys())
+        res = self.insert_prefix(
+            token_ids, k_blocks, v_blocks, conv_states=conv_states, salt=salt
+        )
+        added = [d for d in self.blocks.keys() if d not in before]
+        self._tx_logs[tx_id].extend(added)
+        return res
+
+    def commit_tx(self, tx_id: int) -> int:
+        """Commit a transaction, keeping all inserted blocks resident."""
+        if not hasattr(self, "_tx_logs") or tx_id not in self._tx_logs:
+            raise KeyError(f"Unknown or closed transaction id: {tx_id}")
+        count = len(self._tx_logs.pop(tx_id))
+        return count
+
+    def rollback_tx(self, tx_id: int) -> int:
+        """Roll back ONLY newly inserted blocks from an uncommitted transaction.
+
+        Shared previously-committed prefix blocks are never disturbed.
+        """
+        if not hasattr(self, "_tx_logs") or tx_id not in self._tx_logs:
+            raise KeyError(f"Unknown or closed transaction id: {tx_id}")
+        pending = set(self._tx_logs.pop(tx_id))
+        removed = 0
+        # Repeatedly peel uncommitted leaf blocks so child-to-parent ordering is exact.
+        while pending:
+            progressed = False
+            for d in list(pending):
+                blk = self.blocks.get(d)
+                if blk is None:
+                    pending.discard(d)
+                    progressed = True
+                    continue
+                if not blk.children:
+                    self._remove_leaf(d)
+                    pending.discard(d)
+                    removed += 1
+                    progressed = True
+            if not progressed:
+                # Remaining uncommitted nodes still have committed children; keep safe.
+                break
+        return removed
+
+
+class ReasoningHistoryRestorer:
+    """Restores client-stripped reasoning tokens to preserve Radix KV prefix hits.
+
+    Many chat clients strip ``<think>...</think>`` / ``reasoning_content`` from
+    assistant history on follow-up turns, which invalidates chained prefix hashes.
+    Recording the mapping from stripped history hash to full token IDs recovers
+    100% prefix reuse without changing user-visible messages.
+    """
+
+    def __init__(self, max_entries: int = 1024) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self._store: Dict[str, List[int]] = {}
+        self.restored_hits: int = 0
+        self.passthroughs: int = 0
+
+    @staticmethod
+    def _history_key(turns: Sequence[Sequence[int] | np.ndarray]) -> str:
+        h = hashlib.sha256()
+        for t in turns:
+            b = np.ascontiguousarray(t, dtype=np.int64).ravel().tobytes()
+            h.update(struct.pack("<Q", len(b)))
+            h.update(b)
+        return h.hexdigest()
+
+    def record(
+        self,
+        stripped_turns: Sequence[Sequence[int] | np.ndarray],
+        full_token_ids: Sequence[int] | np.ndarray,
+    ) -> str:
+        """Record the full token sequence corresponding to stripped client turns."""
+        key = self._history_key(stripped_turns)
+        if len(self._store) >= self.max_entries and key not in self._store:
+            oldest = next(iter(self._store))
+            self._store.pop(oldest, None)
+        self._store[key] = [int(x) for x in full_token_ids]
+        return key
+
+    def restore_or_passthrough(
+        self,
+        client_turns: Sequence[Sequence[int] | np.ndarray],
+    ) -> Tuple[List[int], bool]:
+        """Return ``(restored_full_token_ids, was_restored)``."""
+        key = self._history_key(client_turns)
+        hit = self._store.get(key)
+        if hit is not None:
+            self.restored_hits += 1
+            return list(hit), True
+        self.passthroughs += 1
+        flat: List[int] = []
+        for t in client_turns:
+            flat.extend(int(x) for x in t)
+        return flat, False
+
+
+def _read_int_file(path: Path) -> Optional[int]:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        val = int(raw.splitlines()[0].strip())
+    except ValueError:
+        return None
+    # Treat cgroup v1 sentinel (>= 2^60) as unlimited.
+    if val <= 0 or val >= (1 << 60):
+        return None
+    return val
+
+
+def detect_host_kv_budget_bytes(
+    fraction: float = 0.25,
+    headroom_bytes: int = 512 * 1024 * 1024,
+    *,
+    cgroup_v2_max_path: str | Path = "/sys/fs/cgroup/memory.max",
+    cgroup_v2_cur_path: str | Path = "/sys/fs/cgroup/memory.current",
+    cgroup_v1_max_path: str | Path = "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    cgroup_v1_cur_path: str | Path = "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    meminfo_path: str | Path = "/proc/meminfo",
+) -> int:
+    """Compute a safe host KV-cache byte budget respecting cgroup v2/v1 & MemAvailable."""
+    candidates: List[int] = []
+
+    cg2_max = _read_int_file(Path(cgroup_v2_max_path))
+    if cg2_max is not None:
+        cg2_cur = _read_int_file(Path(cgroup_v2_cur_path)) or 0
+        candidates.append(max(0, cg2_max - cg2_cur))
+
+    cg1_max = _read_int_file(Path(cgroup_v1_max_path))
+    if cg1_max is not None:
+        cg1_cur = _read_int_file(Path(cgroup_v1_cur_path)) or 0
+        candidates.append(max(0, cg1_max - cg1_cur))
+
+    try:
+        for line in Path(meminfo_path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    candidates.append(int(parts[1]) * 1024)
+                break
+    except (OSError, ValueError):
+        pass
+
+    if not candidates:
+        return 0
+    avail = min(candidates)
+    usable = max(0, avail - int(headroom_bytes))
+    return max(0, int(usable * float(fraction)))

@@ -977,3 +977,315 @@ class HotTierVocabHead:
             "used_fwht": self.use_fwht,
         }
         return int(self.hot_to_orig[best_local]), float(m_best), stats
+
+
+# ============================================================================
+# Strata v0.2.37-inspired extensions:
+#   - select_selector_dtype (BF16 selector >=16 GB / UMA, Q4_0 on <=12 GB)
+#   - SuffixAutomatonDrafter (O(n) online suffix automaton LOOK drafter)
+#   - HybridDFlashSAMDrafter (fuses SAM LOOK + neural draft probabilities)
+# ============================================================================
+
+
+def _empty_draft_tree() -> DraftTree:
+    return DraftTree(
+        token_ids=np.empty(0, dtype=np.int64),
+        parents=np.empty(0, dtype=np.int64),
+        draft_probs=np.empty(0, dtype=np.float64),
+        path_probs=np.empty(0, dtype=np.float64),
+        anc_mask=np.zeros((0, 0), dtype=bool),
+    )
+
+
+def select_selector_dtype(vram_gb: float, is_uma: bool = False) -> str:
+    """Choose DFlash2 selector precision based on device memory class.
+
+    Uses BF16 on UMA or discrete GPUs with >= 16 GB VRAM to preserve draft
+    acceptance, falling back to Q4_0 on tight (<= 12 GB) discrete cards.
+    """
+    if is_uma or float(vram_gb) >= 16.0:
+        return "bf16"
+    return "q4_0"
+
+
+class SuffixAutomatonDrafter:
+    """Online O(n) Suffix Automaton (SAM) for fast context LOOK drafting.
+
+    Tracks states (``link``, ``length``, ``transitions``, ``endpos``, ``count``)
+    so context extension is amortized O(1) per token and ``reset()`` clears in O(1).
+    """
+
+    def __init__(self, max_branches: int = 3, max_depth: int = 8) -> None:
+        self.max_branches = max(1, int(max_branches))
+        self.max_depth = max(1, int(max_depth))
+        self.reset()
+
+    def reset(self) -> None:
+        self._link: List[int] = [-1]
+        self._len: List[int] = [0]
+        self._next: List[Dict[int, int]] = [{}]
+        self._endpos: List[int] = [-1]
+        self._last: int = 0
+        self._tokens: List[int] = []
+
+    def extend(self, token: int) -> None:
+        c = int(token)
+        pos = len(self._tokens)
+        self._tokens.append(c)
+
+        cur = len(self._link)
+        self._link.append(0)
+        self._len.append(self._len[self._last] + 1)
+        self._next.append({})
+        self._endpos.append(pos)
+
+        p = self._last
+        while p != -1 and c not in self._next[p]:
+            self._next[p][c] = cur
+            p = self._link[p]
+
+        if p == -1:
+            self._link[cur] = 0
+        else:
+            q = self._next[p][c]
+            if self._len[p] + 1 == self._len[q]:
+                self._link[cur] = q
+            else:
+                clone = len(self._link)
+                self._link.append(self._link[q])
+                self._len.append(self._len[p] + 1)
+                self._next.append(dict(self._next[q]))
+                self._endpos.append(self._endpos[q])
+                while p != -1 and self._next[p].get(c) == q:
+                    self._next[p][c] = clone
+                    p = self._link[p]
+                self._link[q] = clone
+                self._link[cur] = clone
+        self._last = cur
+
+    def extend_many(self, tokens: Sequence[int] | np.ndarray) -> None:
+        for t in tokens:
+            self.extend(int(t))
+
+    def _walk_state(self, query: Sequence[int] | np.ndarray) -> Tuple[int, int]:
+        """Return ``(state, matched_len)`` for the longest suffix of ``query``."""
+        st = 0
+        mlen = 0
+        for raw_t in query:
+            c = int(raw_t)
+            nxt = self._next[st].get(c)
+            if nxt is not None:
+                st = nxt
+                mlen += 1
+            else:
+                while st != -1 and c not in self._next[st]:
+                    st = self._link[st]
+                if st == -1:
+                    st = 0
+                    mlen = 0
+                else:
+                    mlen = self._len[st] + 1
+                    st = self._next[st][c]
+        return st, mlen
+
+    def longest_suffix_match(self, query: Sequence[int] | np.ndarray) -> Tuple[int, int]:
+        """Return ``(match_length, end_position)`` of the longest suffix match in context."""
+        if not self._tokens or len(query) == 0:
+            return 0, -1
+        # Match against the full prefix except the final boundary when walking.
+        st, mlen = self._walk_state(query)
+        return mlen, self._endpos[st]
+
+    def continuation_scores(
+        self, query: Sequence[int] | np.ndarray, *, max_len: int = 32
+    ) -> Dict[int, float]:
+        """Return probability distribution over next tokens from the longest matching SAM state."""
+        if not self._tokens or len(query) == 0:
+            return {}
+        tail = query[-max_len:] if len(query) > max_len else query
+        st, mlen = self._walk_state(tail)
+        if mlen == 0:
+            return {}
+        # Prefer states with outgoing transitions; back off along suffix links if dead-end.
+        while st > 0 and not self._next[st]:
+            st = self._link[st]
+        trans = self._next[st]
+        if not trans:
+            return {}
+        # Weight outgoing continuations by recency of their target endpos.
+        raw_w: Dict[int, float] = {}
+        total_w = 0.0
+        n_ctx = float(max(1, len(self._tokens)))
+        for tok, nxt in trans.items():
+            # Recency bonus in [1.0, 2.0] while remaining strictly positive.
+            ep = self._endpos[nxt]
+            w = 1.0 + (float(max(0, ep)) / n_ctx)
+            raw_w[tok] = w
+            total_w += w
+        if total_w <= 0.0:
+            return {}
+        return {tok: w / total_w for tok, w in raw_w.items()}
+
+    def draft_tree(
+        self,
+        context_tokens: Sequence[int] | np.ndarray,
+        k: int = 16,
+        max_depth: Optional[int] = None,
+        max_branches: Optional[int] = None,
+    ) -> DraftTree:
+        """Build a connected DraftTree via O(L + k) SAM suffix continuations."""
+        depth_lim = self.max_depth if max_depth is None else max(1, int(max_depth))
+        branch_lim = self.max_branches if max_branches is None else max(1, int(max_branches))
+        if k <= 0 or not self._tokens or len(context_tokens) == 0:
+            return _empty_draft_tree()
+
+        root_tok = int(context_tokens[-1])
+        # Build flat candidate pool via best-first expansion using SAM transitions.
+        import heapq
+
+        cand_ids: List[int] = [root_tok]
+        cand_probs: List[float] = [1.0]
+        cand_parents: List[int] = [-1]
+
+        # Heap stores (-path_prob, pool_idx, depth, sam_state)
+        start_st, start_len = self._walk_state(context_tokens[-64:])
+        if start_len == 0:
+            return _empty_draft_tree()
+
+        pq: List[Tuple[float, int, int, int]] = [(-1.0, 0, 0, start_st)]
+        while pq and len(cand_ids) - 1 < k * 3:
+            neg_pp, p_idx, depth, st = heapq.heappop(pq)
+            if depth >= depth_lim:
+                continue
+            pp = -neg_pp
+            cur_st = st
+            while cur_st > 0 and not self._next[cur_st]:
+                cur_st = self._link[cur_st]
+            trans = self._next[cur_st]
+            if not trans:
+                continue
+            n_ctx = float(max(1, len(self._tokens)))
+            scored = sorted(
+                (
+                    (1.0 + float(max(0, self._endpos[nxt])) / n_ctx, tok, nxt)
+                    for tok, nxt in trans.items()
+                ),
+                key=lambda item: (-item[0], item[1]),
+            )
+            top = scored[:branch_lim]
+            w_sum = sum(item[0] for item in top)
+            if w_sum <= 0.0:
+                continue
+            for w, tok, nxt in top:
+                prob = float(w / w_sum)
+                child_idx = len(cand_ids)
+                cand_ids.append(int(tok))
+                cand_probs.append(prob)
+                cand_parents.append(p_idx)
+                heapq.heappush(pq, (-(pp * prob), child_idx, depth + 1, nxt))
+
+        if len(cand_ids) <= 1:
+            return _empty_draft_tree()
+        return build_dynamic_tree(cand_ids, cand_probs, k=k, parent_indices=cand_parents)
+
+
+class HybridDFlashSAMDrafter:
+    """Fuses SuffixAutomatonDrafter (LOOK) with neural block-draft probabilities."""
+
+    def __init__(
+        self,
+        sam: Optional[SuffixAutomatonDrafter] = None,
+        blend_weight: float = 0.65,
+    ) -> None:
+        if not (0.0 <= blend_weight <= 1.0):
+            raise ValueError(f"blend_weight must be in [0, 1], got {blend_weight}")
+        self.sam = sam if sam is not None else SuffixAutomatonDrafter()
+        self.blend_weight = float(blend_weight)
+
+    def draft_hybrid_tree(
+        self,
+        context_tokens: Sequence[int] | np.ndarray,
+        neural_cand_ids: np.ndarray,
+        neural_cand_probs: np.ndarray,
+        k: int = 16,
+    ) -> DraftTree:
+        """Fuse SAM LOOK continuations and neural draft candidates into one DraftTree.
+
+        ``neural_cand_ids`` and ``neural_cand_probs`` have shape ``[depth, B]``.
+        At each depth step, boosts or injects SAM LOOK matches according to
+        ``blend_weight`` while preserving a strictly connected monotone tree.
+        """
+        ids_2d = np.asarray(neural_cand_ids, dtype=np.int64)
+        probs_2d = np.asarray(neural_cand_probs, dtype=np.float64)
+        if ids_2d.ndim != 2 or probs_2d.shape != ids_2d.shape:
+            raise ValueError(
+                f"Expected matching 2D [depth, B] arrays, got {ids_2d.shape} and {probs_2d.shape}"
+            )
+        depth, width = ids_2d.shape
+        if k <= 0 or depth == 0 or width == 0:
+            return _empty_draft_tree()
+
+        w_sam = self.blend_weight
+        w_nn = 1.0 - w_sam
+        root_tok = int(context_tokens[-1]) if len(context_tokens) > 0 else 0
+        sam_tree = self.sam.draft_tree(context_tokens, k=k, max_depth=depth)
+
+        # Build combined flat candidate pool rooted at index 0.
+        cand_ids: List[int] = [root_tok]
+        cand_probs: List[float] = [1.0]
+        cand_parents: List[int] = [-1]
+
+        # Track SAM chain/branch nodes scaled by w_sam (only when match exists).
+        has_sam = sam_tree.token_ids.size > 1
+        if has_sam:
+            sam_map: Dict[int, int] = {0: 0}
+            for s_idx in range(1, int(sam_tree.token_ids.size)):
+                s_par = int(sam_tree.parents[s_idx])
+                if s_par not in sam_map:
+                    continue
+                new_idx = len(cand_ids)
+                cand_ids.append(int(sam_tree.token_ids[s_idx]))
+                p_raw = float(sam_tree.draft_probs[s_idx])
+                # Root children get blended weight; deeper SAM continuations stay strong.
+                cand_probs.append(p_raw * w_sam if s_par == 0 else p_raw)
+                cand_parents.append(sam_map[s_par])
+                sam_map[s_idx] = new_idx
+
+        # Add neural best-branch spine scaled by w_nn (merging duplicate tokens at root).
+        cur_parent = 0
+        for d in range(depth):
+            row_ids = ids_2d[d]
+            row_p = np.maximum(0.0, probs_2d[d])
+            s_p = float(np.sum(row_p))
+            if s_p > 0.0:
+                row_p = row_p / s_p
+            best_next_parent = cur_parent
+            best_next_prob = -1.0
+            for b in range(width):
+                tok = int(row_ids[b])
+                prob = float(row_p[b])
+                if prob <= 0.0:
+                    continue
+                adj_p = prob * w_nn if (d == 0 and has_sam) else prob
+                # Merge if identical child already exists under cur_parent.
+                merged = False
+                for ex_idx in range(1, len(cand_ids)):
+                    if cand_parents[ex_idx] == cur_parent and cand_ids[ex_idx] == tok:
+                        cand_probs[ex_idx] = min(1.0, cand_probs[ex_idx] + adj_p)
+                        if cand_probs[ex_idx] > best_next_prob:
+                            best_next_prob = cand_probs[ex_idx]
+                            best_next_parent = ex_idx
+                        merged = True
+                        break
+                if not merged:
+                    new_idx = len(cand_ids)
+                    cand_ids.append(tok)
+                    cand_probs.append(adj_p)
+                    cand_parents.append(cur_parent)
+                    if adj_p > best_next_prob:
+                        best_next_prob = adj_p
+                        best_next_parent = new_idx
+            cur_parent = best_next_parent
+
+        return build_dynamic_tree(cand_ids, cand_probs, k=k, parent_indices=cand_parents)
+

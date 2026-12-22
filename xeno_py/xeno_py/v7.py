@@ -88,7 +88,7 @@ def _addr(buf):
 
 def _compress(w, fn):
     import numpy as np
-    w = np.ascontiguousarray(w, dtype=np.uint16)
+    w = np.ascontiguousarray(w, dtype=np.uint16).ravel()
     n = w.size
     if n % BLK: w = np.pad(w, (0, BLK - n % BLK)); n = w.size
     nblk = n // BLK
