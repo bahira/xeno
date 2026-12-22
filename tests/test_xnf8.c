@@ -190,6 +190,223 @@ static int test_container_roundtrip(void) {
     return 0;
 }
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a;
+    uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int write_synth_bin(const char *path, uint64_t layer, uint64_t lo, uint64_t hi, uint64_t full_total, const uint8_t *raw) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 1;
+    uint8_t hdr[4096];
+    memset(hdr, 0, sizeof(hdr));
+    wr_le64(hdr + 0,  0x31344E4531565344ULL);
+    wr_le64(hdr + 8,  layer);
+    wr_le64(hdr + 16, lo);
+    wr_le64(hdr + 24, hi);
+    wr_le64(hdr + 32, full_total);
+    wr_le64(hdr + 40, XNF8_ROW_BYTES);
+    size_t n_bytes = (size_t)(hi - lo) * XNF8_ROW_BYTES;
+    int bad = (fwrite(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) || (fwrite(raw, 1, n_bytes, fp) != n_bytes);
+    fclose(fp);
+    return bad;
+}
+
+static int test_scatter_rows_mt(void) {
+    const uint32_t nrows = 2000; /* 2000 % 64 = 16 partial tail */
+    const uint64_t lo = 10000, hi = lo + nrows, full_total = 25000;
+    const uint32_t gr = 64;
+    const char *bin_path = "/tmp/test_xnf8_scatter_in.bin";
+    const char *xnf8_path = "/tmp/test_xnf8_scatter_out.xnf8";
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)nrows * XNF8_ROW_BYTES);
+    if (!raw) return 1;
+    fill_engram_like(raw, nrows);
+    if (write_synth_bin(bin_path, 1, lo, hi, full_total, raw) != 0) { free(raw); return 1; }
+
+    uint64_t rb = 0, xb = 0;
+    if (xnf8_pack_engram_bin(bin_path, xnf8_path, gr, 4, 0, &rb, &xb) != XNF8_OK) {
+        fprintf(stderr, "FAIL [scatter_mt]: pack\n");
+        free(raw); return 1;
+    }
+
+    xnf8_file_t xf;
+    if (xnf8_open(xnf8_path, &xf) != XNF8_OK) {
+        fprintf(stderr, "FAIL [scatter_mt]: open\n");
+        free(raw); return 1;
+    }
+
+    /* Build a 4-extent I/O buffer with sentinel gaps between extents. */
+    const size_t n_exts = 4;
+    xnf8_io_extent_t exts[4];
+    size_t g_per_ext = ((size_t)xf.hdr.num_groups + n_exts - 1u) / n_exts;
+    size_t total_io = 0;
+    for (size_t e = 0; e < n_exts; ++e) {
+        size_t g0 = e * g_per_ext;
+        size_t g1 = g0 + g_per_ext;
+        if (g1 > (size_t)xf.hdr.num_groups) g1 = (size_t)xf.hdr.num_groups;
+        uint64_t off = xf.hdr.data_off + (uint64_t)xf.sector_off[g0] * XNF8_SECTOR_ALIGN;
+        uint64_t len = (uint64_t)(xf.sector_off[g1] - xf.sector_off[g0]) * XNF8_SECTOR_ALIGN;
+        exts[e].off = off;
+        exts[e].len = len;
+        exts[e].at = total_io;
+        total_io += (size_t)len + 4096u;
+    }
+
+    uint8_t *io_buf = (uint8_t *)malloc(total_io);
+    FILE *fp = fopen(xnf8_path, "rb");
+    if (!io_buf || !fp) {
+        if (fp) fclose(fp);
+        free(io_buf); xnf8_close(&xf); free(raw); return 1;
+    }
+    memset(io_buf, 0xDD, total_io);
+    for (size_t e = 0; e < n_exts; ++e) {
+        if (fseek(fp, (long)exts[e].off, SEEK_SET) != 0 ||
+            fread(io_buf + exts[e].at, 1, (size_t)exts[e].len, fp) != (size_t)exts[e].len) {
+            fprintf(stderr, "FAIL [scatter_mt]: fill extent %zu\n", e);
+            fclose(fp); free(io_buf); xnf8_close(&xf); free(raw); return 1;
+        }
+    }
+    fclose(fp);
+
+    /* Empty batch no-op check */
+    if (xnf8_scatter_rows_mt(NULL, 0, NULL, 0, NULL, 0, lo, hi, gr, NULL, 0, NULL, 0) != XNF8_OK) {
+        fprintf(stderr, "FAIL [scatter_mt]: empty batch\n");
+        free(io_buf); xnf8_close(&xf); free(raw); return 1;
+    }
+    /* Out-of-bounds row check */
+    uint64_t bad_row = hi;
+    uint8_t bad_dst[XNF8_ROW_BYTES];
+    if (xnf8_scatter_rows_mt(io_buf, total_io, exts, n_exts, xf.sector_off, xf.hdr.data_off,
+                             lo, hi, gr, &bad_row, 1, bad_dst, 1) != XNF8_ERR_BOUNDS) {
+        fprintf(stderr, "FAIL [scatter_mt]: expected OOB error\n");
+        free(io_buf); xnf8_close(&xf); free(raw); return 1;
+    }
+
+    const size_t cases[4] = {1u, 17u, 512u, 4096u};
+    for (size_t ci = 0; ci < 4; ++ci) {
+        size_t n_rows = cases[ci];
+        uint64_t *rows = (uint64_t *)malloc(n_rows * sizeof(uint64_t));
+        uint8_t *dst_ref = (uint8_t *)malloc(n_rows * XNF8_ROW_BYTES);
+        uint8_t *dst_mt = (uint8_t *)malloc(n_rows * XNF8_ROW_BYTES);
+        if (!rows || !dst_ref || !dst_mt) {
+            free(rows); free(dst_ref); free(dst_mt);
+            free(io_buf); xnf8_close(&xf); free(raw); return 1;
+        }
+        for (size_t i = 0; i < n_rows; ++i) {
+            rows[i] = lo + (rng_u32() % nrows);
+        }
+        if (n_rows >= 4) {
+            rows[0] = lo;                 /* first row */
+            rows[1] = hi - 1u;            /* partial tail row */
+            rows[2] = lo + 63u;           /* group boundary */
+            rows[3] = lo + 64u;
+        }
+        qsort(rows, n_rows, sizeof(uint64_t), cmp_u64);
+        memset(dst_ref, 0x11, n_rows * XNF8_ROW_BYTES);
+        memset(dst_mt, 0x22, n_rows * XNF8_ROW_BYTES);
+
+        int rc_ref = xnf8_scatter_rows_mt(io_buf, total_io, exts, n_exts, xf.sector_off, xf.hdr.data_off,
+                                          lo, hi, gr, rows, n_rows, dst_ref, 1);
+        int rc_mt = xnf8_scatter_rows_mt(io_buf, total_io, exts, n_exts, xf.sector_off, xf.hdr.data_off,
+                                         lo, hi, gr, rows, n_rows, dst_mt, 16);
+        if (rc_ref != XNF8_OK || rc_mt != XNF8_OK ||
+            memcmp(dst_ref, dst_mt, n_rows * XNF8_ROW_BYTES) != 0) {
+            fprintf(stderr, "FAIL [scatter_mt]: n_rows=%zu rc_ref=%d rc_mt=%d mismatch\n", n_rows, rc_ref, rc_mt);
+            free(rows); free(dst_ref); free(dst_mt);
+            free(io_buf); xnf8_close(&xf); free(raw); return 1;
+        }
+        for (size_t i = 0; i < n_rows; ++i) {
+            size_t loc = (size_t)(rows[i] - lo);
+            if (memcmp(dst_mt + i * XNF8_ROW_BYTES, raw + loc * XNF8_ROW_BYTES, XNF8_ROW_BYTES) != 0) {
+                fprintf(stderr, "FAIL [scatter_mt]: n_rows=%zu slot=%zu raw mismatch\n", n_rows, i);
+                free(rows); free(dst_ref); free(dst_mt);
+                free(io_buf); xnf8_close(&xf); free(raw); return 1;
+            }
+        }
+        /* Re-run with num_threads=0 (auto) to verify persistent pool reuse */
+        memset(dst_mt, 0x33, n_rows * XNF8_ROW_BYTES);
+        int rc_auto = xnf8_scatter_rows_mt(io_buf, total_io, exts, n_exts, xf.sector_off, xf.hdr.data_off,
+                                           lo, hi, gr, rows, n_rows, dst_mt, 0);
+        if (rc_auto != XNF8_OK || memcmp(dst_ref, dst_mt, n_rows * XNF8_ROW_BYTES) != 0) {
+            fprintf(stderr, "FAIL [scatter_mt]: n_rows=%zu auto rc=%d mismatch\n", n_rows, rc_auto);
+            free(rows); free(dst_ref); free(dst_mt);
+            free(io_buf); xnf8_close(&xf); free(raw); return 1;
+        }
+        free(rows); free(dst_ref); free(dst_mt);
+    }
+
+    xnf8_close(&xf);
+    free(io_buf);
+    free(raw);
+    remove(bin_path);
+    remove(xnf8_path);
+    printf("PASS [scatter_rows_mt]: n_rows={1,17,512,4096}, 4 extents, 1T==16T==auto==raw (memcmp == 0)\n");
+    return 0;
+}
+
+static int test_merge_roundtrip(const char *label, uint32_t split, uint32_t total_rows, uint32_t gr) {
+    const char *b0 = "/tmp/test_xnf8_m_r0.bin";
+    const char *b1 = "/tmp/test_xnf8_m_r1.bin";
+    const char *x0 = "/tmp/test_xnf8_m_r0.xnf8";
+    const char *x1 = "/tmp/test_xnf8_m_r1.xnf8";
+    const char *xo = "/tmp/test_xnf8_m_out.xnf8";
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
+    uint8_t *got = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
+    if (!raw || !got) { free(raw); free(got); return 1; }
+    fill_engram_like(raw, total_rows);
+
+    if (write_synth_bin(b0, 14, 0, split, total_rows, raw) != 0 ||
+        write_synth_bin(b1, 14, split, total_rows, total_rows, raw + (size_t)split * XNF8_ROW_BYTES) != 0) {
+        free(raw); free(got); return 1;
+    }
+
+    uint64_t rb = 0, xb = 0;
+    if (xnf8_pack_engram_bin(b0, x0, gr, 2, 0, &rb, &xb) != XNF8_OK ||
+        xnf8_pack_engram_bin(b1, x1, gr, 2, 0, &rb, &xb) != XNF8_OK) {
+        fprintf(stderr, "FAIL [%s]: pack inputs\n", label);
+        free(raw); free(got); return 1;
+    }
+
+    uint64_t out_rows = 0, out_bytes = 0;
+    int rc = xnf8_merge_shards(x0, x1, xo, 4, 1, &out_rows, &out_bytes);
+    if (rc != XNF8_OK || out_rows != total_rows) {
+        fprintf(stderr, "FAIL [%s]: merge rc=%d out_rows=%llu\n", label, rc, (unsigned long long)out_rows);
+        free(raw); free(got); return 1;
+    }
+
+    xnf8_file_t xf;
+    if (xnf8_open(xo, &xf) != XNF8_OK) {
+        fprintf(stderr, "FAIL [%s]: open merged\n", label);
+        free(raw); free(got); return 1;
+    }
+    if (xf.hdr.lo != 0u || xf.hdr.hi != total_rows || xf.hdr.total_rows != total_rows ||
+        xf.hdr.group_rows != gr || xf.hdr.layer != 14u) {
+        fprintf(stderr, "FAIL [%s]: header mismatch\n", label);
+        xnf8_close(&xf); free(raw); free(got); return 1;
+    }
+    for (uint64_t g = 1; g <= xf.hdr.num_groups; ++g) {
+        if (xf.sector_off[g] <= xf.sector_off[g - 1]) {
+            fprintf(stderr, "FAIL [%s]: non-monotonic sector_off\n", label);
+            xnf8_close(&xf); free(raw); free(got); return 1;
+        }
+    }
+    rc = xnf8_read_rows(&xf, 0, total_rows, got);
+    xnf8_close(&xf);
+    if (rc != XNF8_OK || memcmp(raw, got, (size_t)total_rows * XNF8_ROW_BYTES) != 0) {
+        fprintf(stderr, "FAIL [%s]: full readback mismatch rc=%d\n", label, rc);
+        free(raw); free(got); return 1;
+    }
+
+    remove(b0); remove(b1); remove(x0); remove(x1); remove(xo);
+    free(raw); free(got);
+    printf("PASS [%s]: split=%u/%u (rem=%u) merged=%llu B bit-exact (memcmp == 0)\n",
+           label, split, total_rows, split % gr, (unsigned long long)out_bytes);
+    return 0;
+}
+
 int main(void) {
     int fail = 0;
 
@@ -224,6 +441,13 @@ int main(void) {
 
     /* 5. Full container file pack/verify/straddled read */
     fail |= test_container_roundtrip();
+
+    /* 6. Multi-thread persistent-pool batch row scatter */
+    fail |= test_scatter_rows_mt();
+
+    /* 7. Zero-download TP=2 -> TP=1 shard merge (odd split & aligned split) */
+    fail |= test_merge_roundtrip("merge_odd_split_140", 140u, 300u, 64u);
+    fail |= test_merge_roundtrip("merge_aligned_split_128", 128u, 300u, 64u);
 
     if (fail) {
         fprintf(stderr, "XNF8 TESTS FAILED\n");
