@@ -6,6 +6,14 @@ from .vectordb import VectorDB
 from .xpv4 import XPv4Index, XPv4Mmap
 from .vocab_horizon import VocabHorizon, XenoVHStats
 from .exact_kv import orthogonal_rotate, XPv4PrivateIndex, XenoExactKVHead
+from .pack_store import (
+    SealedPackManifest,
+    PackVerificationError,
+    UnvalidatedPackError,
+    deduplicate_shared_shards,
+    PackProcessGuard,
+    evaluate_smoke_gate,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -41,6 +49,12 @@ __all__ = [
     "orthogonal_rotate",
     "XPv4PrivateIndex",
     "XenoExactKVHead",
+    "SealedPackManifest",
+    "PackVerificationError",
+    "UnvalidatedPackError",
+    "deduplicate_shared_shards",
+    "PackProcessGuard",
+    "evaluate_smoke_gate",
     "lib",
     "native",
     "XenoInfLinear",

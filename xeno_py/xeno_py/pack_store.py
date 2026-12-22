@@ -1,0 +1,397 @@
+"""Content-addressed shard deduplication, sealed pack verification, PID guard, and smoke gate.
+
+Stdlib-only module (no NumPy/PyTorch/network dependencies).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import errno
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+__all__ = [
+    "DEFAULT_EXCLUDED_FILES",
+    "DEFAULT_LEAKED_MARKERS",
+    "PackVerificationError",
+    "UnvalidatedPackError",
+    "SealedPackManifest",
+    "deduplicate_shared_shards",
+    "PackProcessGuard",
+    "SmokeCheckResult",
+    "evaluate_smoke_gate",
+]
+
+DEFAULT_EXCLUDED_FILES: frozenset[str] = frozenset({"README.md", ".gitattributes"})
+
+DEFAULT_LEAKED_MARKERS: Tuple[str, ...] = (
+    "<｜begin▁of▁sentence｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜DSML｜>",
+    "<think>",
+    "</think>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|eos|>",
+)
+
+
+class PackVerificationError(ValueError):
+    """Raised when a pack manifest or payload fails integrity verification."""
+
+
+class UnvalidatedPackError(PackVerificationError):
+    """Raised when loading an unsealed pack without explicit opt-in."""
+
+
+def _sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _validate_rel_posix(rel: str) -> str:
+    norm = rel.replace("\\", "/")
+    if not norm or norm.startswith("/"):
+        raise PackVerificationError(f"Unsafe absolute or empty pack path: {rel!r}")
+    pure = PurePosixPath(norm)
+    if any(part in ("..", "") for part in pure.parts):
+        raise PackVerificationError(f"Unsafe traversal path in pack manifest: {rel!r}")
+    return pure.as_posix()
+
+
+def _safe_join(root: Path, rel_posix: str) -> Path:
+    root_res = root.resolve()
+    cand = (root_res / rel_posix).resolve()
+    try:
+        cand.relative_to(root_res)
+    except ValueError as exc:
+        raise PackVerificationError(
+            f"Path {rel_posix!r} escapes pack directory {str(root_res)!r}"
+        ) from exc
+    return cand
+
+
+@dataclass
+class SealedPackManifest:
+    """Immutable SHA-256 manifest for model/Engram packs with seal gating."""
+
+    pack_id: str
+    revision: str = ""
+    sealed: bool = False
+    files: Dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_directory(
+        cls,
+        pack_dir: str | Path,
+        *,
+        pack_id: str,
+        revision: str = "",
+        sealed: bool = True,
+        exclude: Iterable[str] = DEFAULT_EXCLUDED_FILES,
+    ) -> "SealedPackManifest":
+        root = Path(pack_dir)
+        excl: Set[str] = {str(x) for x in exclude}
+        files: Dict[str, str] = {}
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if "/.cache/" in f"/{rel}" or p.name in excl or rel in excl:
+                continue
+            files[_validate_rel_posix(rel)] = _sha256_file(p)
+        return cls(pack_id=pack_id, revision=revision, sealed=sealed, files=files)
+
+    def to_sha256sums(self, prefix: str = "") -> str:
+        pre = f"{_validate_rel_posix(prefix)}/" if prefix else ""
+        lines = []
+        for rel in sorted(self.files):
+            clean = _validate_rel_posix(rel)
+            lines.append(f"{self.files[clean].lower()}  {pre}{clean}")
+        return ("\n".join(lines) + "\n") if lines else ""
+
+    @classmethod
+    def from_sha256sums(
+        cls,
+        text: str,
+        *,
+        pack_id: str,
+        revision: str = "",
+        sealed: bool = False,
+        strip_prefix: str = "",
+    ) -> "SealedPackManifest":
+        pre = f"{_validate_rel_posix(strip_prefix)}/" if strip_prefix else ""
+        files: Dict[str, str] = {}
+        for lineno, raw in enumerate(text.splitlines(), start=1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "  " in line:
+                digest, rel = line.split("  ", 1)
+            else:
+                parts = line.split(None, 1)
+                if len(parts) != 2:
+                    raise PackVerificationError(f"Malformed SHA256SUMS line {lineno}: {raw!r}")
+                digest, rel = parts
+            digest = digest.strip().lower()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise PackVerificationError(f"Invalid SHA-256 digest on line {lineno}: {digest!r}")
+            rel = rel.replace("\\", "/")
+            if "/.cache/" in f"/{rel}":
+                continue
+            if pre:
+                if not rel.startswith(pre):
+                    continue
+                rel = rel[len(pre):]
+            clean = _validate_rel_posix(rel)
+            files[clean] = digest
+        return cls(pack_id=pack_id, revision=revision, sealed=sealed, files=files)
+
+    def verify_pack(
+        self,
+        pack_dir: str | Path,
+        *,
+        allow_unvalidated_pack: bool = False,
+    ) -> Dict[str, Any]:
+        if not self.sealed and not allow_unvalidated_pack:
+            raise UnvalidatedPackError(
+                f"Pack {self.pack_id!r} is unsealed; pass allow_unvalidated_pack=True to override"
+            )
+        root = Path(pack_dir)
+        missing: List[str] = []
+        mismatched: List[str] = []
+        checked = 0
+        total_bytes = 0
+        for rel in sorted(self.files):
+            want = self.files[rel].lower()
+            path = _safe_join(root, _validate_rel_posix(rel))
+            if not path.is_file():
+                missing.append(rel)
+                continue
+            have = _sha256_file(path)
+            checked += 1
+            total_bytes += path.stat().st_size
+            if have != want:
+                mismatched.append(f"{rel} (want={want[:12]} have={have[:12]})")
+        if missing or mismatched:
+            details: List[str] = []
+            if missing:
+                details.append(f"missing={missing}")
+            if mismatched:
+                details.append(f"mismatched={mismatched}")
+            raise PackVerificationError(
+                f"Pack {self.pack_id!r} verification failed: " + "; ".join(details)
+            )
+        return {
+            "pack_id": self.pack_id,
+            "revision": self.revision,
+            "sealed": self.sealed,
+            "files_verified": checked,
+            "total_bytes": total_bytes,
+        }
+
+
+def deduplicate_shared_shards(
+    target_dir: str | Path,
+    sibling_dirs: Sequence[str | Path],
+    manifest: SealedPackManifest,
+    *,
+    dry_run: bool = False,
+    relink_existing: bool = True,
+) -> Dict[str, Any]:
+    """Hardlink SHA-256-identical shards from sibling pack directories into ``target_dir``."""
+    target_root = Path(target_dir)
+    sib_roots = [Path(s) for s in sibling_dirs]
+    linked: List[str] = []
+    skipped_cross_device: List[str] = []
+    bytes_saved = 0
+
+    for rel, want_raw in sorted(manifest.files.items()):
+        clean = _validate_rel_posix(rel)
+        want = want_raw.lower()
+        dst = _safe_join(target_root, clean) if target_root.exists() else (target_root / clean)
+        dst_exists = dst.is_file()
+        if dst_exists and not relink_existing:
+            continue
+
+        dst_stat = dst.stat() if dst_exists else None
+        dst_sha_cache: Optional[str] = None
+
+        matched_src: Optional[Path] = None
+        matched_stat: Optional[os.stat_result] = None
+        for sib in sib_roots:
+            if sib.resolve() == target_root.resolve():
+                continue
+            cand = sib / clean
+            if not cand.is_file():
+                cand = sib / PurePosixPath(clean).name
+            if not cand.is_file():
+                continue
+            cstat = cand.stat()
+            if dst_stat is not None and (cstat.st_dev == dst_stat.st_dev and cstat.st_ino == dst_stat.st_ino):
+                matched_src = None
+                break
+            if dst_stat is not None and cstat.st_size != dst_stat.st_size:
+                continue
+            if _sha256_file(cand) != want:
+                continue
+            matched_src = cand
+            matched_stat = cstat
+            break
+
+        if matched_src is None or matched_stat is None:
+            continue
+
+        if dst_exists:
+            if dst_sha_cache is None:
+                dst_sha_cache = _sha256_file(dst)
+            if dst_sha_cache != want:
+                continue
+
+        if dry_run:
+            linked.append(clean)
+            bytes_saved += int(matched_stat.st_size)
+            continue
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if dst_exists:
+                tmp = dst.with_name(f".{dst.name}.xeno_link_{os.getpid()}")
+                if tmp.exists():
+                    tmp.unlink()
+                os.link(matched_src, tmp)
+                os.replace(tmp, dst)
+            else:
+                os.link(matched_src, dst)
+            linked.append(clean)
+            bytes_saved += int(matched_stat.st_size)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                skipped_cross_device.append(clean)
+            else:
+                raise
+
+    return {
+        "linked": linked,
+        "bytes_saved": bytes_saved,
+        "skipped_cross_device": skipped_cross_device,
+        "dry_run": bool(dry_run),
+    }
+
+
+class PackProcessGuard:
+    """PID/cmdline ownership guard preventing accidental signals to unrelated processes."""
+
+    def __init__(self, run_dir: str | Path) -> None:
+        self.run_dir = Path(run_dir)
+        self.pid_file = self.run_dir / "server.pid"
+        self.model_file = self.run_dir / "served_model"
+        self.model_dir_file = self.run_dir / "served_model_dir"
+
+    def record_process(self, pid: int, model_id: str, model_dir: str | Path) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.pid_file.write_text(f"{int(pid)}\n", encoding="utf-8")
+        self.model_file.write_text(f"{model_id}\n", encoding="utf-8")
+        self.model_dir_file.write_text(f"{str(Path(model_dir))}\n", encoding="utf-8")
+
+    def read_pid(self) -> Optional[int]:
+        if not self.pid_file.is_file():
+            return None
+        txt = self.pid_file.read_text(encoding="utf-8").strip()
+        return int(txt) if txt.isdigit() else None
+
+    def verify_owner(
+        self,
+        cmdline_provider: Optional[Callable[[int], Optional[str]]] = None,
+    ) -> Tuple[bool, str]:
+        pid = self.read_pid()
+        if pid is None:
+            return False, "missing or invalid server.pid"
+        if not self.model_dir_file.is_file():
+            return False, "missing served_model_dir"
+        expected_dir = self.model_dir_file.read_text(encoding="utf-8").strip()
+        if not expected_dir:
+            return False, "empty served_model_dir"
+
+        if cmdline_provider is not None:
+            cmdline = cmdline_provider(pid)
+        else:
+            proc_cmd = Path(f"/proc/{pid}/cmdline")
+            if not proc_cmd.exists():
+                return False, f"pid {pid} is not running"
+            try:
+                raw = proc_cmd.read_bytes()
+            except OSError:
+                return False, f"pid {pid} cmdline unreadable"
+            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+
+        if cmdline is None or not cmdline:
+            return False, f"pid {pid} is not running"
+        if expected_dir not in cmdline:
+            return False, f"pid {pid} cmdline does not match expected model dir {expected_dir!r}"
+        return True, f"pid {pid} verified for {expected_dir}"
+
+
+@dataclass(frozen=True)
+class SmokeCheckResult:
+    passed: bool
+    failures: Tuple[str, ...]
+    accepted_per_round: Optional[float]
+    tokens_per_round: Optional[float]
+
+
+def evaluate_smoke_gate(
+    *,
+    content: str,
+    reasoning: str = "",
+    leaked_markers: Optional[Sequence[str]] = None,
+    require_reasoning_split: bool = False,
+    spec_accepted: Optional[float] = None,
+    spec_rounds: Optional[float] = None,
+    min_accepted_per_round: float = 1.0,
+) -> SmokeCheckResult:
+    """Evaluate serving smoke checks and report all failures exhaustively."""
+    markers = DEFAULT_LEAKED_MARKERS if leaked_markers is None else tuple(leaked_markers)
+    failures: List[str] = []
+
+    leaked = [m for m in markers if m in content or m in reasoning]
+    if leaked:
+        failures.append(f"leaked control markers: {leaked}")
+
+    if require_reasoning_split:
+        if not reasoning.strip():
+            failures.append("reasoning channel is empty")
+        if not content.strip():
+            failures.append("content channel is empty")
+
+    acc_per_round: Optional[float] = None
+    tok_per_round: Optional[float] = None
+    if spec_accepted is not None or spec_rounds is not None:
+        rounds_f = float(spec_rounds or 0.0)
+        acc_f = float(spec_accepted or 0.0)
+        if rounds_f <= 0.0:
+            failures.append("speculative rounds counter is <= 0")
+        else:
+            acc_per_round = acc_f / rounds_f
+            tok_per_round = 1.0 + acc_per_round
+            if acc_per_round <= float(min_accepted_per_round):
+                failures.append(
+                    f"accepted_per_round {acc_per_round:.2f} <= {float(min_accepted_per_round):.2f}"
+                )
+
+    return SmokeCheckResult(
+        passed=(len(failures) == 0),
+        failures=tuple(failures),
+        accepted_per_round=acc_per_round,
+        tokens_per_round=tok_per_round,
+    )

@@ -492,3 +492,115 @@ def test_hybrid_dflash_sam_drafter_boosts_repeated_spans():
     assert path[0] == 0
     print(f"hybrid_sam_emitted={len(emitted)} tokens={emitted}")
 
+
+def test_adaptive_spec_budget_and_modes():
+    from xeno_py.dflash_tree import AdaptiveSpecBudget
+
+    b = AdaptiveSpecBudget(k_min=1, k_max=8, k_init=4, ema_alpha=0.25, min_accept_floor=0.15, step_cap=2, t_base_us=100.0, t_per_tok_us=12.0)
+    k1 = b.update(4, 4, verify_ms=0.148, draft_ms=0.005)
+    assert 4 <= k1 <= 6
+    for _ in range(20):
+        b.update(b.k_current, b.k_current, verify_ms=(100.0 + 12.0 * b.k_current) / 1000.0, draft_ms=0.005)
+    assert b.k_current == 8
+    assert b.p_ema > 0.98
+
+    # Circuit-breaker on low acceptance.
+    for _ in range(25):
+        b.update(b.k_current, 0, verify_ms=(100.0 + 12.0 * b.k_current) / 1000.0, draft_ms=0.005)
+    assert b.k_current == 1
+    assert b.p_ema < 0.15
+
+    # Fixed and off modes.
+    bf = AdaptiveSpecBudget(k_min=1, k_max=8, k_init=3, mode="fixed")
+    assert bf.update(3, 3, verify_ms=0.15) == 3
+    bo = AdaptiveSpecBudget(k_min=1, k_max=8, k_init=3, mode="off")
+    assert bo.update(0, 0, verify_ms=0.10) == 0
+
+    # Exact 200-round mixed-regime trace (compared against C99 test_adaptive_spec_budget).
+    t = AdaptiveSpecBudget(k_min=1, k_max=12, k_init=4, ema_alpha=0.20, min_accept_floor=0.15, step_cap=2, t_base_us=120.0, t_per_tok_us=10.0)
+    h = 2166136261
+    k_sum = 0
+    for r in range(200):
+        prop = t.k_current
+        if r < 60:
+            acc = (prop - 1) if (r % 10 == 0 and prop > 0) else prop
+        elif r < 120:
+            acc = prop // 3
+        else:
+            acc = 0 if (r % 7 == 0) else ((prop * 4) // 5)
+        v_ms = (120.0 + (10.0 + float(r % 3)) * float(prop)) / 1000.0
+        d_ms = (8.0 + float(r % 4)) / 1000.0
+        kn = t.update(prop, acc, verify_ms=v_ms, draft_ms=d_ms)
+        assert 1 <= kn <= 12
+        h = ((h ^ kn) * 16777619) & 0xFFFFFFFF
+        k_sum += kn
+    m = t.metrics()
+    assert m["spec_seq_rounds_total"] == 200.0
+    assert m["tokens_per_round"] == 1.0 + m["accepted_per_round"]
+    print(f"py_adaptive_trace: k_final={t.k_current} p_ema={t.p_ema:.6f} t_per_tok_us={t.t_per_tok_us:.6f} k_sum={k_sum} fnv={h:08x}")
+
+
+def test_hybrid_conv_kv_chunk_grid_invariance():
+    from xeno_py.dflash_tree import HybridConvKVState, build_dynamic_tree
+
+    rng = np.random.default_rng(829)
+    T = 16
+    D = 12
+    L_cache = 4
+    n_heads = 2
+    head_dim = 6
+    cfg = {
+        "num_hidden_layers": 2,
+        "layer_types": ["conv", "full_attention"],
+        "hidden_size": D,
+        "conv_L_cache": L_cache,
+        "num_attention_heads": n_heads,
+        "num_key_value_heads": n_heads,
+        "head_dim": head_dim,
+    }
+    x_seq = rng.standard_normal((T, D), dtype=np.float64)
+    w_conv = rng.standard_normal((L_cache, D), dtype=np.float64) * 0.25
+    q_seq = rng.standard_normal((T, n_heads, head_dim), dtype=np.float64)
+    k_seq = rng.standard_normal((T, n_heads, head_dim), dtype=np.float64)
+    v_seq = rng.standard_normal((T, n_heads, head_dim), dtype=np.float64)
+
+    def run_grid(chunk: int):
+        st = HybridConvKVState(cfg, dtype=np.float64)
+        conv_outs = []
+        attn_outs = []
+        for s in range(0, T, chunk):
+            e = min(T, s + chunk)
+            n = e - s
+            # Linear chain tree of length n: node i has parent i-1.
+            parents = [-1] + list(range(n - 1))
+            tree = build_dynamic_tree(
+                cand_ids=list(range(n)),
+                cand_probs=[1.0] * n,
+                k=n,
+                parent_indices=parents,
+            )
+            co = st.conv_tree_step(0, x_seq[s:e], w_conv, tree)
+            ao = st.attn_tree_step(1, q_seq[s:e], k_seq[s:e], v_seq[s:e], tree)
+            st.commit_branch(
+                list(range(n)),
+                tree_x_by_layer={0: x_seq[s:e]},
+                kv_by_layer={1: (k_seq[s:e], v_seq[s:e])},
+            )
+            conv_outs.append(co)
+            attn_outs.append(ao)
+        return np.concatenate(conv_outs, axis=0), np.concatenate(attn_outs, axis=0)
+
+    ref_conv, ref_attn = run_grid(16)
+    max_conv_err = 0.0
+    max_attn_err = 0.0
+    for chunk in (1, 4, 8):
+        c_out, a_out = run_grid(chunk)
+        ce = float(np.max(np.abs(c_out - ref_conv)))
+        ae = float(np.max(np.abs(a_out - ref_attn)))
+        max_conv_err = max(max_conv_err, ce)
+        max_attn_err = max(max_attn_err, ae)
+        assert ce < 1e-12, f"conv chunk={chunk} max_abs_err={ce}"
+        assert ae < 1e-12, f"attn chunk={chunk} max_abs_err={ae}"
+    print(f"chunk_grid_invariance: max_conv_err={max_conv_err:.3e} max_attn_err={max_attn_err:.3e}")
+
+

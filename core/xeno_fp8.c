@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -922,26 +925,127 @@ int xnf8_pack_engram_bin(
     return rc;
 }
 
-/* ---- Random-access reader ---- */
+/* ---- Random-access reader (buffered, O_DIRECT / F_NOCACHE, DONTNEED) ---- */
 
-int xnf8_open(const char *path, xnf8_file_t *xf) {
+static int pread_aligned_direct(int fd, uint64_t file_size, uint64_t off, size_t need_len, uint8_t *dst) {
+    if (need_len == 0u) return XNF8_OK;
+    if (!dst || off > file_size || need_len > file_size - off) return XNF8_ERR_BOUNDS;
+
+    uint64_t a_off = off & ~4095ULL;
+    size_t lead = (size_t)(off - a_off);
+    uint64_t a_end = align_up_u64(off + (uint64_t)need_len, 4096u);
+    size_t a_len = (size_t)(a_end - a_off);
+
+    void *abuf = NULL;
+    if (posix_memalign(&abuf, 4096u, a_len) != 0 || !abuf) {
+        return XNF8_ERR_NOMEM;
+    }
+
+    uint8_t *p = (uint8_t *)abuf;
+    size_t done = 0u;
+    size_t need_end = lead + need_len;
+    while (done < a_len) {
+        ssize_t n = pread(fd, p + done, a_len - done, (off_t)(a_off + (uint64_t)done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(abuf);
+            return XNF8_ERR_IO;
+        }
+        if (n == 0) {
+            /* Clean short read at EOF is allowed as long as requested bytes were read. */
+            if (done >= need_end) break;
+            free(abuf);
+            return XNF8_ERR_IO;
+        }
+        done += (size_t)n;
+    }
+    if (done < need_end) {
+        free(abuf);
+        return XNF8_ERR_IO;
+    }
+    memcpy(dst, p + lead, need_len);
+    free(abuf);
+    return XNF8_OK;
+}
+
+int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
     if (!path || !xf) return XNF8_ERR_ARG;
     memset(xf, 0, sizeof(*xf));
     xf->fd = -1;
 
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return XNF8_ERR_IO;
+    int want_direct = (open_flags & (XNF8_OPEN_DIRECT | XNF8_OPEN_DIRECT_STRICT)) != 0u;
+    int strict_direct = (open_flags & XNF8_OPEN_DIRECT_STRICT) != 0u;
+    int fd = -1;
+    int is_direct = 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < XNF8_HEADER_BYTES) {
-        close(fd);
-        return XNF8_ERR_FMT;
+    uint8_t hbuf[XNF8_HEADER_BYTES];
+    int hdr_read = 0;
+
+    if (want_direct) {
+#if defined(__linux__) && defined(O_DIRECT)
+        fd = open(path, O_RDONLY | O_DIRECT);
+        if (fd >= 0) {
+            if (fstat(fd, &st) == 0 && (uint64_t)st.st_size >= XNF8_HEADER_BYTES &&
+                pread_aligned_direct(fd, (uint64_t)st.st_size, 0u, sizeof(hbuf), hbuf) == XNF8_OK) {
+                is_direct = 1;
+                hdr_read = 1;
+            } else {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (!is_direct && strict_direct) {
+            return XNF8_ERR_IO;
+        }
+#elif defined(__APPLE__) && defined(F_NOCACHE)
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            if (fcntl(fd, F_NOCACHE, 1) == 0) {
+                is_direct = 1;
+            } else if (strict_direct) {
+                close(fd);
+                return XNF8_ERR_IO;
+            }
+        } else if (strict_direct) {
+            return XNF8_ERR_IO;
+        }
+#else
+        if (strict_direct) {
+            return XNF8_ERR_IO;
+        }
+#endif
     }
 
-    uint8_t hbuf[XNF8_HEADER_BYTES];
-    if (pread_all(fd, hbuf, sizeof(hbuf), 0) != XNF8_OK) {
-        close(fd);
-        return XNF8_ERR_IO;
+    if (fd < 0) {
+        fd = open(path, O_RDONLY);
+        if (fd < 0) return XNF8_ERR_IO;
+        is_direct = 0;
     }
+
+    if (!hdr_read) {
+        if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < XNF8_HEADER_BYTES) {
+            close(fd);
+            return XNF8_ERR_FMT;
+        }
+        if (is_direct) {
+            if (pread_aligned_direct(fd, (uint64_t)st.st_size, 0u, sizeof(hbuf), hbuf) != XNF8_OK) {
+                close(fd);
+                return XNF8_ERR_IO;
+            }
+        } else {
+            if (pread_all(fd, hbuf, sizeof(hbuf), 0u) != XNF8_OK) {
+                close(fd);
+                return XNF8_ERR_IO;
+            }
+        }
+    }
+
+    if (!is_direct) {
+#ifdef POSIX_FADV_RANDOM
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+    }
+
     xnf8_header_t h;
     int rc = xnf8_parse_header(hbuf, (uint64_t)st.st_size, &h);
     if (rc != XNF8_OK) {
@@ -961,7 +1065,11 @@ int xnf8_open(const char *path, xnf8_file_t *xf) {
         close(fd);
         return XNF8_ERR_NOMEM;
     }
-    rc = pread_all(fd, raw_idx, idx_count * 4u, h.index_off);
+    if (is_direct) {
+        rc = pread_aligned_direct(fd, (uint64_t)st.st_size, h.index_off, idx_count * 4u, raw_idx);
+    } else {
+        rc = pread_all(fd, raw_idx, idx_count * 4u, h.index_off);
+    }
     if (rc != XNF8_OK) {
         free(raw_idx);
         free(idx);
@@ -975,7 +1083,13 @@ int xnf8_open(const char *path, xnf8_file_t *xf) {
     xf->hdr = h;
     xf->sector_off = idx;
     xf->file_size = (uint64_t)st.st_size;
+    xf->open_flags = open_flags;
+    xf->is_direct = is_direct;
     return XNF8_OK;
+}
+
+int xnf8_open(const char *path, xnf8_file_t *xf) {
+    return xnf8_open_ex(path, XNF8_OPEN_BUFFERED, xf);
 }
 
 void xnf8_close(xnf8_file_t *xf) {
@@ -984,6 +1098,8 @@ void xnf8_close(xnf8_file_t *xf) {
     free(xf->sector_off);
     xf->fd = -1;
     xf->sector_off = NULL;
+    xf->open_flags = 0u;
+    xf->is_direct = 0;
 }
 
 int xnf8_read_group(const xnf8_file_t *xf, uint64_t group_idx, uint8_t *dst_rows, size_t dst_cap) {
@@ -1004,12 +1120,67 @@ int xnf8_read_group(const xnf8_file_t *xf, uint64_t group_idx, uint8_t *dst_rows
     uint8_t stack_buf[XNF8_DEFAULT_GROUP * XNF8_ROW_BYTES + 1024];
     uint8_t *pkt = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)len);
     if (!pkt) return XNF8_ERR_NOMEM;
-    int rc = pread_all(xf->fd, pkt, (size_t)len, off);
+    int rc;
+    if (xf->is_direct) {
+        rc = pread_aligned_direct(xf->fd, xf->file_size, off, (size_t)len, pkt);
+    } else {
+        rc = pread_all(xf->fd, pkt, (size_t)len, off);
+        if (rc == XNF8_OK && (xf->open_flags & XNF8_OPEN_DONTNEED) != 0u) {
+#ifdef POSIX_FADV_DONTNEED
+            (void)posix_fadvise(xf->fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+#endif
+        }
+    }
     if (rc == XNF8_OK) {
         rc = xnf8_decompress_group(pkt, (size_t)len, rows, dst_rows, dst_cap);
     }
     if (pkt != stack_buf) free(pkt);
     return rc;
+}
+
+int xnf8_read_groups_batch(
+    const xnf8_file_t *xf,
+    const uint64_t *group_ids,
+    size_t count,
+    uint8_t *dst_rows_buf,
+    size_t group_stride,
+    size_t *out_unique_reads
+) {
+    if (out_unique_reads) *out_unique_reads = 0u;
+    if (!xf || xf->fd < 0) return XNF8_ERR_ARG;
+    if (count == 0u) return XNF8_OK;
+    if (!group_ids || !dst_rows_buf) return XNF8_ERR_ARG;
+    size_t min_stride = (size_t)xf->hdr.group_rows * XNF8_ROW_BYTES;
+    if (group_stride < min_stride) return XNF8_ERR_BOUNDS;
+
+    uint64_t nrows = xf->hdr.hi - xf->hdr.lo;
+    size_t unique_reads = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        uint64_t gid = group_ids[i];
+        if (gid >= xf->hdr.num_groups) return XNF8_ERR_ARG;
+
+        uint64_t row0 = gid * xf->hdr.group_rows;
+        uint32_t rows = (uint32_t)((nrows - row0 < xf->hdr.group_rows) ? (nrows - row0) : xf->hdr.group_rows);
+        size_t row_bytes = (size_t)rows * XNF8_ROW_BYTES;
+        uint8_t *dst = dst_rows_buf + i * group_stride;
+
+        int dup_found = 0;
+        for (size_t j = 0u; j < i; ++j) {
+            if (group_ids[j] == gid) {
+                memcpy(dst, dst_rows_buf + j * group_stride, row_bytes);
+                dup_found = 1;
+                break;
+            }
+        }
+        if (dup_found) continue;
+
+        int rc = xnf8_read_group(xf, gid, dst, group_stride);
+        if (rc != XNF8_OK) return rc;
+        ++unique_reads;
+    }
+
+    if (out_unique_reads) *out_unique_reads = unique_reads;
+    return XNF8_OK;
 }
 
 int xnf8_read_rows(const xnf8_file_t *xf, uint64_t local_row_start, uint64_t count, uint8_t *dst_rows) {

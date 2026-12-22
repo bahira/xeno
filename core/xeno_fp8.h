@@ -158,16 +158,33 @@ int xnf8_verify_engram_pair(
 /*
  * Lightweight random-access reader handle for `.xnf8` shards (C/Python bindings).
  */
+/* Open-mode flags for xnf8_open_ex */
+#define XNF8_OPEN_BUFFERED      0u
+#define XNF8_OPEN_DIRECT        (1u << 0) /* O_DIRECT / F_NOCACHE with buffered fallback */
+#define XNF8_OPEN_DIRECT_STRICT (1u << 1) /* Fail with XNF8_ERR_IO if direct I/O unavailable */
+#define XNF8_OPEN_DONTNEED      (1u << 2) /* POSIX_FADV_DONTNEED after buffered reads */
+
 typedef struct xnf8_file {
     int fd;
     xnf8_header_t hdr;
     uint32_t *sector_off; /* length = hdr.num_groups + 1 */
     uint64_t file_size;
+    uint32_t open_flags;
+    int is_direct;
 } xnf8_file_t;
 
 int xnf8_open(const char *path, xnf8_file_t *xf);
+int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf);
 void xnf8_close(xnf8_file_t *xf);
 int xnf8_read_group(const xnf8_file_t *xf, uint64_t group_idx, uint8_t *dst_rows, size_t dst_cap);
+int xnf8_read_groups_batch(
+    const xnf8_file_t *xf,
+    const uint64_t *group_ids,
+    size_t count,
+    uint8_t *dst_rows_buf,
+    size_t group_stride,
+    size_t *out_unique_reads
+);
 int xnf8_read_rows(const xnf8_file_t *xf, uint64_t local_row_start, uint64_t count, uint8_t *dst_rows);
 
 #ifdef __cplusplus

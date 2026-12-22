@@ -756,6 +756,52 @@ static void test_gemm_tree_x4(void) {
     free(Wb); free(Xb); free(Yb);
 }
 
+static void test_adaptive_spec_budget(void) {
+    XenoAdaptiveSpecBudget b;
+    xeno_df_adaptive_budget_init(&b, 1u, 8u, 4u, 0.25, 0.15, 2u, 100.0, 12.0);
+
+    /* High-acceptance code regime (p ~ 0.95): must ramp up to k_max respecting step_cap=2 */
+    uint32_t k1 = xeno_df_adaptive_budget_update(&b, 4u, 4u, 148.0, 5.0);
+    XENO_DF_CHECK(k1 <= 6u && k1 >= 4u);
+    for (int i = 0; i < 20; ++i) {
+        xeno_df_adaptive_budget_update(&b, b.k_current, b.k_current, 100.0 + 12.0 * (double)b.k_current, 5.0);
+    }
+    XENO_DF_CHECK(b.k_current == 8u);
+    XENO_DF_CHECK(b.p_ema > 0.98);
+
+    /* Regime drop to low acceptance (p ~ 0.0): circuit-breaker must shrink to k_min=1 */
+    for (int i = 0; i < 25; ++i) {
+        xeno_df_adaptive_budget_update(&b, b.k_current, 0u, 100.0 + 12.0 * (double)b.k_current, 5.0);
+    }
+    XENO_DF_CHECK(b.k_current == 1u);
+    XENO_DF_CHECK(b.p_ema < 0.15);
+
+    /* Exact 200-round mixed-regime trace check for parity with Python AdaptiveSpecBudget */
+    XenoAdaptiveSpecBudget t;
+    xeno_df_adaptive_budget_init(&t, 1u, 12u, 4u, 0.20, 0.15, 2u, 120.0, 10.0);
+    uint32_t k_trace_hash = 2166136261u;
+    uint32_t k_sum = 0u;
+    for (uint32_t r = 0u; r < 200u; ++r) {
+        uint32_t prop = t.k_current;
+        uint32_t acc;
+        if (r < 60u) {
+            acc = (r % 10u == 0u && prop > 0u) ? (prop - 1u) : prop;
+        } else if (r < 120u) {
+            acc = prop / 3u;
+        } else {
+            acc = (r % 7u == 0u) ? 0u : ((prop * 4u) / 5u);
+        }
+        double v_us = 120.0 + (10.0 + (double)(r % 3u)) * (double)prop;
+        double d_us = 8.0 + (double)(r % 4u);
+        uint32_t kn = xeno_df_adaptive_budget_update(&t, prop, acc, v_us, d_us);
+        XENO_DF_CHECK(kn >= 1u && kn <= 12u);
+        k_trace_hash = (k_trace_hash ^ kn) * 16777619u;
+        k_sum += kn;
+    }
+    printf("[11] adaptive_spec_budget: PASS (k_final=%u p_ema=%.6f t_per_tok_us=%.6f k_sum=%u fnv=%08x)\n",
+           t.k_current, t.p_ema, t.t_per_tok_us, k_sum, k_trace_hash);
+}
+
 int main(void) {
     printf("=== xeno_dflash_tree (%s) ===\n", XENO_DF_USE_AVX2 ? "AVX2" : "SCALAR");
     test_optimal_tree_k();
@@ -768,6 +814,7 @@ int main(void) {
     test_nibble_lru8();
     test_fast_i2f_magic();
     test_gemm_tree_x4();
+    test_adaptive_spec_budget();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

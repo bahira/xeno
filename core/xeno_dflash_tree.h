@@ -1292,6 +1292,133 @@ static inline void xeno_df_gemm_f32_tree_x4(
     }
 }
 
+/* ============================================================================
+ * Traffic-Learning Adaptive Speculative Verify Budget (online EMA + roofline)
+ * Dynamically adapts verify budget K in [k_min, k_max] from observed acceptance
+ * rate and measured verify/draft latencies, with floor circuit-breaker and
+ * step-cap hysteresis.
+ * ========================================================================== */
+
+typedef struct XenoAdaptiveSpecBudget {
+    uint32_t k_min;
+    uint32_t k_max;
+    uint32_t k_current;
+    uint32_t step_cap;
+    double ema_alpha;
+    double min_accept_floor;
+    double p_ema;
+    double t_base_us;
+    double t_per_tok_us;
+    double draft_us_ema;
+    uint64_t total_rounds;
+    uint64_t total_proposed;
+    uint64_t total_accepted;
+} XenoAdaptiveSpecBudget;
+
+static inline void xeno_df_adaptive_budget_init(
+    XenoAdaptiveSpecBudget *ctx,
+    uint32_t k_min,
+    uint32_t k_max,
+    uint32_t k_init,
+    double ema_alpha,
+    double min_accept_floor,
+    uint32_t step_cap,
+    double t_base_us,
+    double t_per_tok_us
+) {
+    if (!ctx) return;
+    if (k_min < 1u) k_min = 1u;
+    if (k_max < k_min) k_max = k_min;
+    if (k_init < k_min) k_init = k_min;
+    if (k_init > k_max) k_init = k_max;
+    if (!(ema_alpha > 0.0 && ema_alpha <= 1.0)) ema_alpha = 0.2;
+    if (!(min_accept_floor >= 0.0 && min_accept_floor <= 1.0)) min_accept_floor = 0.15;
+    if (step_cap < 1u) step_cap = 1u;
+    if (!(t_base_us > 0.0)) t_base_us = 100.0;
+    if (!(t_per_tok_us >= 0.0)) t_per_tok_us = 10.0;
+
+    ctx->k_min = k_min;
+    ctx->k_max = k_max;
+    ctx->k_current = k_init;
+    ctx->step_cap = step_cap;
+    ctx->ema_alpha = ema_alpha;
+    ctx->min_accept_floor = min_accept_floor;
+    ctx->p_ema = 0.5;
+    ctx->t_base_us = t_base_us;
+    ctx->t_per_tok_us = t_per_tok_us;
+    ctx->draft_us_ema = 0.0;
+    ctx->total_rounds = 0u;
+    ctx->total_proposed = 0u;
+    ctx->total_accepted = 0u;
+}
+
+static inline uint32_t xeno_df_adaptive_budget_update(
+    XenoAdaptiveSpecBudget *ctx,
+    uint32_t proposed,
+    uint32_t accepted,
+    double verify_us,
+    double draft_us
+) {
+    if (!ctx) return 1u;
+
+    uint32_t acc_clamped = (accepted > proposed) ? proposed : accepted;
+    ctx->total_rounds += 1u;
+    ctx->total_proposed += (uint64_t)proposed;
+    ctx->total_accepted += (uint64_t)acc_clamped;
+
+    double alpha = ctx->ema_alpha;
+    double obs_p = (proposed > 0u) ? ((double)acc_clamped / (double)proposed) : 0.0;
+    if (ctx->total_rounds == 1u) {
+        ctx->p_ema = obs_p;
+    } else {
+        ctx->p_ema = (1.0 - alpha) * ctx->p_ema + alpha * obs_p;
+    }
+
+    if (draft_us >= 0.0) {
+        if (ctx->total_rounds == 1u) {
+            ctx->draft_us_ema = draft_us;
+        } else {
+            ctx->draft_us_ema = (1.0 - alpha) * ctx->draft_us_ema + alpha * draft_us;
+        }
+    }
+
+    if (verify_us > 0.0 && proposed > 0u && verify_us > ctx->t_base_us) {
+        double obs_slope = (verify_us - ctx->t_base_us) / (double)proposed;
+        if (obs_slope > 0.0) {
+            ctx->t_per_tok_us = (1.0 - alpha) * ctx->t_per_tok_us + alpha * obs_slope;
+        }
+    }
+
+    uint32_t target_k = ctx->k_min;
+    if (ctx->p_ema >= ctx->min_accept_floor) {
+        double best_tps = -1.0;
+        double p = ctx->p_ema;
+        for (uint32_t k = ctx->k_min; k <= ctx->k_max; ++k) {
+            double e_tok = (p >= 0.9999)
+                ? (1.0 + (double)k)
+                : ((1.0 - pow(p, (double)(k + 1u))) / (1.0 - p));
+            double lat = ctx->draft_us_ema + ctx->t_base_us + ctx->t_per_tok_us * (double)k;
+            if (lat < 1e-6) lat = 1e-6;
+            double tps = e_tok / lat;
+            if (tps > best_tps) {
+                best_tps = tps;
+                target_k = k;
+            }
+        }
+    }
+
+    if (target_k > ctx->k_current) {
+        uint32_t delta = target_k - ctx->k_current;
+        if (delta > ctx->step_cap) delta = ctx->step_cap;
+        ctx->k_current += delta;
+    } else if (target_k < ctx->k_current) {
+        uint32_t delta = ctx->k_current - target_k;
+        if (delta > ctx->step_cap) delta = ctx->step_cap;
+        ctx->k_current -= delta;
+    }
+    return ctx->k_current;
+}
+
 #if defined(__cplusplus)
 }
 #endif

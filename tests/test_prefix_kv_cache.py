@@ -328,3 +328,37 @@ def test_v7_multidim_non_multiple_of_blk_regression():
         assert np.array_equal(x_u16, r), f"mismatch on shape {shape}"
         assert len(c) < x_u16.nbytes * 16  # guards against 51,006x ND pad explosion
 
+
+def test_prefill_chunk_grid_invariance():
+    rng = np.random.default_rng(829)
+    block_tokens = 16
+    total_tokens = 64
+    tokens = rng.integers(1, 32000, size=total_tokens, dtype=np.int64).tolist()
+    k_blocks = [
+        f32_to_bf16_u16(rng.standard_normal((block_tokens, 64), dtype=np.float32) * 0.25)
+        for _ in range(total_tokens // block_tokens)
+    ]
+    v_blocks = [
+        f32_to_bf16_u16(rng.standard_normal((block_tokens, 64), dtype=np.float32) * 0.25)
+        for _ in range(total_tokens // block_tokens)
+    ]
+
+    def build_with_chunk(chunk: int):
+        cache = XenoPrefixKVCache(block_tokens=block_tokens, max_compressed_bytes=64 * 1024 * 1024, compress=True)
+        for end in range(chunk, total_tokens + 1, chunk):
+            n_blk = end // block_tokens
+            cache.insert_prefix(tokens[:end], k_blocks[:n_blk], v_blocks[:n_blk], salt=b"m-inv")
+        fetched_k, fetched_v, _, info = cache.fetch_prefix(tokens, salt=b"m-inv")
+        assert info["matched_tokens"] == total_tokens
+        hashes = list(cache.blocks.keys())
+        payloads = [(cache.blocks[h].kv_payload, cache.blocks[h].kv_offsets) for h in hashes]
+        return hashes, payloads, fetched_k, fetched_v
+
+    ref_hashes, ref_payloads, ref_k, ref_v = build_with_chunk(64)
+    for chunk in (16, 32):
+        h, p, fk, fv = build_with_chunk(chunk)
+        assert h == ref_hashes, f"block hashes diverged for chunk={chunk}"
+        assert p == ref_payloads, f"compressed payloads diverged for chunk={chunk}"
+        assert np.array_equal(fk, ref_k), f"fetched K diverged for chunk={chunk}"
+        assert np.array_equal(fv, ref_v), f"fetched V diverged for chunk={chunk}"
+

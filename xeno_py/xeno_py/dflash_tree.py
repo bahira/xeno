@@ -30,6 +30,7 @@ __all__ = [
     "TreePromptLookupDrafter",
     "HybridConvKVState",
     "HotTierVocabHead",
+    "AdaptiveSpecBudget",
 ]
 
 
@@ -1288,4 +1289,145 @@ class HybridDFlashSAMDrafter:
             cur_parent = best_next_parent
 
         return build_dynamic_tree(cand_ids, cand_probs, k=k, parent_indices=cand_parents)
+
+
+class AdaptiveSpecBudget:
+    """Traffic-learning speculative verify budget matching C99 ``XenoAdaptiveSpecBudget``.
+
+    Supports ``mode="auto"`` (online EMA acceptance + step-latency adaptation),
+    ``mode="fixed"`` (constant ``k_init``), and ``mode="off"`` (returns ``0``).
+    Latencies are passed in milliseconds and converted to microseconds internally
+    so math matches C99 ``xeno_df_adaptive_budget_update`` bit-for-bit.
+    """
+
+    def __init__(
+        self,
+        k_min: int = 1,
+        k_max: int = 16,
+        k_init: int = 4,
+        *,
+        ema_alpha: float = 0.2,
+        min_accept_floor: float = 0.15,
+        step_cap: int = 2,
+        t_base_us: float = 100.0,
+        t_per_tok_us: float = 10.0,
+        mode: str = "auto",
+    ) -> None:
+        if mode not in ("auto", "fixed", "off"):
+            raise ValueError(f"mode must be 'auto', 'fixed', or 'off', got {mode!r}")
+        k_min_i = max(1, int(k_min))
+        k_max_i = max(k_min_i, int(k_max))
+        k_init_i = min(k_max_i, max(k_min_i, int(k_init)))
+        alpha_f = float(ema_alpha)
+        if not (0.0 < alpha_f <= 1.0):
+            alpha_f = 0.2
+        floor_f = float(min_accept_floor)
+        if not (0.0 <= floor_f <= 1.0):
+            floor_f = 0.15
+        cap_i = max(1, int(step_cap))
+        base_f = float(t_base_us) if float(t_base_us) > 0.0 else 100.0
+        slope_f = float(t_per_tok_us) if float(t_per_tok_us) >= 0.0 else 10.0
+
+        self.mode = mode
+        self.k_min = k_min_i
+        self.k_max = k_max_i
+        self.k_current = 0 if mode == "off" else k_init_i
+        self.step_cap = cap_i
+        self.ema_alpha = alpha_f
+        self.min_accept_floor = floor_f
+        self.p_ema = 0.5
+        self.t_base_us = base_f
+        self.t_per_tok_us = slope_f
+        self.draft_us_ema = 0.0
+        self.total_rounds = 0
+        self.total_proposed = 0
+        self.total_accepted = 0
+
+    def update(
+        self,
+        proposed: int,
+        accepted: int,
+        verify_ms: float = 0.0,
+        draft_ms: float = 0.0,
+    ) -> int:
+        """Record one speculative decode round and return the next verify budget ``K``."""
+        prop = max(0, int(proposed))
+        acc_clamped = min(prop, max(0, int(accepted)))
+        verify_us = float(verify_ms) * 1000.0
+        draft_us = float(draft_ms) * 1000.0
+
+        self.total_rounds += 1
+        self.total_proposed += prop
+        self.total_accepted += acc_clamped
+
+        alpha = self.ema_alpha
+        obs_p = (float(acc_clamped) / float(prop)) if prop > 0 else 0.0
+        if self.total_rounds == 1:
+            self.p_ema = obs_p
+        else:
+            self.p_ema = (1.0 - alpha) * self.p_ema + alpha * obs_p
+
+        if draft_us >= 0.0:
+            if self.total_rounds == 1:
+                self.draft_us_ema = draft_us
+            else:
+                self.draft_us_ema = (1.0 - alpha) * self.draft_us_ema + alpha * draft_us
+
+        if verify_us > 0.0 and prop > 0 and verify_us > self.t_base_us:
+            obs_slope = (verify_us - self.t_base_us) / float(prop)
+            if obs_slope > 0.0:
+                self.t_per_tok_us = (1.0 - alpha) * self.t_per_tok_us + alpha * obs_slope
+
+        if self.mode == "off":
+            self.k_current = 0
+            return 0
+        if self.mode == "fixed":
+            return self.k_current
+
+        target_k = self.k_min
+        if self.p_ema >= self.min_accept_floor:
+            best_tps = -1.0
+            p = self.p_ema
+            for k in range(self.k_min, self.k_max + 1):
+                if p >= 0.9999:
+                    e_tok = 1.0 + float(k)
+                else:
+                    e_tok = (1.0 - (p ** float(k + 1))) / (1.0 - p)
+                lat = self.draft_us_ema + self.t_base_us + self.t_per_tok_us * float(k)
+                if lat < 1e-6:
+                    lat = 1e-6
+                tps = e_tok / lat
+                if tps > best_tps:
+                    best_tps = tps
+                    target_k = k
+
+        if target_k > self.k_current:
+            self.k_current += min(self.step_cap, target_k - self.k_current)
+        elif target_k < self.k_current:
+            self.k_current -= min(self.step_cap, self.k_current - target_k)
+        return self.k_current
+
+    @property
+    def acceptance_rate(self) -> float:
+        return (float(self.total_accepted) / float(self.total_proposed)) if self.total_proposed > 0 else 0.0
+
+    @property
+    def tokens_per_round(self) -> float:
+        if self.total_rounds <= 0:
+            return 1.0
+        return 1.0 + (float(self.total_accepted) / float(self.total_rounds))
+
+    def metrics(self) -> Dict[str, float]:
+        acc_per_round = (float(self.total_accepted) / float(self.total_rounds)) if self.total_rounds > 0 else 0.0
+        return {
+            "spec_position_accepted_total": float(self.total_accepted),
+            "spec_seq_rounds_total": float(self.total_rounds),
+            "spec_proposed_total": float(self.total_proposed),
+            "accepted_per_round": acc_per_round,
+            "tokens_per_round": 1.0 + acc_per_round,
+            "acceptance_rate": self.acceptance_rate,
+            "p_ema": self.p_ema,
+            "t_per_tok_us": self.t_per_tok_us,
+            "k_current": float(self.k_current),
+        }
 

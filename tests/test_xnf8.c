@@ -126,11 +126,67 @@ static int test_container_roundtrip(void) {
         }
     }
     xnf8_close(&xf);
+
+    /* Open with XNF8_OPEN_DIRECT (auto-fallback safe on tmpfs, real O_DIRECT on ext4/NVMe) */
+    xnf8_file_t xfd;
+    if (xnf8_open_ex(xnf8_path, XNF8_OPEN_DIRECT, &xfd) != XNF8_OK) {
+        fprintf(stderr, "FAIL open_ex(DIRECT)\n"); free(raw); return 1;
+    }
+    memset(slice, 0, sizeof(slice));
+    rc = xnf8_read_rows(&xfd, 60, 15, slice);
+    if (rc != XNF8_OK || memcmp(slice, raw + 60 * XNF8_ROW_BYTES, sizeof(slice)) != 0) {
+        fprintf(stderr, "FAIL DIRECT straddled read_rows\n");
+        xnf8_close(&xfd); free(raw); return 1;
+    }
+    /* Deduplicated batch gather with repeated hot group IDs (including partial tail group 3) */
+    const uint64_t gids[6] = {1u, 3u, 1u, 0u, 3u, 1u};
+    const size_t stride = 64u * XNF8_ROW_BYTES;
+    uint8_t *batch_buf = (uint8_t *)malloc(6u * stride);
+    if (!batch_buf) { xnf8_close(&xfd); free(raw); return 1; }
+    memset(batch_buf, 0, 6u * stride);
+    size_t unique_reads = 0u;
+    rc = xnf8_read_groups_batch(&xfd, gids, 6u, batch_buf, stride, &unique_reads);
+    if (rc != XNF8_OK || unique_reads != 3u) {
+        fprintf(stderr, "FAIL batch gather rc=%d unique=%zu (expected 3)\n", rc, unique_reads);
+        free(batch_buf); xnf8_close(&xfd); free(raw); return 1;
+    }
+    for (size_t i = 0u; i < 6u; ++i) {
+        uint64_t gid = gids[i];
+        uint64_t r0 = gid * 64u;
+        uint64_t rcnt = (total_rows - r0 < 64u) ? (total_rows - r0) : 64u;
+        if (memcmp(batch_buf + i * stride, raw + r0 * XNF8_ROW_BYTES, (size_t)rcnt * XNF8_ROW_BYTES) != 0) {
+            fprintf(stderr, "FAIL batch gather slot %zu (gid=%llu) mismatch\n", i, (unsigned long long)gid);
+            free(batch_buf); xnf8_close(&xfd); free(raw); return 1;
+        }
+    }
+    /* Empty batch is a clean no-op */
+    size_t zero_reads = 99u;
+    if (xnf8_read_groups_batch(&xfd, NULL, 0u, NULL, 0u, &zero_reads) != XNF8_OK || zero_reads != 0u) {
+        fprintf(stderr, "FAIL empty batch gather\n");
+        free(batch_buf); xnf8_close(&xfd); free(raw); return 1;
+    }
+    int direct_active = xfd.is_direct;
+    xnf8_close(&xfd);
+
+    /* Open with XNF8_OPEN_DONTNEED page-cache guard */
+    xnf8_file_t xdn;
+    if (xnf8_open_ex(xnf8_path, XNF8_OPEN_DONTNEED, &xdn) != XNF8_OK) {
+        fprintf(stderr, "FAIL open_ex(DONTNEED)\n"); free(batch_buf); free(raw); return 1;
+    }
+    memset(batch_buf, 0, stride);
+    rc = xnf8_read_group(&xdn, 2u, batch_buf, stride);
+    if (rc != XNF8_OK || memcmp(batch_buf, raw + 128u * XNF8_ROW_BYTES, stride) != 0) {
+        fprintf(stderr, "FAIL DONTNEED read_group\n");
+        xnf8_close(&xdn); free(batch_buf); free(raw); return 1;
+    }
+    xnf8_close(&xdn);
+    free(batch_buf);
+
     remove(bin_path);
     remove(xnf8_path);
     free(raw);
-    printf("PASS [container_roundtrip]: %u rows (%llu -> %llu B, %.2f%%), straddled O_DIRECT read OK\n",
-           total_rows, (unsigned long long)rb, (unsigned long long)xb, 100.0 * (double)xb / (double)rb);
+    printf("PASS [container_roundtrip]: %u rows (%llu -> %llu B, %.2f%%), direct=%d batch_unique=3/6 DONTNEED OK\n",
+           total_rows, (unsigned long long)rb, (unsigned long long)xb, 100.0 * (double)xb / (double)rb, direct_active);
     return 0;
 }
 
