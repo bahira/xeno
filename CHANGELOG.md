@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **2026-12-22 — SAGE-REXL3-inspired upgrades (`d36df08`, `973cc69`)**:
+  - `core/xeno_fp8.{h,c}`: `XNF8_OPEN_DIRECT` (`O_DIRECT`/`F_NOCACHE` with buffered fallback), `XNF8_OPEN_DIRECT_STRICT`, `XNF8_OPEN_DONTNEED`, 4096B-aligned `pread_aligned_direct`, and deduplicated `xnf8_read_groups_batch` (`direct=1`, `batch_unique=3/6`, `DONTNEED OK`); added `_DARWIN_C_SOURCE` guard on macOS (`973cc69`) fixing pre-existing `_SC_NPROCESSORS_ONLN` AppleClang error.
+  - `core/xeno_dflash_tree.h` & `xeno_py/xeno_py/dflash_tree.py`: `XenoAdaptiveSpecBudget` / `AdaptiveSpecBudget` online EMA acceptance + latency budget tuner (bit-exact C99 AVX2/scalar/Python parity: `k_sum=866`, `fnv=997bfed3`).
+  - `xeno_py/xeno_py/pack_store.py`: stdlib-only `SealedPackManifest`, cross-variant hardlink `deduplicate_shared_shards`, `PackProcessGuard`, and exhaustive `evaluate_smoke_gate`.
+  - Chunk-grid invariance falsification tests (`HybridConvKVState`: `max_conv_err=0.0`, `max_attn_err=7.772e-16`; `XenoPrefixKVCache`: identical hashes/payloads/KV across `chunk ∈ {16, 32, 64}`).
+- **2026-12-22 — Strata v0.2.37-inspired upgrades & `v7.py` ND-pad fix (`681e7c8`)**:
+  - Fixed `xeno_py/xeno_py/v7.py` ND-pad bug via `.ravel()` before `np.pad` (with multi-dim regression test).
+  - `core/xeno_dflash_tree.h`: `XenoNibbleLRU8`, `xeno_fast_i2f_magic` (`0`-ULP exact), `xeno_df_gemm_f32_tree_x4` (`1.67×–1.68×` at `M=15/32` AVX2).
+  - `xeno_py/xeno_py/{dflash_tree,prefix_kv_cache,expert_pager}.py`: `O(n)` `SuffixAutomatonDrafter` (`31.9–33.1 ms` on 16k), `HybridDFlashSAMDrafter`, `select_selector_dtype`, transactional `begin_tx`/`commit_tx`/`rollback_tx`, `ReasoningHistoryRestorer`, cgroup/host `detect_host_kv_budget_bytes`, `PackedNibbleLRU8Set`, `ExpertPager.{seed_from_prefill,pin_cache_complement}`.
+- **2026-12-22 — Kimi K3.2 Prefix KV Cache (`4da26ea`) & LFM3-DFlash2 (`e2cb6b7`, `b763a60`)**:
+  - `xeno_py/xeno_py/prefix_kv_cache.py`: `XenoPrefixKVCache` (chained SHA-256 Radix blocks, `v7` lossless BF16 ratio `0.6626`, leaf-first LRU eviction, hybrid `conv_states`, `.xpkv` disk vault + 1-bit tamper trap).
+  - `core/xeno_dflash_tree.h` & `xeno_py/xeno_py/dflash_tree.py`: dynamic tree drafting, greedy & rejection tree verification, hybrid conv/KV tree state with rollback, hot-tier Cauchy-Schwarz vocab head (`XENO_DF_CHECK` `-DNDEBUG`-safe).
+
 - **GOAL 2026-12-20 (evening) — llama.cpp TQ1_0 hook breakthrough (`B2`)**:
   - `XENO_B2=1` (2 bits/trit, shift-and-mask digits, 4 rows x 2 tokens sharing weight loads): paired rerun `50665358257` pp16 `1.284x` / tg8 `1.522x` vs stock, beats same-run B243 both; PPL bit-identical to B243; RAM `125.93%` of TQ1_0. First run invalid (dispatch gate), corrected on #89.
   - **XVM hot-set aging-LFU** (`XENO_OS_HOTSET=2`): LFU regression `31.90/32.22 s` removed at `17.39/17.49 s` (`0.55x/0.54x`), PPL bit-identical; robustness win only, env-gated off.

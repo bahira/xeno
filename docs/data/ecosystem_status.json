@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-12-16",
+  "generated_at": "2026-12-22",
   "hub_repo": "bahira/xeno",
   "plan_doc": "docs/PLAN_SSS_TOP25_2026-12-16.md",
   "core_repos": [
@@ -10,8 +10,8 @@
       "url": "https://github.com/bahira/xeno",
       "primary_language": "C",
       "secondary_languages": ["CUDA", "Python", "Assembly"],
-      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XPv4 out-of-core mmap retrieval, CUDA VocabHorizon & Holder KV kernels, xenocodec 4-OS wheels.",
-      "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all 7 satellite repos.",
+      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XNF8 O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 tree speculative decode + AdaptiveSpecBudget + SAM LOOK + 8-way nibble LRU, XenoPrefixKVCache (.xpkv), xeno_py.pack_store, CUDA VocabHorizon & Holder KV kernels.",
+      "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all satellite repos.",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar E (v1.0/Adoption)",
       "status": "v1.0.0-rc"
     },
@@ -21,8 +21,8 @@
       "url": "https://github.com/bahira/xeno-osfs",
       "primary_language": "C",
       "secondary_languages": ["Shell"],
-      "role": "XVM (XENO Virtual Memory): transparent compressed VFS for Linux (LD_PRELOAD, PROT_NONE/SIGSEGV demand paging, FIFO eviction, FALLOC_FL_PUNCH_HOLE) and Windows (IAT hooks).",
-      "xeno_integration_target": "Upstream sync with `osfs/libxenofs.c` in `bahira/xeno`; powers fixed-RAM execution (36 MiB in 2 MiB RAM, 0 bit drift) and fixes #57 SIGBUS edge case.",
+      "role": "XVM v3/v4 (XENO Virtual Memory): transparent compressed VFS for Linux (LD_PRELOAD, PROT_NONE/SIGSEGV demand paging, FIFO/LFU/aging-LFU eviction, FALLOC_FL_PUNCH_HOLE) and Windows (IAT hooks), plus XVM v4 bytecode tensor VM. Tracks XVM v1-v5 in docs/XVM_TAXONOMY.md.",
+      "xeno_integration_target": "Upstream sync with `osfs/libxenofs.c` in `bahira/xeno`; powers fixed-RAM execution (36 MiB in 2 MiB RAM, 0 bit drift) and unified XVM v1-v5 taxonomy.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion) & Pillar D (Rigor/Security)",
       "status": "active"
     },
@@ -32,8 +32,8 @@
       "url": "https://github.com/bahira/xeno-lang",
       "primary_language": "Python",
       "secondary_languages": ["C"],
-      "role": "XL: statically shaped, AI-native language compiling to C99 with zero-overhead tensor memory layout.",
-      "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers and execute transparently inside XVM (`tests/osfs_xl_test.sh`).",
+      "role": "XL: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Top 10 Persistent Mode XL v2.0, XVM v5 compressed checkpoint arena, and ancestor-masked DFlash2 tree kernels (`tests/dflash_tree.xl`).",
+      "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers, execute inside XVM v3/v4, and orchestrate deadline-driven optimization via XVM v5.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion)",
       "status": "active"
     },
@@ -54,8 +54,8 @@
       "url": "https://github.com/bahira/superspear",
       "primary_language": "TypeScript",
       "secondary_languages": ["C"],
-      "role": "Symbolic regression engine that discovers compact closed-form math kernels and exports deterministic C/TS code.",
-      "xeno_integration_target": "Discover closed-form surrogates for routing heuristics, adaptive block-mode selectors, and post-RoPE KV page-bound estimators inside `bahira/xeno`.",
+      "role": "Symbolic regression engine discovering closed-form math kernels (143 SPEAR kernels) + PULSE v2 live ecosystem observatory dashboard (`docs/dashboard.html`).",
+      "xeno_integration_target": "Discover closed-form surrogates for routing/selector heuristics and host the live 17-site PULSE v2 observatory probing 5 zero-import WASM32 verifiers.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion)",
       "status": "active"
     },
@@ -65,8 +65,8 @@
       "url": "https://github.com/bahira/SpearVM",
       "primary_language": "C",
       "secondary_languages": ["Python"],
-      "role": "Zero-framework CPU SIMD math and neural-network kernels (AVX2/AVX-512/NEON) in portable C and Python.",
-      "xeno_integration_target": "Share SIMD microkernel primitives and benchmark harnesses with `bahira/xeno` (`ci-xeno-spear.yml`, `xeno_py`) for dependency-free CPU inference parity.",
+      "role": "Zero-framework CPU SIMD math, SPUR-64 bytecode VM/W^X JIT, and speculative decoding math (`spur_math/spec_decode.py`).",
+      "xeno_integration_target": "Share SIMD microkernel primitives, speculative tree decode math, and benchmark harnesses with `bahira/xeno` (`ci-xeno-spear.yml`, `xeno_py`).",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar B (Ecosystem Fusion)",
       "status": "active"
     },
