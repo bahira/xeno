@@ -501,6 +501,31 @@ footer a { color: var(--text-muted); }
   </div>
 </section>
 
+<section id="stack-2026-12-22">
+  <h2>Looped-LLM &amp; Lossless Speculative Stack (2026-12-22)</h2>
+  <p class="sec-lead">Clean-room runtime primitives shipped on <code>main</code> (<code>d1fb295</code>, CI <code>50974683457</code> 9/9 green including <code>macos-arm64</code>).</p>
+  <div class="grid-3">
+    <div class="card">
+      <h3>SimpleLoop Runtime</h3>
+      <div class="pill-row"><span class="pill ok">19076/19076 C99</span><span class="pill info">LoopKV XOR+v7</span></div>
+      <p><code>core/xeno_loop_engine.h</code> &amp; <code>xeno_py/loop_runtime.py</code>: exact BF16 <code>split3</code> (<code>1024/1024</code>), stable <code>O(B+R)</code> mixed-depth batcher, <code>mean+last</code> depth head, <code>O(1)</code> sparse state checkpoints, and <code>LoopKV</code> XOR-delta+<code>v7</code> lossless cache.</p>
+      <p class="mono" style="color:var(--accent)">0.5574 ratio vs 0.6621 no-XOR &middot; pytest 30/30</p>
+    </div>
+    <div class="card">
+      <h3>DS41-Fast Lossless Jewels</h3>
+      <div class="pill-row"><span class="pill ok">51545/51545 C99</span><span class="pill purp">Zero log()</span></div>
+      <p><code>core/xeno_ds41_jewels.h</code>, <code>xeno_fp8.c</code> (<code>UE8M0</code> hybrid <code>XNF8_SC_DELTA_SPAN 3u</code> + <code>Xnf8StepPrefetchCache</code>), <code>tage_ras.py</code> &amp; <code>ds41_jewels.py</code>: Split-Nibble INT8 bijection, Philox4x32 Gumbel-Max, Dinkelbach/OCO, <code>MoE-TETRIS</code> &amp; <code>NaN/Inf</code> quarantine.</p>
+      <p class="mono" style="color:var(--accent-3)">256/256 bijection &middot; 0 misses &middot; pytest 39/39</p>
+    </div>
+    <div class="card">
+      <h3>DFlash2 &amp; Prefix KV</h3>
+      <div class="pill-row"><span class="pill ok">memcmp == 0</span><span class="pill warn">O_DIRECT XNF8</span></div>
+      <p><code>core/xeno_dflash_tree.h</code>, <code>prefix_kv_cache.py</code> &amp; <code>pack_store.py</code>: ancestor-masked tree drafting, <code>AdaptiveSpecBudget</code> (<code>k_sum=866</code>), chained SHA-256 Radix <code>.xpkv</code> vault, and chunk-grid invariance checks.</p>
+      <p class="mono" style="color:var(--accent-warn)">0.6626 v7 ratio &middot; 0.8889 swarm hit rate</p>
+    </div>
+  </div>
+</section>
+
 <section id="benchmarks">
   <h2>Measured &amp; Verified Telemetry</h2>
   <div class="grid-2">
@@ -565,7 +590,7 @@ footer a { color: var(--text-muted); }
 </section>
 
     <footer>
-      <div><strong>XENO</strong> &middot; Updated <code>2026-12-21</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div><strong>XENO</strong> &middot; Updated <code>2026-12-22</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
       <div>
         <a href="https://github.com/bahira/xeno">Source on GitHub</a>
         &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a>

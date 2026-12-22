@@ -211,6 +211,16 @@ flowchart LR
 
 Verified MD5 parity: **`11/11`** files identical with `bahira/xeno-osfs` (`tests/osfs_lazy_test.sh` `28/28`, `osfs_test.sh` `17/17`), and **`3/3`** identical on `xl_v04_bucket_xpv4.h` (`xeno`, `xeno-lang`, `SpearVM`).
 
+## 2026-12-22 Update: DFlash2, Prefix KV Cache, `DS41-Fast` & `SimpleLoop` Runtime
+
+| Milestone / Commit | File(s) | Verified Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **LFM3-DFlash2** (`e2cb6b7`, `b763a60`) | `core/xeno_dflash_tree.h`, `xeno_py/xeno_py/dflash_tree.py` | CTest `dflash_tree_falsification` PASS | Ancestor-masked tree drafting, greedy/rejection verify, rollback-safe hybrid conv/KV state, hot-tier vocab head (`-DNDEBUG`-safe) |
+| **Prefix KV Cache** (`4da26ea`) | `xeno_py/xeno_py/prefix_kv_cache.py` | `v7` BF16 ratio **`0.6626`** · swarm hit rate **`0.8889`** | Chained SHA-256 Radix blocks, leaf-first LRU eviction, `.xpkv` vault with 1-bit tamper trap |
+| **SAGE-REXL3 Upgrades** (`d36df08`, `973cc69`) | `core/xeno_fp8.{h,c}`, `core/xeno_dflash_tree.h`, `xeno_py/xeno_py/pack_store.py` | `AdaptiveSpecBudget` `k_sum=866` `fnv=997bfed3` · `max_conv_err=0.0` · `max_attn_err=7.772e-16` | `XNF8_OPEN_DIRECT`/`DONTNEED`, deduplicated batch Engram gather, `SealedPackManifest`, `_DARWIN_C_SOURCE` macOS fix |
+| **`DS41-Fast` Lossless Jewels** (`48da6b7`) | `core/xeno_ds41_jewels.h`, `core/xeno_fp8.c`, `xeno_py/xeno_py/{tage_ras,ds41_jewels}.py` | C99 **`51545 checks`** · `test_xnf8` **`10/10`** · `pytest` **`39/39`** | Split-Nibble INT8 `256/256` bijection (`0` misses, `3.6%` exact evals), Philox4x32 Gumbel-Max (`50000` samples, `0` violations, zero `log()`), `UE8M0` hybrid `XNF8_SC_DELTA_SPAN 3u`, `Xnf8StepPrefetchCache`, `MoE-TETRIS`, `NaN/Inf` quarantine |
+| **`SimpleLoop` Runtime** (`d1fb295`) | `core/xeno_loop_engine.h`, `xeno_py/xeno_py/loop_runtime.py` | C99 AVX2 & scalar **`19076 checks, 0 fails`** · `pytest` **`30/30`** · CI `50974683457` **`9/9`** (incl. `macos-arm64`) | `bf16_split3` **`1024/1024 bit-exact`**, depth-sorted prefix batcher, `mean+last` depth head, `O(1)` sparse state ckpt, `LFlashModeChooser`, `LoopKV` XOR-delta+`v7` ratio **`0.5574`** vs `0.6621` no-XOR (`memcmp == 0`) |
+
 ## XENO Ecosystem
 
 | Repository | Role | Live GitHub Pages |

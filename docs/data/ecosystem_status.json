@@ -10,7 +10,7 @@
       "url": "https://github.com/bahira/xeno",
       "primary_language": "C",
       "secondary_languages": ["CUDA", "Python", "Assembly"],
-      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XNF8 O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 tree speculative decode + AdaptiveSpecBudget + SAM LOOK + 8-way nibble LRU, XenoPrefixKVCache (.xpkv), xeno_py.pack_store, CUDA VocabHorizon & Holder KV kernels.",
+      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + AdaptiveSpecBudget + DS41-Fast lossless jewels (Split-Nibble INT8, Philox4x32 Gumbel-Max, TAGE+RAS, MoE-TETRIS), SimpleLoop C99/Python runtime (bf16_split3, LoopKV XOR-delta+v7), XenoPrefixKVCache (.xpkv), pack_store, CUDA VocabHorizon & Holder KV kernels.",
       "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all satellite repos.",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar E (v1.0/Adoption)",
       "status": "v1.0.0-rc"
@@ -32,7 +32,7 @@
       "url": "https://github.com/bahira/xeno-lang",
       "primary_language": "Python",
       "secondary_languages": ["C"],
-      "role": "XL: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Top 10 Persistent Mode XL v2.0, XVM v5 compressed checkpoint arena, and ancestor-masked DFlash2 tree kernels (`tests/dflash_tree.xl`).",
+      "role": "XL: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Persistent Mode XL v2.0 + XVM v5, State-Gated Model Specializer (`tests/specializer_gates.xl`), SimpleLoop XL runtime/autotuner/PDL profiler (`tests/loop_runtime.xl`), and DFlash2 tree kernels (`tests/dflash_tree.xl`).",
       "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers, execute inside XVM v3/v4, and orchestrate deadline-driven optimization via XVM v5.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion)",
       "status": "active"
@@ -65,7 +65,7 @@
       "url": "https://github.com/bahira/SpearVM",
       "primary_language": "C",
       "secondary_languages": ["Python"],
-      "role": "Zero-framework CPU SIMD math, SPUR-64 bytecode VM/W^X JIT, and speculative decoding math (`spur_math/spec_decode.py`).",
+      "role": "Zero-framework CPU SIMD math, SPUR-64 bytecode VM/W^X JIT, speculative tree decode (`spur_math/spec_decode.py`), and SimpleLoop LoopedMiniLM retrofit + split-resume + lossless 2-stage LFlash (`spur_math/loop_spec.py`).",
       "xeno_integration_target": "Share SIMD microkernel primitives, speculative tree decode math, and benchmark harnesses with `bahira/xeno` (`ci-xeno-spear.yml`, `xeno_py`).",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar B (Ecosystem Fusion)",
       "status": "active"
