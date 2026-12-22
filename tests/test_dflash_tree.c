@@ -5,7 +5,6 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <assert.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -13,6 +12,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#define XENO_DF_CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+#ifdef assert
+#undef assert
+#endif
+#define assert(cond) XENO_DF_CHECK(cond)
 
 #include "xeno_dflash_tree.h"
 
