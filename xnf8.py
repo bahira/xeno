@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 from pathlib import Path
 
 XNF8_OK = 0
@@ -12,15 +13,26 @@ XNF8_FLAG_CRC32C = 1
 
 
 def _find_library() -> Path:
+    root = Path(__file__).resolve().parent
     candidates = [
         Path(os.environ["XENO_XNF8_LIB"]) if os.environ.get("XENO_XNF8_LIB") else None,
-        Path(__file__).resolve().parent / "build" / "lib" / "libxeno_fp8.so",
-        Path(__file__).resolve().parent / "build" / "lib" / "libxeno_fp8.dylib",
-        Path(__file__).resolve().parent / "core" / "libxeno_fp8.so",
+        root / "build" / "lib" / "libxeno_fp8.so",
+        root / "build" / "lib" / "libxeno_fp8.dylib",
+        root / "core" / "libxeno_fp8.so",
     ]
     for p in candidates:
         if p is not None and p.is_file():
             return p
+    src_c = root / "core" / "xeno_fp8.c"
+    if src_c.is_file():
+        out_so = root / "core" / "libxeno_fp8.so"
+        cc = os.environ.get("CC", "cc")
+        subprocess.run(
+            [cc, "-O3", "-std=c99", "-shared", "-fPIC", f"-I{root / 'core'}",
+             str(src_c), "-o", str(out_so), "-lpthread"],
+            check=True,
+        )
+        return out_so
     raise FileNotFoundError(
         "libxeno_fp8 shared library not found; build with `cmake -B build && cmake --build build`"
     )
