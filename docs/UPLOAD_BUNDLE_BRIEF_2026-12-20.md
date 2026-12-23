@@ -20,7 +20,7 @@ Code de preuve : `core/bf16/`, `core/xpv4/` (+ `xeno_xpv4_scale.c`), `core/exact
 
 | Paper | Verdict |
 |---|---|
-| XENOTRUEPAPER, XPv4†, WHITEPAPER, TOP10-REPORT, Bitbucket, GIGA-1B, Heston-COV | UPLOAD-READY (réserves machine/baseline à porter) |
+| XENOTRUEPAPER, XPv4†, WHITEPAPER, TOP10-REPORT, Bitbucket, GIGA-1B, Heston-COV | UPLOAD-READY (réserves machine/baseline à porter) — Heston : pricing/latence basculées en claims via corrigendum HESTON-1/2 |
 | Schrödinger-Flow, MPPI | PRÊT après correctifs appliqués ce jour (reformatage/claims) ; Joyau III MPPI (surrogate 15×/10.4×/60-pas) à attacher ou rétracter **avant** upload |
 | **40Q Ising, Ricci-DIMENSION, DP-ORACLE, Blind-Isometry** | **FIX-AVANT-UPLOAD** (deltas §5) |
 † XPv4 : ajouter caveat B=16 réel 0.8× (CI `xpv4.txt`) au claim « ~75–80× » avant upload.
