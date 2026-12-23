@@ -24,6 +24,65 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+  #include <io.h>
+  #include <malloc.h>
+  static inline long xnf8_win32_ncpu(void) {
+      SYSTEM_INFO si;
+      GetSystemInfo(&si);
+      return (si.dwNumberOfProcessors > 0u) ? (long)si.dwNumberOfProcessors : 1L;
+  }
+  static inline int64_t xnf8_pread_once(int fd, void *buf, size_t len, uint64_t off) {
+      HANDLE h = (HANDLE)_get_osfhandle(fd);
+      if (h == INVALID_HANDLE_VALUE) return -1;
+      DWORD chunk = (len > 0x7FFFF000u) ? 0x7FFFF000u : (DWORD)len;
+      OVERLAPPED ov;
+      memset(&ov, 0, sizeof(ov));
+      ov.Offset = (DWORD)(off & 0xFFFFFFFFULL);
+      ov.OffsetHigh = (DWORD)(off >> 32);
+      DWORD got = 0;
+      if (!ReadFile(h, buf, chunk, &got, &ov)) {
+          DWORD err = GetLastError();
+          if (err == ERROR_HANDLE_EOF) return 0;
+          return -1;
+      }
+      return (int64_t)got;
+  }
+  static inline int64_t xnf8_pwrite_once(int fd, const void *buf, size_t len, uint64_t off) {
+      HANDLE h = (HANDLE)_get_osfhandle(fd);
+      if (h == INVALID_HANDLE_VALUE) return -1;
+      DWORD chunk = (len > 0x7FFFF000u) ? 0x7FFFF000u : (DWORD)len;
+      OVERLAPPED ov;
+      memset(&ov, 0, sizeof(ov));
+      ov.Offset = (DWORD)(off & 0xFFFFFFFFULL);
+      ov.OffsetHigh = (DWORD)(off >> 32);
+      DWORD put = 0;
+      if (!WriteFile(h, buf, chunk, &put, &ov)) return -1;
+      return (int64_t)put;
+  }
+  static inline void *xnf8_aligned_alloc_4k(size_t len) { return _aligned_malloc(len, 4096u); }
+  static inline void xnf8_aligned_free_4k(void *p) { _aligned_free(p); }
+  #ifndef _SC_NPROCESSORS_ONLN
+    #define _SC_NPROCESSORS_ONLN 1
+  #endif
+  #define sysconf(x) ((void)(x), xnf8_win32_ncpu())
+  #define fsync(fd) _commit(fd)
+  #define fdatasync(fd) _commit(fd)
+#else
+  static inline int64_t xnf8_pread_once(int fd, void *buf, size_t len, uint64_t off) {
+      return (int64_t)pread(fd, buf, len, (off_t)off);
+  }
+  static inline int64_t xnf8_pwrite_once(int fd, const void *buf, size_t len, uint64_t off) {
+      return (int64_t)pwrite(fd, buf, len, (off_t)off);
+  }
+  static inline void *xnf8_aligned_alloc_4k(size_t len) {
+      void *abuf = NULL;
+      return (posix_memalign(&abuf, 4096u, len) == 0) ? abuf : NULL;
+  }
+  static inline void xnf8_aligned_free_4k(void *p) { free(p); }
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
   #if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
@@ -684,9 +743,11 @@ static int pread_all(int fd, void *buf, size_t len, uint64_t off) {
     uint8_t *p = (uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
-        ssize_t n = pread(fd, p + done, len - done, (off_t)(off + done));
+        int64_t n = xnf8_pread_once(fd, p + done, len - done, off + done);
         if (n < 0) {
+#ifndef _WIN32
             if (errno == EINTR) continue;
+#endif
             return XNF8_ERR_IO;
         }
         if (n == 0) return XNF8_ERR_IO;
@@ -699,9 +760,11 @@ static int pwrite_all(int fd, const void *buf, size_t len, uint64_t off) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
-        ssize_t n = pwrite(fd, p + done, len - done, (off_t)(off + done));
+        int64_t n = xnf8_pwrite_once(fd, p + done, len - done, off + done);
         if (n < 0) {
+#ifndef _WIN32
             if (errno == EINTR) continue;
+#endif
             return XNF8_ERR_IO;
         }
         done += (size_t)n;
@@ -1011,8 +1074,8 @@ static int pread_aligned_direct(int fd, uint64_t file_size, uint64_t off, size_t
     uint64_t a_end = align_up_u64(off + (uint64_t)need_len, 4096u);
     size_t a_len = (size_t)(a_end - a_off);
 
-    void *abuf = NULL;
-    if (posix_memalign(&abuf, 4096u, a_len) != 0 || !abuf) {
+    void *abuf = xnf8_aligned_alloc_4k(a_len);
+    if (!abuf) {
         return XNF8_ERR_NOMEM;
     }
 
@@ -1020,26 +1083,28 @@ static int pread_aligned_direct(int fd, uint64_t file_size, uint64_t off, size_t
     size_t done = 0u;
     size_t need_end = lead + need_len;
     while (done < a_len) {
-        ssize_t n = pread(fd, p + done, a_len - done, (off_t)(a_off + (uint64_t)done));
+        int64_t n = xnf8_pread_once(fd, p + done, a_len - done, a_off + (uint64_t)done);
         if (n < 0) {
+#ifndef _WIN32
             if (errno == EINTR) continue;
-            free(abuf);
+#endif
+            xnf8_aligned_free_4k(abuf);
             return XNF8_ERR_IO;
         }
         if (n == 0) {
             /* Clean short read at EOF is allowed as long as requested bytes were read. */
             if (done >= need_end) break;
-            free(abuf);
+            xnf8_aligned_free_4k(abuf);
             return XNF8_ERR_IO;
         }
         done += (size_t)n;
     }
     if (done < need_end) {
-        free(abuf);
+        xnf8_aligned_free_4k(abuf);
         return XNF8_ERR_IO;
     }
     memcpy(dst, p + lead, need_len);
-    free(abuf);
+    xnf8_aligned_free_4k(abuf);
     return XNF8_OK;
 }
 

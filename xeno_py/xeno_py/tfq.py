@@ -122,6 +122,8 @@ def decode_tfq_exact(blob: bytes) -> np.ndarray:
     pos += _T2_STRUCT.size
     if len(blob) < pos + payload_len + off_len:
         raise ValueError("Truncated XTFQ Tier-2 lossless residual")
+    if payload_len < 8 or off_len == 0 or (off_len % 8) != 0:
+        raise ValueError(f"Invalid XTFQ Tier-2 sizes (payload={payload_len}, off={off_len})")
     payload = np.frombuffer(blob, dtype=np.uint8, count=payload_len, offset=pos)
     off_bytes = blob[pos + payload_len : pos + payload_len + off_len]
     residual_u16 = v7.decompress_bf16(payload, off_bytes, rows * cols).reshape(rows, cols)

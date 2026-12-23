@@ -158,7 +158,7 @@ def check_fitq(vectors_path: Path, plant_fault: bool) -> bool:
         "  return 0; }",
     ]
 
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         src, exe = Path(d) / "fitq_chk.c", Path(d) / "fitq_chk.exe"
         src.write_text("\n".join(lines) + "\n", encoding="utf-8")
         # Check strict C99 scalar first, then AVX2 parity
@@ -198,47 +198,15 @@ def check_fitq(vectors_path: Path, plant_fault: bool) -> bool:
 
 
 def check_xnf8(plant_fault: bool) -> bool:
-    if sys.platform == "win32":
-        # core/xeno_fp8.c uses POSIX pread/pwrite/sysconf/fsync/posix_memalign;
-        # audit portable XNF8 integrity primitive (core/xeno_crc32c_heal.h) on Windows.
-        with tempfile.TemporaryDirectory() as d:
-            src = Path(d) / "crc_chk.c"
-            exe = Path(d) / "crc_chk.exe"
-            flip = "buf[17] ^= 0x01u;" if plant_fault else ""
-            src.write_text(
-                '#include <stdio.h>\n#include <stdint.h>\n#include "crc32c.h"\n'
-                "int main(void) {\n"
-                "  crc32c_init();\n"
-                "  uint8_t buf[64];\n"
-                "  for (int i = 0; i < 64; i++) buf[i] = (uint8_t)(i * 37u + 11u);\n"
-                "  uint32_t want = crc32c(0u, buf, 64);\n"
-                "  if (crc32c_sw(0u, buf, 64) != want) { printf(\"sw/hw mismatch\\n\"); return 2; }\n"
-                f"  {flip}\n"
-                "  uint32_t got = crc32c(0u, buf, 64);\n"
-                "  if (got != want) { printf(\"crc mismatch want=%08X got=%08X\\n\", want, got); return 1; }\n"
-                "  printf(\"crc=%08X\\n\", got);\n"
-                "  return 0;\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            r = subprocess.run(
-                ["gcc", "-O2", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 f"-I{ROOT / 'core'}", str(src), "-o", str(exe)],
-                capture_output=True, text=True,
-            )
-            if r.returncode:
-                print(f"[XNF8/CRC32C] COMPILE FAIL:\n{r.stderr}")
-                return False
-            res = subprocess.run([str(exe)], capture_output=True, text=True)
-            if res.returncode != 0:
-                print(f"[XNF8/CRC32C] FAIL ({res.stdout.strip()})")
-                return False
-            print(f"[XNF8/CRC32C] PASS (win32 portable integrity check, {res.stdout.strip()}; full xeno_fp8.c requires POSIX)")
-            return True
-    with tempfile.TemporaryDirectory() as d:
-        dll = Path(d) / "xeno_fp8_chk.dll"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        dll_name = "xeno_fp8_chk.dll" if sys.platform == "win32" else "libxeno_fp8_chk.so"
+        dll = Path(d) / dll_name
         cmd = ["gcc", "-O3", "-std=c99", "-shared", f"-I{ROOT / 'core'}",
                str(ROOT / "core" / "xeno_fp8.c"), "-o", str(dll)]
+        if sys.platform != "win32":
+            cmd.extend(["-fPIC", "-lpthread"])
+        else:
+            cmd.append("-lpthread")
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             print(f"[XNF8] COMPILE FAIL:\n{r.stderr}")
@@ -274,6 +242,13 @@ def check_xnf8(plant_fault: bool) -> bool:
             pkt[len(pkt) - 1] ^= 0x01
         out_buf = ctypes.create_string_buffer(rows * row_bytes)
         rc = lib.xnf8_decompress_group(bytes(pkt), len(pkt), rows, out_buf, rows * row_bytes)
+        if sys.platform == "win32":
+            try:
+                _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                _k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+                _k32.FreeLibrary(ctypes.c_void_p(lib._handle))
+            except Exception:
+                pass
         if rc != 0:
             print(f"[XNF8] FAIL (CRC32C/decoder rejected packet rc={rc})")
             return False
@@ -284,24 +259,25 @@ def check_xnf8(plant_fault: bool) -> bool:
         return True
 
 
-def check_xtfq(plant_fault: bool) -> bool:
+def check_xtfq(plant_fault: bool, corrupt_offset: bool = False) -> bool:
     rng = np.random.default_rng(7)
     w_f32 = (rng.standard_normal((32, 64)) * 0.2).astype(np.float32)
     w_u16 = (w_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
     blob = bytearray(tfq.encode_tfq(w_u16, seed=42))
-    if plant_fault:
-        # Flip 1 bit inside the active Tier-2 compressed payload (right after header,
-        # Tier-1 absmax+packed, and T2 length header) rather than padded BLK tail or off_bytes.
-        # Note: flipping off_bytes exposes an unchecked OOB access violation in xeno_core.dll.
+    if corrupt_offset:
+        blob[-5] ^= 0x01
+    elif plant_fault:
         t2_payload_off = tfq._HDR_STRUCT.size + 32 * 4 + 32 * (64 // 2) + tfq._T2_STRUCT.size
         blob[t2_payload_off + 32] ^= 0x01
     try:
         dec = tfq.decode_tfq_exact(bytes(blob))
     except Exception as exc:
-        print(f"[XTFQ] FAIL (decoder raised {type(exc).__name__}: {exc})")
+        tag = "XTFQ-OFF" if corrupt_offset else "XTFQ"
+        print(f"[{tag}] FAIL (decoder raised {type(exc).__name__}: {exc})")
         return False
     if not np.array_equal(dec, w_u16):
-        print("[XTFQ] FAIL (bit-exact BF16 mismatch after decode_tfq_exact)")
+        tag = "XTFQ-OFF" if corrupt_offset else "XTFQ"
+        print(f"[{tag}] FAIL (bit-exact BF16 mismatch after decode_tfq_exact)")
         return False
     print(f"[XTFQ] PASS (bit-exact BF16 round-trip, {len(blob)} B container)")
     return True
@@ -332,7 +308,7 @@ def main() -> int:
     ap.add_argument("--vectors", type=Path, default=ROOT / "tests" / "fitq_vectors.txt")
     ap.add_argument(
         "--plant-fault",
-        choices=("none", "all", "fitq", "xnf8", "xtfq", "drafter"),
+        choices=("none", "all", "fitq", "xnf8", "xtfq", "xtfq-off", "drafter"),
         default="none",
         help="Plant 1-bit fault in selected suite(s) (must exit 1).",
     )
@@ -345,6 +321,8 @@ def main() -> int:
         "xtfq": check_xtfq(plant_fault=(pf in ("all", "xtfq"))),
         "drafter": check_drafter(plant_fault=(pf in ("all", "drafter"))),
     }
+    if pf in ("all", "xtfq-off"):
+        results["xtfq-off"] = check_xtfq(plant_fault=False, corrupt_offset=True)
     if pf == "all":
         caught = [k for k, ok in results.items() if not ok]
         missed = [k for k, ok in results.items() if ok]

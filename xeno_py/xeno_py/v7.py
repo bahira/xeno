@@ -97,10 +97,51 @@ def _compress(w, fn):
     csz = int(fn(w.ctypes.data, n, out.ctypes.data, off.ctypes.data))
     return out[:csz].copy(), off[: nblk].astype(np.uint64).tobytes()
 
+def _validate_offsets(payload, off_bytes, n):
+    """Validate v7 payload & block offset table before entering native C code.
+
+    Prevents out-of-bounds reads/writes (0xC0000005 / SIGSEGV) on corrupted
+    ``off_bytes`` or truncated payloads.
+    """
+    import numpy as np
+
+    if n < 0:
+        raise ValueError(f"v7 element count must be >= 0, got {n}")
+    if len(off_bytes) % 8 != 0:
+        raise ValueError(f"v7 off_bytes length must be a multiple of 8, got {len(off_bytes)}")
+    nblk = len(off_bytes) // 8
+    if n == 0:
+        return nblk, None
+    need_blk = (n + BLK - 1) // BLK
+    if nblk < need_blk:
+        raise ValueError(f"v7 offset table has {nblk} blocks, need >= {need_blk} for n={n}")
+    pay_u8 = payload if (isinstance(payload, np.ndarray) and payload.dtype == np.uint8) else np.frombuffer(payload, dtype=np.uint8)
+    pay_len = int(pay_u8.size)
+    off = np.frombuffer(off_bytes, dtype=np.uint64)
+    if pay_len < 8:
+        raise ValueError(f"v7 payload too small ({pay_len} B)")
+    # Block offsets must be monotonic and leave room for the 8-byte block header.
+    if int(off[0]) > pay_len - 8 or int(off[nblk - 1]) > pay_len - 8:
+        raise ValueError(f"v7 block offset out of bounds (payload_len={pay_len})")
+    if nblk > 1 and bool(np.any(off[1:] <= off[:-1])):
+        raise ValueError("v7 block offsets are not strictly increasing")
+    for b in range(nblk):
+        o = int(off[b])
+        end = int(off[b + 1]) if b + 1 < nblk else pay_len
+        if end - o < 8:
+            raise ValueError(f"v7 block {b} truncated ({end - o} B < 8 B header)")
+        mode = int(pay_u8[o])
+        if mode not in (0, 1, 2, 3):
+            raise ValueError(f"v7 block {b} has invalid mode byte {mode}")
+        if mode == 2 and (end - o) < 8 + BLK * 2:
+            raise ValueError(f"v7 raw block {b} truncated ({end - o} B < {8 + BLK * 2} B)")
+    return nblk, off
+
 def _decompress(payload, off_bytes, n, fn):
     import numpy as np
-    nblk = len(off_bytes) // 8
-    off = np.frombuffer(off_bytes, dtype=np.uint64)
+    if n == 0:
+        return np.empty(0, dtype=np.uint16)
+    nblk, off = _validate_offsets(payload, off_bytes, n)
     out = np.empty(nblk * BLK, dtype=np.uint16)
     fn(payload.ctypes.data, off.ctypes.data, nblk * BLK, out.ctypes.data)
     return out[:n]
@@ -142,6 +183,7 @@ def decompress_bf16_into(payload, off_bytes, n, out, *, fn=None):
     if n % BLK:
         raise ValueError(f"{n} elements is not a whole number of {BLK}-element blocks")
     if n:
+        _validate_offsets(payload, off_bytes, int(n))
         fn(_addr(payload), _addr(off_bytes), int(n), _addr(out))
     return out
 

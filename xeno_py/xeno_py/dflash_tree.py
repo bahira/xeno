@@ -31,6 +31,7 @@ __all__ = [
     "HybridConvKVState",
     "HotTierVocabHead",
     "AdaptiveSpecBudget",
+    "verify_drafter_target_binding",
 ]
 
 
@@ -1430,4 +1431,22 @@ class AdaptiveSpecBudget:
             "t_per_tok_us": self.t_per_tok_us,
             "k_current": float(self.k_current),
         }
+
+
+def verify_drafter_target_binding(
+    drafter_target: Mapping[str, Any] | Any,
+    *,
+    target_model_type: str,
+    target_config_sha256: str,
+    target_weights_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate speculative drafter compatibility via ``pack_store.verify_drafter_pair``."""
+    from .pack_store import verify_drafter_pair
+
+    return verify_drafter_pair(
+        drafter_target,
+        target_model_type=target_model_type,
+        target_config_sha256=target_config_sha256,
+        target_weights_sha256=target_weights_sha256,
+    )
 

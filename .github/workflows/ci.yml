@@ -366,3 +366,15 @@ jobs:
           PY
       - name: Bench regression-budget parser
         run: python -m pytest tests/test_bench_regression.py -q
+      - name: FITQ/XNF8/XTFQ/drafter.target conformance & plant-fault gate
+        if: matrix.python-version == '3.12'
+        run: |
+          python tools/check_xeno_spec.py
+          if python tools/check_xeno_spec.py --plant-fault all; then
+            echo "ERROR: --plant-fault all must exit 1!"
+            exit 1
+          else
+            rc=$?
+            echo "plant-fault exit=$rc"
+            [ "$rc" -eq 1 ] || exit 1
+          fi

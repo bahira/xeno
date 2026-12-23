@@ -63,3 +63,15 @@ def test_tfq_tier1_fwht_beats_naive_q4_on_outlier_channels():
 
     assert fwht_rmse < naive_rmse * 0.85, f"Expected FWHT Q4 RMSE < 0.85*naive ({fwht_rmse:.4f} vs {naive_rmse:.4f})"
     assert np.array_equal(decode_tfq_exact(blob), w_u16)
+
+
+def test_tfq_corrupted_offsets_raise_value_error_not_crash():
+    import pytest
+
+    rng = np.random.default_rng(11)
+    w_u16 = _f32_to_bf16_bits(rng.standard_normal((32, 64)).astype(np.float32) * 0.1)
+    blob = bytearray(encode_tfq(w_u16, seed=42))
+    # Flip 1 bit inside the trailing uint64 v7 offset table (previously caused 0xC0000005 crash).
+    blob[-5] ^= 0x01
+    with pytest.raises(ValueError, match="v7"):
+        decode_tfq_exact(bytes(blob))
