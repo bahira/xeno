@@ -26,9 +26,10 @@ static void usage(const char *prog) {
     fprintf(stderr,
         "Usage:\n"
         "  %s pack   IN.bin OUT.xnf8 [--group-rows N] [--threads T] [--verify]\n"
+        "  %s merge  R0.xnf8 R1.xnf8 OUT.xnf8 [--threads N] [--verify]\n"
         "  %s verify IN.bin OUT.xnf8\n"
         "  %s info   FILE.xnf8\n",
-        prog, prog, prog);
+        prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -67,6 +68,41 @@ int main(int argc, char **argv) {
                (unsigned long long)raw_b, (unsigned long long)out_b,
                pct, (double)(raw_b > out_b ? raw_b - out_b : 0) / 1e9,
                dt, gbs, verify ? "bit-exact" : "off");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "merge") == 0 && argc >= 5) {
+        const char *r0_p = argv[2];
+        const char *r1_p = argv[3];
+        const char *out_p = argv[4];
+        int threads = 0;
+        int verify = 0;
+        for (int i = 5; i < argc; ++i) {
+            if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+                threads = (int)strtol(argv[++i], NULL, 10);
+            } else if (strcmp(argv[i], "--verify") == 0) {
+                verify = 1;
+            } else {
+                usage(argv[0]);
+                return 2;
+            }
+        }
+        uint64_t total_rows = 0, out_b = 0;
+        double t0 = now_sec();
+        int rc = xnf8_merge_shards(r0_p, r1_p, out_p, threads, verify, &total_rows, &out_b);
+        double dt = now_sec() - t0;
+        if (rc != XNF8_OK) {
+            fprintf(stderr, "xeno-xnf8 merge failed: rc=%d\n", rc);
+            return 1;
+        }
+        double raw_b = (double)XNF8_HEADER_BYTES + (double)total_rows * (double)XNF8_ROW_BYTES;
+        double gbs = (dt > 0.0) ? ((double)out_b / 1e9 / dt) : 0.0;
+        printf("MERGE OK: %s + %s -> %s | rows=%llu | xnf8=%llu B (%.2f%%) | %.2fs (%.2f GB/s out) | verify=%s\n",
+               r0_p, r1_p, out_p,
+               (unsigned long long)total_rows,
+               (unsigned long long)out_b,
+               raw_b > 0.0 ? (100.0 * (double)out_b / raw_b) : 0.0,
+               dt, gbs, verify ? "spot-check OK" : "off");
         return 0;
     }
 

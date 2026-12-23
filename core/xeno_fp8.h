@@ -236,6 +236,54 @@ void xnf8_step_cache_reset_gen(Xnf8StepPrefetchCache *cache);
 int  xnf8_step_cache_put(Xnf8StepPrefetchCache *cache, uint64_t key, const uint8_t *data, size_t len);
 int  xnf8_step_cache_get(Xnf8StepPrefetchCache *cache, uint64_t key, uint8_t *dst, size_t dst_cap, size_t *out_len);
 
+/*
+ * Scatter-decode sorted global rows from pre-fetched multi-extent I/O buffers
+ * into contiguous 264-byte output rows using a persistent pthread worker pool.
+ *
+ * For tiny batches (< 64 rows), executes inline on the calling thread with zero
+ * mutex/condvar overhead. Pass num_threads = 0 for auto min(16, nprocs).
+ */
+typedef struct {
+    uint64_t off;
+    uint64_t len;
+    size_t   at;
+} xnf8_io_extent_t;
+
+int xnf8_scatter_rows_mt(
+    const uint8_t *io_buf,
+    size_t io_buf_len,
+    const xnf8_io_extent_t *exts,
+    size_t n_exts,
+    const uint32_t *sector_off,
+    uint64_t data_off,
+    uint64_t shard_lo,
+    uint64_t shard_hi,
+    uint32_t group_rows,
+    const uint64_t *sorted_global_rows,
+    size_t n_rows,
+    uint8_t *dst_rows,
+    int num_threads /* 0 = auto min(16, nprocs) */
+);
+
+/*
+ * Merge two contiguous XNF8 shards [0, split) and [split, total_rows) into a
+ * single TP=1 shard [0, total_rows).
+ *
+ * Fast-copies r0's aligned leading groups verbatim (zero decompression), then
+ * re-slices r0's partial tail group (if split % group_rows != 0) together with
+ * streamed chunks of r1 onto aligned group_rows boundaries. Uses
+ * POSIX_FADV_DONTNEED (and sync_file_range on Linux) to keep page-cache bloat ~0.
+ */
+int xnf8_merge_shards(
+    const char *r0_path,
+    const char *r1_path,
+    const char *out_path,
+    int threads,
+    int verify,
+    uint64_t *out_total_rows,
+    uint64_t *out_xnf8_bytes
+);
+
 #ifdef __cplusplus
 }
 #endif
