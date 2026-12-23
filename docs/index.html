@@ -526,6 +526,31 @@ footer a { color: var(--text-muted); }
   </div>
 </section>
 
+<section id="stack-2026-12-23">
+  <h2>FITQ AVX2, UE8M0 Scales, EcoSpec &amp; Spec Audit (2026-12-23)</h2>
+  <p class="sec-lead">Shipped on <code>main</code> (<code>c13ce63</code>, <code>435705a</code>, <code>586be89</code>, <code>1687c78</code>, <code>4532ca9</code>). Local CPU numbers measured on i7-7660U (AVX2); DGX Spark <code>GB10</code> recipe keeps <code>zero_copy=0</code>.</p>
+  <div class="grid-3">
+    <div class="card">
+      <h3>FITQ C99/AVX2 &amp; Direct-INT8</h3>
+      <div class="pill-row"><span class="pill ok">19/19 &sect;6.8 Vectors</span><span class="pill info">Zero LUT</span></div>
+      <p><code>core/xeno_fitq.h</code> &amp; <code>benchmarks/bench_fitq_avx2.c</code>: <code>t2</code>&ndash;<code>t6</code> SWAR tile decoder + fused INT8 GEMV (<code>int8 maxErr = 0</code>).</p>
+      <p class="mono" style="color:var(--accent)">0.338&ndash;0.921 ns/w (40&ndash;179&times;) &middot; t4 M=16: 1.98&times; vs m8b</p>
+    </div>
+    <div class="card">
+      <h3>UE8M0, XNF8 MT &amp; EcoSpec</h3>
+      <div class="pill-row"><span class="pill ok">5/6 Layers Won</span><span class="pill purp">16T Scatter</span></div>
+      <p><code>bench_ue8m0_scales.c</code> (<code>XNF8-row</code> 3.89&ndash;4.69&times; vs <code>s2_col_s2</code> 1.5&ndash;1.7&times; faster decode), <code>XNF8</code> 16-thread row scatter &amp; <code>TP=2&rarr;TP=1</code> merger, <code>EcoSpecSignatureTable</code> (256 KiB), and <code>recipes/mistral5-nano-dgx-spark/</code>.</p>
+      <p class="mono" style="color:var(--accent-3)">s2_col_s2: 0.58&ndash;0.65 ns/scale (O(1) KG&ge;16)</p>
+    </div>
+    <div class="card">
+      <h3>Spec Audit Gate &amp; Safety Fix</h3>
+      <div class="pill-row"><span class="pill ok">5/5 Faults Caught</span><span class="pill warn">Win32 xeno_fp8</span></div>
+      <p><code>tools/check_xeno_spec.py</code> wired into CI (<code>--plant-fault all</code>), <code>v7._validate_offsets</code> fixing OOB <code>0xC0000005</code> crash, <code>drafter.target</code> SHA-256 binding, and MCP <code>avx512</code>/<code>neon</code> health fields.</p>
+      <p class="mono" style="color:var(--accent-warn)">pytest 29/29 + 14/14 &middot; HESTON-1/2 corrigenda</p>
+    </div>
+  </div>
+</section>
+
 <section id="benchmarks">
   <h2>Measured &amp; Verified Telemetry</h2>
   <div class="grid-2">
@@ -590,7 +615,7 @@ footer a { color: var(--text-muted); }
 </section>
 
     <footer>
-      <div><strong>XENO</strong> &middot; Updated <code>2026-12-22</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div><strong>XENO</strong> &middot; Updated <code>2026-12-23</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
       <div>
         <a href="https://github.com/bahira/xeno">Source on GitHub</a>
         &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a>

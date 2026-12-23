@@ -221,6 +221,17 @@ Verified MD5 parity: **`11/11`** files identical with `bahira/xeno-osfs` (`tests
 | **`DS41-Fast` Lossless Jewels** (`48da6b7`) | `core/xeno_ds41_jewels.h`, `core/xeno_fp8.c`, `xeno_py/xeno_py/{tage_ras,ds41_jewels}.py` | C99 **`51545 checks`** · `test_xnf8` **`10/10`** · `pytest` **`39/39`** | Split-Nibble INT8 `256/256` bijection (`0` misses, `3.6%` exact evals), Philox4x32 Gumbel-Max (`50000` samples, `0` violations, zero `log()`), `UE8M0` hybrid `XNF8_SC_DELTA_SPAN 3u`, `Xnf8StepPrefetchCache`, `MoE-TETRIS`, `NaN/Inf` quarantine |
 | **`SimpleLoop` Runtime** (`d1fb295`) | `core/xeno_loop_engine.h`, `xeno_py/xeno_py/loop_runtime.py` | C99 AVX2 & scalar **`19076 checks, 0 fails`** · `pytest` **`30/30`** · CI `50974683457` **`9/9`** (incl. `macos-arm64`) | `bf16_split3` **`1024/1024 bit-exact`**, depth-sorted prefix batcher, `mean+last` depth head, `O(1)` sparse state ckpt, `LFlashModeChooser`, `LoopKV` XOR-delta+`v7` ratio **`0.5574`** vs `0.6621` no-XOR (`memcmp == 0`) |
 
+## 2026-12-23 Update: `XNF8` MT Scatter, `FITQ` AVX2, `UE8M0` `s2_col_s2`, `EcoSpec` & Conformance Gate
+
+| Milestone / Commit | File(s) | Verified Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **`XNF8` MT Scatter & Merger** (`c13ce63`) | `core/xeno_fp8.{h,c}`, `cli/xeno_xnf8.c`, `tests/test_xnf8.c` | C99 `test_xnf8` PASS | 16-thread persistent-pool row scatter & zero-bin `TP=2 → TP=1` shard merger |
+| **MCP SIMD Health** (`435705a`) | `tools/xeno_xpv4_mcp.c`, `tests/test_xpv4_mcp.py` | `pytest` PASS | Exposes `avx512` and `neon` SIMD fields in `xeno-xpv4-mcp --health` |
+| **`FITQ` C99/AVX2 & Direct-INT8** (`586be89`) | `core/xeno_fitq.h`, `tests/fitq_vectors.txt`, `benchmarks/bench_fitq_avx2.c` | **`19/19`** §6.8 vectors · **`0.338–0.921 ns/w`** AVX2 (**`40×–179×`** vs scalar) · `maxErr=0` | `t2`–`t6` zero-LUT SWAR decoder; `[4864×896], M=16`: `t4=5.313 ms` (**`1.98×`** vs `m8b=10.501 ms`) |
+| **`UE8M0` `s2_col_s2` vs `XNF8` & `EcoSpec`** (`586be89`) | `benchmarks/bench_ue8m0_scales.c`, `xeno_py/xeno_py/expert_pager.py`, `recipes/mistral5-nano-dgx-spark/` | `XNF8-row` beats `s2_col_s2` on **5/6** real Qwen2.5-0.5B layers (**`3.89×–4.69×`** vs `3.49×–3.81×`) | `s2_col_s2` decodes **`1.5–1.7×` faster** (`0.58–0.65 ns/scale`, `O(1)` stride for `KG≥16`); `EcoSpecSignatureTable` (256 KiB `bit_count()`); DGX Spark `GB10` recipe (`zero_copy=0`) |
+| **Conformance Gate & `v7` Safety Fix** (`1687c78`) | `tools/check_xeno_spec.py`, `xeno_py/xeno_py/{v7,tfq,dflash_tree}.py`, `core/xeno_fp8.c`, `.github/workflows/ci.yml` | Normal `exit 0` · `--plant-fault all` **`5/5` caught** · `pytest` **`29/29`** + **`14/14`** | Fixes `0xC0000005` OOB crash on corrupted `v7` `off_bytes`; adds Win32 shims in `core/xeno_fp8.c` & `verify_drafter_target_binding` |
+| **2026-12-20 Docs Merge** (`4532ca9`) | `docs/{SESSION_BILAN,XVM_RAMCAP_STATUS,CI_R1LID_J15_RESULTS,PAPERS_FORMATTING_AUDIT}_2026-12-20.md`, `papers/pdf/CORRIGENDUM-UPLOAD-2026-12-20.md` | Verified docs only | Merges XVM `fileno()` RSS note & `HESTON-1/2` corrigenda; excludes stripped pypdf PDFs/MDs |
+
 ## XENO Ecosystem
 
 | Repository | Role | Live GitHub Pages |
