@@ -16,7 +16,12 @@ import numpy as np
 
 from . import v7
 
-__all__ = ["CompressedExpertStore", "ExpertPager", "PackedNibbleLRU8Set"]
+__all__ = [
+    "CompressedExpertStore",
+    "ExpertPager",
+    "PackedNibbleLRU8Set",
+    "EcoSpecSignatureTable",
+]
 
 
 class PackedNibbleLRU8Set:
@@ -46,6 +51,89 @@ class PackedNibbleLRU8Set:
             if ((r >> (i * 4)) & 0xF) == 7:
                 return i
         return 7
+
+
+class EcoSpecSignatureTable:
+    """EcoSpec 64-bit token-to-expert signature table & POPCNT tie-breaker.
+
+    Direct CPU port of ``andginja/spark.cu`` ``src/kernels_peagle3_v9.cuh`` §7 (MIT):
+    32,768 entries x 8 B = 256 KiB exact signature table, scoring marginal unique
+    experts via hardware ``POPCNT`` (Python ``int.bit_count()`` == ``__popcll``).
+    """
+
+    DEFAULT_ENTRIES = 32768
+
+    def __init__(self, entries: int = DEFAULT_ENTRIES) -> None:
+        if entries <= 0 or (entries & (entries - 1)) != 0:
+            raise ValueError(f"entries must be a positive power of two, got {entries}")
+        self.entries = int(entries)
+        self._mask = self.entries - 1
+        self.table = [0] * self.entries
+
+    @staticmethod
+    def marginal_experts(active_mask: int, cand_sig: int) -> int:
+        """Count newly activated expert bits: popcount(cand_sig & ~active_mask)."""
+        return (int(cand_sig) & ~int(active_mask)).bit_count()
+
+    def set_sig(self, tok_id: int, sig64: int) -> None:
+        self.table[int(tok_id) & self._mask] = int(sig64) & 0xFFFFFFFFFFFFFFFF
+
+    def lookup(self, tok_id: int) -> int:
+        return self.table[int(tok_id) & self._mask]
+
+    @classmethod
+    def from_token_experts(cls, token_to_experts, entries: int = DEFAULT_ENTRIES) -> "EcoSpecSignatureTable":
+        """Build signatures from a mapping ``{tok_id: iterable_of_expert_ids}`` (mod 64 bitset)."""
+        inst = cls(entries=entries)
+        for tok_id, eids in dict(token_to_experts).items():
+            sig = 0
+            for eid in eids:
+                sig |= 1 << (int(eid) & 63)
+            inst.set_sig(int(tok_id), sig)
+        return inst
+
+    def tiebreak_and_prune(
+        self,
+        init_active_mask: int,
+        top1_tok,
+        top1_logp,
+        top2_tok=None,
+        top2_logp=None,
+        tie_eps: float = 0.15,
+        max_marginal_cost=None,
+    ):
+        """Select near-tie drafts minimizing marginal unique experts and optionally flag prunes.
+
+        Matches ``k_p3_ecospec_tiebreak_and_prune`` semantics:
+        for slot ``m``, if ``(logp1 - logp2) <= tie_eps`` and ``c2 < c1``, picks ``top2_tok[m]``.
+        Returns ``(chosen_tok, marginal_cost, final_mask, keep_flags)``.
+        """
+        mask = int(init_active_mask) & 0xFFFFFFFFFFFFFFFF
+        chosen = []
+        costs = []
+        keep = []
+        has_t2 = top2_tok is not None and top2_logp is not None
+        for m in range(len(top1_tok)):
+            t1 = int(top1_tok[m])
+            p1 = float(top1_logp[m])
+            s1 = self.lookup(t1)
+            c1 = self.marginal_experts(mask, s1)
+            pick, pick_sig, pick_cost = t1, s1, c1
+            if has_t2:
+                t2 = int(top2_tok[m])
+                p2 = float(top2_logp[m])
+                if (p1 - p2) <= float(tie_eps):
+                    s2 = self.lookup(t2)
+                    c2 = self.marginal_experts(mask, s2)
+                    if c2 < c1:
+                        pick, pick_sig, pick_cost = t2, s2, c2
+            chosen.append(pick)
+            costs.append(pick_cost)
+            is_kept = True if max_marginal_cost is None else (pick_cost <= int(max_marginal_cost))
+            keep.append(is_kept)
+            if is_kept:
+                mask |= pick_sig
+        return chosen, costs, mask, keep
 
 
 class CompressedExpertStore:
@@ -212,6 +300,24 @@ class ExpertPager:
             if used >= self.budget:
                 break
         return pinned
+
+    def score_draft_overlap(self, candidate_expert_ids):
+        """EcoSpec helper: count ``(hits, cold_misses)`` against currently resident experts."""
+        with self._lock:
+            resident = set(self._cache.keys())
+        hits = 0
+        misses = 0
+        seen = set()
+        for eid in candidate_expert_ids:
+            k = int(eid)
+            if k in seen:
+                continue
+            seen.add(k)
+            if k in resident:
+                hits += 1
+            else:
+                misses += 1
+        return hits, misses
 
     def close(self):
         self._pool.shutdown(wait=True)

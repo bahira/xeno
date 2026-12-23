@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -17,6 +18,10 @@ __all__ = [
     "DEFAULT_LEAKED_MARKERS",
     "PackVerificationError",
     "UnvalidatedPackError",
+    "DrafterTargetRef",
+    "compute_config_sha256",
+    "compute_weights_sha256",
+    "verify_drafter_pair",
     "SealedPackManifest",
     "deduplicate_shared_shards",
     "PackProcessGuard",
@@ -46,6 +51,132 @@ class PackVerificationError(ValueError):
 
 class UnvalidatedPackError(PackVerificationError):
     """Raised when loading an unsealed pack without explicit opt-in."""
+
+
+def _is_lower_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def compute_config_sha256(config_bytes_or_obj: bytes | str | Dict[str, Any]) -> str:
+    """Compute canonical SHA-256 identity for a model ``config.json``."""
+    if isinstance(config_bytes_or_obj, bytes):
+        data = config_bytes_or_obj
+    elif isinstance(config_bytes_or_obj, str):
+        data = config_bytes_or_obj.encode("utf-8")
+    else:
+        data = json.dumps(config_bytes_or_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_weights_sha256(tensor_records: Dict[str, Any], payload_sha256: Optional[str] = None) -> str:
+    """Compute weight identity decoupled from mutable header metadata (FITQ §4.2.1 style).
+
+    Header-only edits (descriptions, stats, tags) do NOT change ``weights_sha256``;
+    any change to a tensor record or payload digest changes it.
+    """
+    body: Dict[str, Any] = {"tensors": tensor_records}
+    if payload_sha256 is not None:
+        if not _is_lower_sha256(payload_sha256):
+            raise PackVerificationError(f"Malformed payload_sha256: {payload_sha256!r}")
+        body["payload_sha256"] = payload_sha256
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+@dataclass(frozen=True)
+class DrafterTargetRef:
+    """FITQ §4.2.4 ``drafter.target`` binding for speculative drafter/target compatibility."""
+
+    model_type: str
+    config_sha256: str
+    weights_sha256: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, str]:
+        out = {
+            "model_type": self.model_type,
+            "config_sha256": self.config_sha256,
+        }
+        if self.weights_sha256 is not None:
+            out["weights_sha256"] = self.weights_sha256
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "DrafterTargetRef":
+        if not isinstance(data, dict):
+            raise PackVerificationError("drafter.target must be a mapping")
+        model_type = data.get("model_type")
+        cfg_sha = data.get("config_sha256")
+        w_sha = data.get("weights_sha256")
+        if not isinstance(model_type, str) or not model_type.strip():
+            raise PackVerificationError("drafter.target.model_type must be a non-empty string")
+        if not _is_lower_sha256(cfg_sha):
+            raise PackVerificationError(
+                f"drafter.target.config_sha256 must be 64 lowercase hex digits, got {cfg_sha!r}"
+            )
+        if w_sha is not None and not _is_lower_sha256(w_sha):
+            raise PackVerificationError(
+                f"drafter.target.weights_sha256 must be 64 lowercase hex digits, got {w_sha!r}"
+            )
+        return cls(model_type=model_type, config_sha256=cfg_sha, weights_sha256=w_sha)
+
+
+def verify_drafter_pair(
+    drafter_target: DrafterTargetRef | Dict[str, Any],
+    *,
+    target_model_type: str,
+    target_config_sha256: str,
+    target_weights_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate a speculative drafter against its target model (FITQ §4.2.4 rules).
+
+    - Always requires exact ``model_type`` and lowercase 64-hex ``config_sha256`` match.
+    - If ``drafter_target.weights_sha256`` is present, requires exact match against
+      ``target_weights_sha256`` (pinned pair); otherwise accepts any quantization sharing
+      ``(model_type, config_sha256)`` (generic pair).
+    """
+    ref = (
+        drafter_target
+        if isinstance(drafter_target, DrafterTargetRef)
+        else DrafterTargetRef.from_dict(drafter_target)
+    )
+    if not isinstance(target_model_type, str) or not target_model_type.strip():
+        raise PackVerificationError("target model_type must be a non-empty string")
+    if not _is_lower_sha256(target_config_sha256):
+        raise PackVerificationError(
+            f"target config_sha256 must be 64 lowercase hex digits, got {target_config_sha256!r}"
+        )
+    # Re-validate even if constructed directly via DrafterTargetRef(...)
+    DrafterTargetRef.from_dict(ref.to_dict())
+
+    if ref.model_type != target_model_type:
+        raise PackVerificationError(
+            f"drafter model_type mismatch: want={ref.model_type!r} have={target_model_type!r}"
+        )
+    if ref.config_sha256 != target_config_sha256:
+        raise PackVerificationError(
+            f"drafter config_sha256 mismatch: want={ref.config_sha256[:12]} have={target_config_sha256[:12]}"
+        )
+    pinned = ref.weights_sha256 is not None
+    if pinned:
+        if not _is_lower_sha256(target_weights_sha256):
+            raise PackVerificationError(
+                "drafter is pinned with weights_sha256, but target weights_sha256 is missing or malformed"
+            )
+        if ref.weights_sha256 != target_weights_sha256:
+            raise PackVerificationError(
+                f"drafter weights_sha256 mismatch: want={ref.weights_sha256[:12]} have={target_weights_sha256[:12]}"
+            )
+    return {
+        "ok": True,
+        "pinned": pinned,
+        "model_type": ref.model_type,
+        "config_sha256": ref.config_sha256,
+        "weights_sha256": ref.weights_sha256,
+    }
 
 
 def _sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:

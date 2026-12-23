@@ -12,12 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "xeno_py"))
 
 from xeno_py.pack_store import (  # noqa: E402
+    DrafterTargetRef,
     PackProcessGuard,
     PackVerificationError,
     SealedPackManifest,
     UnvalidatedPackError,
+    compute_config_sha256,
+    compute_weights_sha256,
     deduplicate_shared_shards,
     evaluate_smoke_gate,
+    verify_drafter_pair,
 )
 
 
@@ -159,3 +163,74 @@ def test_evaluate_smoke_gate_reports_all_failures():
     assert "leaked control markers" in joined
     assert "reasoning channel is empty" in joined
     assert "accepted_per_round" in joined
+
+
+def test_drafter_target_generic_pinned_and_planted_faults():
+    cfg_sha = compute_config_sha256({"model_type": "qwen4_moe", "hidden_size": 2048})
+    tensors = {"layers.0.mlp.w1": {"kind": "packed", "code": "t4", "shape": [256, 256]}}
+    w_sha = compute_weights_sha256(tensors, payload_sha256="a" * 64)
+
+    # Header-only metadata change does NOT alter weights_sha256.
+    assert compute_weights_sha256(tensors, payload_sha256="a" * 64) == w_sha
+    # Changing a record or payload byte DOES alter weights_sha256.
+    changed_tensors = {"layers.0.mlp.w1": {"kind": "packed", "code": "t3", "shape": [256, 256]}}
+    assert compute_weights_sha256(changed_tensors, payload_sha256="a" * 64) != w_sha
+    assert compute_weights_sha256(tensors, payload_sha256=("b" + "a" * 63)) != w_sha
+
+    # Generic unpinned drafter accepts any matching (model_type, config_sha256).
+    generic = DrafterTargetRef(model_type="qwen4_moe", config_sha256=cfg_sha)
+    res_gen = verify_drafter_pair(
+        generic,
+        target_model_type="qwen4_moe",
+        target_config_sha256=cfg_sha,
+        target_weights_sha256="f" * 64,
+    )
+    assert res_gen["ok"] and not res_gen["pinned"]
+
+    # Pinned drafter accepts matching weights_sha256 and rejects 1-nibble fault.
+    pinned = DrafterTargetRef.from_dict(
+        {"model_type": "qwen4_moe", "config_sha256": cfg_sha, "weights_sha256": w_sha}
+    )
+    res_pin = verify_drafter_pair(
+        pinned,
+        target_model_type="qwen4_moe",
+        target_config_sha256=cfg_sha,
+        target_weights_sha256=w_sha,
+    )
+    assert res_pin["ok"] and res_pin["pinned"]
+
+    bad_w_sha = ("0" if w_sha[0] != "0" else "1") + w_sha[1:]
+    with pytest.raises(PackVerificationError, match="weights_sha256 mismatch"):
+        verify_drafter_pair(
+            pinned,
+            target_model_type="qwen4_moe",
+            target_config_sha256=cfg_sha,
+            target_weights_sha256=bad_w_sha,
+        )
+
+    with pytest.raises(PackVerificationError, match="model_type mismatch"):
+        verify_drafter_pair(
+            generic,
+            target_model_type="llama",
+            target_config_sha256=cfg_sha,
+        )
+
+    with pytest.raises(PackVerificationError, match="config_sha256 mismatch"):
+        verify_drafter_pair(
+            generic,
+            target_model_type="qwen4_moe",
+            target_config_sha256="c" * 64,
+        )
+
+    with pytest.raises(PackVerificationError, match="64 lowercase hex"):
+        DrafterTargetRef.from_dict(
+            {"model_type": "qwen4_moe", "config_sha256": cfg_sha.upper()}
+        )
+
+    with pytest.raises(PackVerificationError, match="missing or malformed"):
+        verify_drafter_pair(
+            pinned,
+            target_model_type="qwen4_moe",
+            target_config_sha256=cfg_sha,
+            target_weights_sha256=None,
+        )

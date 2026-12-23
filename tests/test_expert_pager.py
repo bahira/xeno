@@ -130,3 +130,44 @@ def test_pin_cache_complement_handles_zero_and_nonzero_vram_slots():
         assert 0 not in pinned2 and 1 not in pinned2
         assert pager.resident == budget
 
+
+def test_ecospec_signature_table_tiebreak_and_pager_overlap():
+    from xeno_py.expert_pager import EcoSpecSignatureTable
+
+    tbl = EcoSpecSignatureTable.from_token_experts(
+        {
+            10: [1, 2, 3],        # 0x0E
+            11: [4, 5, 6, 7],     # 0xF0 (all cold)
+            12: [1, 2, 8],        # 0x106 (1 cold bit vs 4)
+            13: [9, 10, 11, 12],  # 4 cold bits (pruned if max_marginal_cost=2)
+        }
+    )
+    assert EcoSpecSignatureTable.marginal_experts(0b1110, 0b11110) == 1
+    assert tbl.lookup(10) == (1 << 1) | (1 << 2) | (1 << 3)
+    # Aliasing wraps modulo table size (2^15)
+    assert tbl.lookup(10 + EcoSpecSignatureTable.DEFAULT_ENTRIES) == tbl.lookup(10)
+
+    # Slot 0: near-tie (gap 0.10 <= 0.15) -> switches from tok 11 (4 cold) to tok 12 (1 cold)
+    # Slot 1: wide gap (0.50 > 0.15) -> keeps top-1 tok 13 despite higher cost
+    chosen, costs, final_mask, keep = tbl.tiebreak_and_prune(
+        init_active_mask=tbl.lookup(10),
+        top1_tok=[11, 13],
+        top1_logp=[-0.50, -0.20],
+        top2_tok=[12, 10],
+        top2_logp=[-0.60, -0.70],
+        tie_eps=0.15,
+        max_marginal_cost=2,
+    )
+    assert chosen == [12, 13]
+    assert costs == [1, 4]
+    assert keep == [True, False]
+    assert final_mask == (tbl.lookup(10) | tbl.lookup(12))
+
+    # Pager overlap scoring against resident set
+    store, _ = _make_store(n_experts=6)
+    with ExpertPager(store, budget_bytes=3 * store.raw_bytes(0)) as pager:
+        pager.get(0)
+        pager.get(2)
+        pager.get(4)
+        assert pager.score_draft_overlap([0, 2, 2, 5]) == (2, 1)
+
