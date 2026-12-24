@@ -147,9 +147,10 @@ bench loads the 459 MB safetensors weights directly into device memory once.
 
 CUDA `xvm_v6_dgx_spark.cu` (`-arch=native`, CUDA 13.0.88):
 `XVM-V6-DGX-SPARK: ALL CHECKS PASS`:
-- 1024²: BF16 340.7 GB/s; XBT1 204.6 eff-GB/s (0.60x BF16, err 2.98e-08); TCQ8 14.4 eff-GB/s (cos 0.9501)
-- 4096²: XBT1 168.2 eff-GB/s (1.09x BF16)
-- 8192²: XBT1 **207.4 eff-GB/s (1.28x BF16)**
+- 1024²: BF16 340.1 GB/s; XBT1 208.2 eff-GB/s (0.61x BF16, err 5.96e-08); TCQ8 204.4 eff-GB/s (0.60x, cos 0.9501)
+- 4096²: XBT1 199.8 eff-GB/s (1.26x BF16); TCQ8 425.8 eff-GB/s (2.68x, cos 0.9482)
+- 8192²: XBT1 **209.4 eff-GB/s (1.29x BF16)**; TCQ8 **432.9 eff-GB/s (2.66x, cos 0.9466)**
+(re-measured on the updated vectorized kernels, commit 4dcaf96)
 - B9 Lean4 Bernstein GPU==CPU exact (`max_err=0.00e+00`); B4 Lazarus 1.4 GB/s (385 pages, 3/3 healed); B6 Freivalds EXACT.
 
 Native `tests/osfs_lazy_test.sh` (libxenofs.so rebuilt with gcc aarch64): **28 ✅ / 0 ❌** —
