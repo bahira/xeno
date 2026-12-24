@@ -177,8 +177,12 @@ capped 4,096, fit 80% (3,276) / eval 20% (820):
 
 - Fit: `fit_rectangular_plato_key` on (3276x576, 3276x1024) — **0.32 s**, `s=0.42814`,
   `orth_err=1.33e-15` (d_a=576 < d_b=1024).
-- Adjoint retrieval LFM → Jeeves (eval 820 unseen tokens): **Top-1 76.22%**, **Top-10 89.39%**.
-- Forward retrieval Jeeves → LFM2 (same split): **Top-1 68.78%**, **Top-10 80.73%**.
+- Adjoint retrieval LFM → Jeeves (eval 820 unseen tokens), **reference `xeno_transpose.py` convention**
+  (centered bank, `Q_A_adj = (B_ev - muB) @ R.T`, argmax over the full 32,000-row bank):
+  **Top-1 72.80% (597/820)**, **Top-10 96.10% (788/820)**, `heldout_mean_cosine=0.35303`
+  (random baseline chance = 0.003% Top-1).
+- Forward retrieval Jeeves → LFM2 (same split, centered score): **Top-1 75.12%**,
+  **Top-10 95.37%** (with or without `scale_s`, normalised).
 - Raw-prefix/raw-vocab control was at chance; the 0-rebuild key gives the above without any
   index rebuild (only `R` 576x1024 = ~2.3 MB fp32).
 - Note: the parser script had to pass `--` none: `fit_rectangular_plato_key(X_a, X_b)` takes
