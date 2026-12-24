@@ -77,3 +77,25 @@ Honest limits: no §2 notebook/manifest run, no §4.3 INT4 10M/50M, no §4.4 bat
 xeno-db 12 GiB / xeno-video NVENC / xeno-osfs, no Jeeves-75M. Pushes to
 `bahira/xpv4-cuda-d128`, `bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account
 `Yoann-AA` (archived / no write access): commits are made locally in `/tmp/dgx_repos/`.
+
+### §4.3 INT4 Tier-0 footprint (computed, host)
+
+| N keys | pages+chunks Block (MiB) | + INT4 vectors (MiB) | total (MiB) | FP32 raw (MiB) | ratio |
+|---:|---:|---:|---:|---:|---:|
+| 1.0M | 102.3 | 64.0 | 166.3 | 512.0 | 3.08× |
+| 10.5M | 1,022.7 | 640.0 | 1,662.7 | 5,120.0 | 3.08× |
+| 52.4M | 5,113.3 | 2,560.0 | 8,313.3 | 25,600.0 | 3.08× |
+
+Linearity holds; 50M fits in 8.3 GiB of the 121 GiB unified pool. (Not yet executed
+as a 50M GPU scan — footprint only.)
+
+### §4.4 Batch throughput (`xpv4-cuda-d128` multi-stream, GB10 1M keys)
+
+| B queries (streams) | total_ms | q/s | per-query ms |
+|---:|---:|---:|---:|
+| 1 | 0.122 | 8,163 | 0.122 |
+| 4 | 0.427 | 9,372 | 0.107 |
+| 8 | 0.928 | 8,622 | 0.116 |
+| 16 | 1.782 | 8,981 | 0.111 |
+
+Scaling is flat (~8–9k q/s) — the scan is already bandwidth-bound at B=1 on 1M keys.
