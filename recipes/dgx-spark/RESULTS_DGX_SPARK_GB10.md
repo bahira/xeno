@@ -166,3 +166,34 @@ On GB10 aarch64 the aarch64 build and `verify_demo.py` run were **not completed*
 the venv; build step interrupted). To redo: copy `tests/xeno_full_suite.c` into `video/`,
 guard x86 intrinsics, `gcc -O3 -shared xeno_video.c -o libxeno_video.so`, install OpenCV or
 use a minimal MP4 parser, run `verify_demo.py data/screen.xv data/screen.mp4`.
+
+### §6 Plato's Key (`.plato` v1) real pair on GB10 — Jeeves-95M (576D) ↔ LFM2-350M (1024D)
+
+Using `tools/plato_donor_bridge.py` from `bahira/xeno-arch` (`.plato v1`, 64B header + CRC32C)
+with the two *trained* models already on disk (Jeeves `tok_emb.weight` 32000x576 fp32,
+LFM2-350M `model.embed_tokens.weight` 65536x1024 bf16), shared token strings between the
+Jeeves SentencePiece vocab (32,000) and the LFM2 tokenizer (65,536): **7,565 shared tokens**;
+capped 4,096, fit 80% (3,276) / eval 20% (820):
+
+- Fit: `fit_rectangular_plato_key` on (3276x576, 3276x1024) — **0.32 s**, `s=0.42814`,
+  `orth_err=1.33e-15` (d_a=576 < d_b=1024).
+- Adjoint retrieval LFM → Jeeves (eval 820 unseen tokens): **Top-1 76.22%**, **Top-10 89.39%**.
+- Forward retrieval Jeeves → LFM2 (same split): **Top-1 68.78%**, **Top-10 80.73%**.
+- Raw-prefix/raw-vocab control was at chance; the 0-rebuild key gives the above without any
+  index rebuild (only `R` 576x1024 = ~2.3 MB fp32).
+- Note: the parser script had to pass `--` none: `fit_rectangular_plato_key(X_a, X_b)` takes
+  only the two matrices, and `map_b_to_a_adjoint` divides by `scale_s` (adjoint scale is
+  `1/s`, verified against the formula in `tools/plato_donor_bridge.py`).
+- Vocab-retrieval GEMV cost on Jeeves 32000x576 (CPU, 576-d query): **1.17 ms** per query
+  (73.7 MB fp32, ~63 GB/s); GPU run on GB10 not measured (the shared TensorFold TP=2 left
+  ~2 GB free and torch CUDA init hit OOM during this session).
+- Honest caveat: the *untrained* XENO-Mini (640D, random-init) → Jeeves (576D) key fits
+  fine numerically (s=0.71692, orth_err=2.22e-15, 0.25 s) but adjoint retrieval on 820
+  unseen tokens is at chance (Top-1 0.0%, Top-10 1.2%, cos 0.2770), as expected for a random
+  embedding. Only trained ↔ trained gives the 76–89% figures above.
+- The T4 slide's 1,720 / 2,586 / 619.4 tok/s are `xeno_infer_engine.cu` v2.1 on T4
+  (sm_75) with the 640D XENO-Coder/XENO-Mini `.xeno` v1 artifact (no such `.xeno` v1 file is
+  on this GB10 disk; `xeno_infer_engine.cu` 1803 lines compiles cleanly for
+  `-gencode arch=compute_121,code=sm_121` and `--selftest` passes on GB10:
+  `crc32c=d93b011c f61=13378b5fab6f50b2 last_tok=1 kulisch_err=0.000e+00 det_diffs=0`).
+  No tok/s claimed on GB10.
