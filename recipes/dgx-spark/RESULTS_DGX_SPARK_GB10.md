@@ -125,3 +125,43 @@ logical table fits in 4.3 GiB of unified RAM, and time scales linearly with tile
 Unlike the 2-core WSL audit (page faults made pushdown 0.12–0.37×), on GB10 with a
 warm page cache the pushdown wins 3.65× over raw scanning and 16.2× over
 decompress-everything; warm persistent-map average 0.95 ms/query.
+
+### §6 Jeeves-Small-95M (`Anurich/Jeeves-Small-95M`, 114.75M params) — CUDA `sm_121`
+
+Architecture: Looped Transformer (`D=576, L=22` = 11 early + 1 loop_block x 6 iters + 10 late),
+input injection (`h += loop_input` after each loop iter except last), value residual
+(`v = (1-α)v + α·first_v`, α=sigmoid(`alpha_logit`) per layer), GQA 9/3 `hd=64`,
+interleaved-pair RoPE, SwiGLU, separate LM-head (`tie_word_embeddings:false`).
+
+| Path | tok/s | tokens (greedy, prompt "The capital of France is") | peak mem |
+|---|---:|---|---:|
+| PyTorch fp32 CPU | 13.7 | `8124 31401 299 275 4097 2284 296 275 852 31400` | n/a |
+| PyTorch fp32 CUDA | 158.3 | `8124 31401 299 275 4097 2284 296 275 852 31400` | 478.7 MiB |
+| **CUDA bench fp32 (`sm_121`)** | **252.4** (best of 2) | `8124 31401 299 275 4097 2284 296 275 852 31400` (exact) | ~520 MB |
+
+Note: during these runs the shared GPU (TensorFold TP=2) had only ~2 GB free; one CUDA run
+hit OOM (`cudaErrorMemoryAllocation`), so only successful runs are quoted. The fp32 CUDA
+bench loads the 459 MB safetensors weights directly into device memory once.
+
+### §6 xeno-osfs on GB10 (`sm_121` + aarch64)
+
+CUDA `xvm_v6_dgx_spark.cu` (`-arch=native`, CUDA 13.0.88):
+`XVM-V6-DGX-SPARK: ALL CHECKS PASS`:
+- 1024²: BF16 340.7 GB/s; XBT1 204.6 eff-GB/s (0.60x BF16, err 2.98e-08); TCQ8 14.4 eff-GB/s (cos 0.9501)
+- 4096²: XBT1 168.2 eff-GB/s (1.09x BF16)
+- 8192²: XBT1 **207.4 eff-GB/s (1.28x BF16)**
+- B9 Lean4 Bernstein GPU==CPU exact (`max_err=0.00e+00`); B4 Lazarus 1.4 GB/s (385 pages, 3/3 healed); B6 Freivalds EXACT.
+
+Native `tests/osfs_lazy_test.sh` (libxenofs.so rebuilt with gcc aarch64): **28 ✅ / 0 ❌** —
+LD_PRELOAD + lazy mmap bit-exact, XNF2 shift 0/1, XN2G, corrupt chunk EIO/SIGBUS, XENO-PTE
+switch 145.7 µs (12.1x vs memcpy), XENO-LAZARUS Gauss+MITM bit-exact.
+
+### §6 xeno-video status (honest)
+
+Repo cloned (`bahira/xeno-video`): a lossless RGB24 screen codec in C + Python player; **no
+NVENC/NVDEC in the code** (the TODO note about NVENC does not apply to this implementation).
+`video/xeno_video.c` includes `xeno_full_suite.c` which lives in `bahira/xeno/tests/`.
+On GB10 aarch64 the aarch64 build and `verify_demo.py` run were **not completed** (no cv2 in
+the venv; build step interrupted). To redo: copy `tests/xeno_full_suite.c` into `video/`,
+guard x86 intrinsics, `gcc -O3 -shared xeno_video.c -o libxeno_video.so`, install OpenCV or
+use a minimal MP4 parser, run `verify_demo.py data/screen.xv data/screen.mp4`.
