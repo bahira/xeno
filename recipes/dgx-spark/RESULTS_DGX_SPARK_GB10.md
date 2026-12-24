@@ -51,3 +51,29 @@ python3 xnt.py pack --work ./qwen4-work --mode3 --shards 1-33
 python3 -m pytest tests/test_xnt_generic.py tests/test_xnt_rows.py \
   tests/test_xnt_stream.py tests/test_xeno_inf.py -q
 ```
+
+---
+
+## 5. GB10 Measurement Batch — 2026-12-24 (aarch64, sm_121, CUDA 13.0.88)
+
+Machine: `sparks-1` (GB10, 48 SMs, CC 12.1, 256-bit bus, 121 GiB unified). TensorFold
+TP=2 DeepSeek-V4.1 was resident (~115 GB) during these CPU/small-CUDA runs.
+
+| Item | Result |
+|---|---|
+| §1 bring-up | `uname -m` = `aarch64`; `nvcc` 13.0.88; GB10 CC 12.1, 48 SMs |
+| §1 bandwidth (512 MB, best-of-5) | **read 233.7 / write 191.4 / copy 215.8 GB/s** |
+| §3 NEON (128 MB) | **8.54 GB/s dec** vs 7.99 scalar; enc 4.58 vs 2.68; cross-decode bit-exact; parity 20/20; OpenMP 1t 0.56 → 16t 5.16 GB/s |
+| §4.1 `xpv4-cuda-d128` (sm_121) | `RESULT: PASS` 9/9 configs (`SIGMA` 0.05/0.1/0.3 × `CHUNK` 16/4/1); argmax 704246 exact; chunks 0.258 % / 1.158 % / 35.29 %; 0.203–4.620 ms |
+| §4.2 `xeno-gpu` (sm_121) | `harness05` PASS (0.0187 ms/launch); `harness09` PASS (K=256, K=2048); `top7` 270 GB/s VRAM (1.63× vs raw uint4); `holder_kv` 97.50 % pruned recall 100 % (×78.19); `holder_kv_wave` 98.61 % tiles `memcmp==0` PASS |
+| §4.5 `xpv4-kvrouter-d128` (CPU) | same_set=1, 1.64 % pages fetched, 1.2 ms vs 39 ms |
+| §4.5 `xpv4-moe-d128` (CPU) | 8/8 experts exact, 8.4 ms vs 312.1 ms, PASS |
+| §4.5 `xeno-kv` (CPU) | RoPE-KV 56.28 % memcmp=OK (1539 MiB/s dec); T=32768 system 99.2 % pruned, 0 FalsePruned |
+| §4.5 `xeno-olap-wasm` (native CPU) | 0.25 GiB → 16.95 MiB, ×15.1, 99.85 % pruned |
+| LFM2-350M `.xeno` v3 (CUDA `sm_121`) | 192.9 MB payload resident; generated `874 874 874 874 874 874` = C11 reference; **304.5 tok/s** decode (5 steps, 16.42 ms); PyTorch bf16 CUDA 711.2 MiB peak, 55–149 tok/s (causal_conv1d fallback, shared GPU) |
+
+Honest limits: no §2 notebook/manifest run, no §4.3 INT4 10M/50M, no §4.4 batch q/s, no
+`xpv4-d128` GQA port (unguarded `immintrin.h` on aarch64), no §5 olap-wasm 64 GiB /
+xeno-db 12 GiB / xeno-video NVENC / xeno-osfs, no Jeeves-75M. Pushes to
+`bahira/xpv4-cuda-d128`, `bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account
+`Yoann-AA` (archived / no write access): commits are made locally in `/tmp/dgx_repos/`.

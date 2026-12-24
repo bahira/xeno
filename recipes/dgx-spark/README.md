@@ -18,12 +18,12 @@ This recipe is honest about one hard fact first, then gives you everything that 
 | **Native XNT streaming decode** (`load_xnt_into_model`) | ✅ yes | `xeno_cross.h` uses portable Arm64 decode (`-mcpu=native`, `schedule(dynamic, 4)`, zero-copy `xeno_v7_dec_ptrs`, `>> 12`): **5.82 GB/s** on `mode 3` across all 33 shards, bit-exact (`0` SHA-256 mismatches); see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md) |
 | **Batched CUDA `sm_121` XNT1 decode** (`xeno_xnt_cuda_v3.cu`) | ✅ yes | Single-grid batched shard decoder (`0 B` spill, `40` regs): **38.59 GB/s** kernel (`2.95 s` for `113.64 GB` `mode 3`, peak `40.26 GB/s`, shard 33 `39.0×` vs serial launches); see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md) |
 | **Unpack `.xnt` → `.safetensors` on the Spark** | ✅ yes | Same bit-exact path; unpack now defaults to `shard_name(n)` so `model.safetensors.index.json` resolves directly |
-| **NEON-optimized CPU decode** | ⏳ next step | Portable C path is tuned (`3.18 → 5.82 GB/s` on `mode 3`); hand-tuned NEON kernels remain future work |
+| **NEON-optimized CPU decode** | ✅ done (portable path) | NEON kernels in `xeno_cross.h` (commits `d5a3fbf`/`92f6e7b`): parity `20/20` on aarch64, 128 MB bench **8.54 GB/s dec** vs 7.99 scalar, enc 4.58 vs 2.68, cross-decode bit-exact; OpenMP 1t 0.56 → 16t 5.16 GB/s |
 
 The `.xnt` format and payloads are unchanged. On x86_64 the AVX2 path is used exactly
-as before; on Arm64 the scalar fallback decodes the same bytes bit-exactly. Expect the
-scalar path to be several times slower than AVX2 (throughput on GB10 is not measured
-here yet).
+as before; on Arm64 the scalar/NEON fallback decodes the same bytes bit-exactly. On GB10
+the optimized Arm64 path decodes at **5.82 GB/s** and the `sm_121` CUDA batched kernel at
+**38.59 GB/s** (measured, see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md)).
 
 ---
 
