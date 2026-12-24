@@ -1,0 +1,43 @@
+{
+  "schema": "xeno.top7_gemv_webgpu.v1",
+  "date": "2026-12-25",
+  "shader": "web/xeno_top7_gemv.wgsl",
+  "harness": "web/top7_gemv_webgpu.html",
+  "adapter": {
+    "vendor": "intel",
+    "architecture": "gen-9",
+    "api": "WebGPU (Chromium, Windows)",
+    "timestamp_query": true
+  },
+  "reference": "independent FP64 accumulation over the exact bf16 weights (checked rows)",
+  "timing": "timestamp-query GPU time for both passes, plus wall clock per GEMV; integrated GPU, one machine",
+  "runs": {
+    "small_64x256": {
+      "M": 64, "K": 256, "weights": 16384,
+      "exceptions": 348, "exc_pct": 2.1240,
+      "max_abs_dy_vs_fp64": 4.762e-8,
+      "gpu_ms": 0.0459, "wall_ms": 0.506,
+      "Gweight_per_s_gpu": 0.357
+    },
+    "mid_2048x2048": {
+      "M": 2048, "K": 2048, "weights": 4194304,
+      "exceptions": 89024, "exc_pct": 2.1225,
+      "max_abs_dy_vs_fp64": 2.103e-7,
+      "gpu_ms": 0.983, "wall_ms": 1.157,
+      "Gweight_per_s_gpu": 4.267
+    },
+    "big_4096x4096": {
+      "M": 4096, "K": 4096, "weights": 16777216,
+      "exceptions": 357102, "exc_pct": 2.1285,
+      "max_abs_dy_vs_fp64": 3.700e-7,
+      "gpu_ms": 4.500, "wall_ms": 4.860,
+      "Gweight_per_s_gpu": 3.728
+    }
+  },
+  "notes": [
+    "First execution of the WGSL shader on a real WebGPU adapter (integrated Intel Gen-9); no datacenter GPU involved.",
+    "The exception rate and max|dy| match the C logic check (2.21 %, 1.19e-7) within the different RNG.",
+    "GPU time comes from timestamp queries around both passes; wall time includes queue submission overhead.",
+    "Not a BF16 baseline comparison: the shader is measured on its own, no bandwidth claim."
+  ]
+}

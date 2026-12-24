@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>XENO Top7 GEMV - WebGPU on a real adapter</title>
+</head>
+<body>
+<pre id="out">running...</pre>
+<script type="module">
+// Runs web/xeno_top7_gemv.wgsl on the real WebGPU adapter and checks it
+// against an independent FP64 reference. Results land in window.__result.
+const out = document.getElementById('out');
+const lines = [];
+const log = (...a) => { lines.push(a.map(String).join(' ')); out.textContent = lines.join('\n'); };
+const f32 = Math.fround;
+
+const wgsl = await (await fetch('xeno_top7_gemv.wgsl')).text();
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error('no WebGPU adapter');
+const hasTs = adapter.features.has('timestamp-query');
+const device = await adapter.requestDevice({ requiredFeatures: hasTs ? ['timestamp-query'] : [] });
+device.addEventListener('uncapturederror', (e) => log('GPU ERROR', e.error.message));
+
+// ---- bf16 helpers (round-to-nearest-even, like the C check) ----
+const dv = new DataView(new ArrayBuffer(4));
+function f32_to_bf16(x) {
+  dv.setFloat32(0, x);
+  const u = dv.getUint32(0);
+  const lsb = (u >>> 16) & 1;
+  return ((u + 0x7fff + lsb) >>> 16) & 0xffff;
+}
+function bf16_to_f32(h) { dv.setUint32(0, (h & 0xffff) << 16); return dv.getFloat32(0); }
+
+// ---- deterministic RNG + Gaussian weights ----
+let seed = 0x12345678;
+function rnd() { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; }
+function gauss() {
+  const u1 = rnd() + 1e-12, u2 = rnd();
+  return 0.02 * Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+async function run(M, K, iters, checkRows) {
+  const N = M * K;
+  const W = new Uint16Array(N);
+  for (let i = 0; i < N; i++) W[i] = f32_to_bf16(gauss());
+  const x = new Float32Array(K);
+  for (let c = 0; c < K; c++) x[c] = f32(Math.sin(0.01 * c));
+
+  // top7 exponents by frequency
+  const cnt = new Uint32Array(256);
+  for (let i = 0; i < N; i++) cnt[(W[i] >> 7) & 0xff]++;
+  const top7 = new Uint32Array(8), e2c = new Uint8Array(256).fill(7);
+  for (let k = 0; k < 7; k++) {
+    let b = -1;
+    for (let e = 0; e < 256; e++) if (e2c[e] === 7 && (b < 0 || cnt[e] > cnt[b])) b = e;
+    top7[k] = b; e2c[b] = k;
+  }
+  top7[7] = 0;
+
+  // pack codes3 (3 B / 8 weights), sm (1 B / weight), CSR exceptions
+  const cb = (N / 8) * 3;
+  const codes3 = new Uint8Array(Math.ceil((cb + 8) / 4) * 4);
+  const sm = new Uint8Array(Math.ceil((N + 4) / 4) * 4);
+  const exc = [];
+  const excRowPtr = new Uint32Array(M + 1);
+  for (let r = 0; r < M; r++) {
+    for (let c = 0; c < K; c += 8) {
+      let p24 = 0;
+      for (let k = 0; k < 8; k++) {
+        const w = W[r * K + c + k], e = (w >> 7) & 0xff, code = e2c[e];
+        const smb = ((w >> 8) & 0x80) | (w & 0x7f);
+        p24 |= code << (3 * k);
+        sm[r * K + c + k] = smb;
+        if (code === 7) {
+          const ap = ((smb & 0x80) << 8) | (top7[7] << 7) | (smb & 0x7f);
+          exc.push({ row: r, col: c + k, dw: bf16_to_f32(w) - bf16_to_f32(ap) });
+        }
+      }
+      const p = ((r * K + c) / 8) * 3;
+      codes3[p] = p24 & 0xff; codes3[p + 1] = (p24 >> 8) & 0xff; codes3[p + 2] = (p24 >> 16) & 0xff;
+    }
+    excRowPtr[r + 1] = exc.length;
+  }
+  const excData = new ArrayBuffer(Math.max(1, exc.length) * 16);
+  const edv = new DataView(excData), eu32 = new Uint32Array(excData);
+  for (let i = 0; i < exc.length; i++) {
+    edv.setUint32(i * 16, exc[i].row, true);
+    edv.setUint32(i * 16 + 4, exc[i].col, true);
+    edv.setFloat32(i * 16 + 8, exc[i].dw, true);
+  }
+
+  // ---- GPU resources ----
+  const mk = (data, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) => {
+    const b = device.createBuffer({ size: Math.max(4, Math.ceil(data.byteLength / 4) * 4), usage });
+    device.queue.writeBuffer(b, 0, data);
+    return b;
+  };
+  const params = mk(new Uint32Array([M, K, exc.length, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const codesBuf = mk(new Uint32Array(codes3.buffer));
+  const smBuf = mk(new Uint32Array(sm.buffer));
+  const top7Buf = mk(top7);
+  const xBuf = mk(x);
+  const yBuf = device.createBuffer({ size: M * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const excBuf = mk(new Uint32Array(excData));
+  const ptrBuf = mk(excRowPtr);
+
+  const module = device.createShaderModule({ code: wgsl });
+  const p1 = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'gemv_top7_3bit' } });
+  const p2 = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'patch_exceptions_csr' } });
+  const bg1 = device.createBindGroup({ layout: p1.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: params } }, { binding: 1, resource: { buffer: codesBuf } },
+    { binding: 2, resource: { buffer: smBuf } }, { binding: 3, resource: { buffer: top7Buf } },
+    { binding: 4, resource: { buffer: xBuf } }, { binding: 5, resource: { buffer: yBuf } }] });
+  const bg2 = device.createBindGroup({ layout: p2.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: params } }, { binding: 4, resource: { buffer: xBuf } },
+    { binding: 5, resource: { buffer: yBuf } }, { binding: 6, resource: { buffer: excBuf } },
+    { binding: 7, resource: { buffer: ptrBuf } }] });
+
+  function encode(pass) {
+    const enc = device.createCommandEncoder();
+    const cp = enc.beginComputePass();
+    if (pass === 1) { cp.setPipeline(p1); cp.setBindGroup(0, bg1); cp.dispatchWorkgroups(M); }
+    else { cp.setPipeline(p2); cp.setBindGroup(0, bg2); cp.dispatchWorkgroups(Math.ceil(M / 64)); }
+    cp.end();
+    device.queue.submit([enc.finish()]);
+  }
+
+  // correctness run
+  encode(1); encode(2);
+  const read = device.createBuffer({ size: M * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  { const enc = device.createCommandEncoder(); enc.copyBufferToBuffer(yBuf, 0, read, 0, M * 4); device.queue.submit([enc.finish()]); }
+  await read.mapAsync(GPUMapMode.READ);
+  const y = new Float32Array(read.getMappedRange().slice(0));
+  read.unmap();
+
+  // independent FP64 reference on the exact bf16 weights (first checkRows rows)
+  let maxd = 0;
+  const nrows = Math.min(checkRows, M);
+  for (let r = 0; r < nrows; r++) {
+    let acc = 0;
+    for (let c = 0; c < K; c++) acc += bf16_to_f32(W[r * K + c]) * x[c];
+    maxd = Math.max(maxd, Math.abs(acc - y[r]));
+  }
+
+  // timing: `iters` back-to-back GEMVs (both passes). Wall always; GPU-only
+  // from timestamp queries when the adapter supports them (256 B per iteration).
+  let qs = null, resolveBuf = null, tsRead = null;
+  if (hasTs) {
+    qs = device.createQuerySet({ type: 'timestamp', count: 4 });
+    resolveBuf = device.createBuffer({ size: iters * 256, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    tsRead = device.createBuffer({ size: iters * 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  }
+  function encodeBoth(i) {
+    const enc = device.createCommandEncoder();
+    const tw1 = qs ? { querySet: qs, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined;
+    const tw2 = qs ? { querySet: qs, beginningOfPassWriteIndex: 2, endOfPassWriteIndex: 3 } : undefined;
+    const cp1 = enc.beginComputePass(tw1 ? { timestampWrites: tw1 } : {});
+    cp1.setPipeline(p1); cp1.setBindGroup(0, bg1); cp1.dispatchWorkgroups(M); cp1.end();
+    const cp2 = enc.beginComputePass(tw2 ? { timestampWrites: tw2 } : {});
+    cp2.setPipeline(p2); cp2.setBindGroup(0, bg2); cp2.dispatchWorkgroups(Math.ceil(M / 64)); cp2.end();
+    if (qs) enc.resolveQuerySet(qs, 0, 4, resolveBuf, i * 256);
+    device.queue.submit([enc.finish()]);
+  }
+  for (let i = 0; i < 3; i++) encodeBoth(0);
+  await device.queue.onSubmittedWorkDone();
+  const t0 = performance.now();
+  for (let i = 0; i < iters; i++) encodeBoth(i);
+  await device.queue.onSubmittedWorkDone();
+  const wall_ms = (performance.now() - t0) / iters;
+  let gpu_ms = null;
+  if (qs) {
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(resolveBuf, 0, tsRead, 0, iters * 256);
+    device.queue.submit([enc.finish()]);
+    await tsRead.mapAsync(GPUMapMode.READ);
+    const q = new BigUint64Array(tsRead.getMappedRange().slice(0));
+    tsRead.unmap();
+    let sum = 0n;
+    for (let i = 0; i < iters; i++) sum += (q[i * 32 + 1] - q[i * 32]) + (q[i * 32 + 3] - q[i * 32 + 2]);
+    gpu_ms = Number(sum) / iters * (device.queue.timestampPeriod || 1) / 1e6;
+  }
+
+  return {
+    M, K, weights: N, exceptions: exc.length, exc_pct: 100 * exc.length / N,
+    max_abs_dy_vs_fp64: maxd, wall_ms, gpu_ms,
+    Gweight_per_s_wall: N / wall_ms / 1e6,
+    Gweight_per_s_gpu: gpu_ms ? N / gpu_ms / 1e6 : null,
+  };
+}
+
+try {
+  const small = await run(64, 256, 50, 64);
+  log('small', JSON.stringify(small));
+  const mid = await run(2048, 2048, 30, 8);
+  log('mid  ', JSON.stringify(mid));
+  const big = await run(4096, 4096, 15, 4);
+  log('big  ', JSON.stringify(big));
+  window.__result = { ok: true, adapter: adapter.info || {}, small, mid, big };
+  log('DONE');
+} catch (e) {
+  window.__result = { ok: false, error: String(e && e.stack || e) };
+  log('FAILED', String(e));
+}
+</script>
+</body>
+</html>
