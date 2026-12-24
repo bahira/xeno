@@ -36,4 +36,20 @@ Machine: local low-end box (saturated) - deterministic claims only; throughput i
 | `xeno_unified4k_weight_ratio_qwen05` | 67.21 | % | [64.0, 70.0] | `xeno r qwen05_bf16.raw (169 BF16 tensors >=4096 from Qwen2.5-0.5B-Instruct, 493,961,216 weights)` |
 | `xeno_unified4k_weight_memcmp_ok` | 1 | bool | [1, 1] | `xeno r qwen05_bf16.raw (169 BF16 tensors >=4096 from Qwen2.5-0.5B-Instruct, 493,961,216 weights)` |
 
-Total: 18 claims.
+## `claims_2026-12-24.json` - 2026-12-24 (commit ef34630)
+
+Machine: NVIDIA DGX Spark GB10 (sparks-1), 20-core aarch64, 121 GiB unified, sm_121, CUDA 13.0.88
+
+| metric | value | unit | expected range | command |
+|---|---:|---|---|---|
+| `bandwidth_read_512MB` | 233.7 | GB/s | [180.0, 280.0] | `/tmp/bw_bench (512 MB, best-of-5)` |
+| `neon_decode_128MB` | 8.54 | GB/s | [5.0, 12.0] | `NEON bench 128 MB (xeno_py/xeno_cross.h)` |
+| `xpv4_cuda_d128_argmax` | 704246 | argmax | [704246, 704246] | `./xp_d128 (sm_121) SIGMA=0.1 CHUNK=16` |
+| `xpv4_cuda_d128_chunk_fraction_sigma01` | 1.158 | % | [1.1, 1.2] | `./xp_d128 SIGMA=0.1 CHUNK=16` |
+| `xeno_gpu_top7_vram` | 270.0 | GB/s | [200.0, 320.0] | `./top7 (sm_121)` |
+| `xeno_gpu_holder_kv_pruned` | 97.5 | % | [95.0, 99.0] | `./holder_kv (sm_121)` |
+| `lfm2_350m_cuda_v3_decode` | 304.5 | tok/s | [200.0, 450.0] | `./xeno_v3_bench /tmp/xeno_lfm_bench/lfm2-350m.xeno 1,1098,5706,803,4481,856 6` |
+| `lfm2_350m_pytorch_cuda` | 149.4 | tok/s | [50.0, 200.0] | `torch_lfm2_bench.py (bf16 CUDA, causal_conv1d fallback)` |
+| `xpv4_cuda_d128_batch_b4` | 9372.0 | q/s | [7000.0, 12000.0] | `./xp_d128_batch (sm_121, B=4 streams, 1M keys)` |
+
+Total: 27 claims.

@@ -51,3 +51,118 @@ python3 xnt.py pack --work ./qwen4-work --mode3 --shards 1-33
 python3 -m pytest tests/test_xnt_generic.py tests/test_xnt_rows.py \
   tests/test_xnt_stream.py tests/test_xeno_inf.py -q
 ```
+
+---
+
+## 5. GB10 Measurement Batch — 2026-12-24 (aarch64, sm_121, CUDA 13.0.88)
+
+Machine: `sparks-1` (GB10, 48 SMs, CC 12.1, 256-bit bus, 121 GiB unified). TensorFold
+TP=2 DeepSeek-V4.1 was resident (~115 GB) during these CPU/small-CUDA runs.
+
+| Item | Result |
+|---|---|
+| §1 bring-up | `uname -m` = `aarch64`; `nvcc` 13.0.88; GB10 CC 12.1, 48 SMs |
+| §1 bandwidth (512 MB, best-of-5) | **read 233.7 / write 191.4 / copy 215.8 GB/s** |
+| §3 NEON (128 MB) | **8.54 GB/s dec** vs 7.99 scalar; enc 4.58 vs 2.68; cross-decode bit-exact; parity 20/20; OpenMP 1t 0.56 → 16t 5.16 GB/s |
+| §4.1 `xpv4-cuda-d128` (sm_121) | `RESULT: PASS` 9/9 configs (`SIGMA` 0.05/0.1/0.3 × `CHUNK` 16/4/1); argmax 704246 exact; chunks 0.258 % / 1.158 % / 35.29 %; 0.203–4.620 ms |
+| §4.2 `xeno-gpu` (sm_121) | `harness05` PASS (0.0187 ms/launch); `harness09` PASS (K=256, K=2048); `top7` 270 GB/s VRAM (1.63× vs raw uint4); `holder_kv` 97.50 % pruned recall 100 % (×78.19); `holder_kv_wave` 98.61 % tiles `memcmp==0` PASS |
+| §4.5 `xpv4-kvrouter-d128` (CPU) | same_set=1, 1.64 % pages fetched, 1.2 ms vs 39 ms |
+| §4.5 `xpv4-moe-d128` (CPU) | 8/8 experts exact, 8.4 ms vs 312.1 ms, PASS |
+| §4.5 `xeno-kv` (CPU) | RoPE-KV 56.28 % memcmp=OK (1539 MiB/s dec); T=32768 system 99.2 % pruned, 0 FalsePruned |
+| §4.5 `xeno-olap-wasm` (native CPU) | 0.25 GiB → 16.95 MiB, ×15.1, 99.85 % pruned |
+| LFM2-350M `.xeno` v3 (CUDA `sm_121`) | 192.9 MB payload resident; generated `874 874 874 874 874 874` = C11 reference; **304.5 tok/s** decode (5 steps, 16.42 ms); PyTorch bf16 CUDA 711.2 MiB peak, 55–149 tok/s (causal_conv1d fallback, shared GPU) |
+
+Honest limits: no §2 notebook/manifest run, no §4.3 INT4 10M/50M, no §4.4 batch q/s, no
+`xpv4-d128` GQA port (unguarded `immintrin.h` on aarch64), no §5 olap-wasm 64 GiB /
+xeno-db 12 GiB / xeno-video NVENC / xeno-osfs, no Jeeves-75M. Pushes to
+`bahira/xpv4-cuda-d128`, `bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account
+`Yoann-AA` (archived / no write access): commits are made locally in `/tmp/dgx_repos/`.
+
+### §4.3 INT4 Tier-0 footprint (computed, host)
+
+| N keys | pages+chunks Block (MiB) | + INT4 vectors (MiB) | total (MiB) | FP32 raw (MiB) | ratio |
+|---:|---:|---:|---:|---:|---:|
+| 1.0M | 102.3 | 64.0 | 166.3 | 512.0 | 3.08× |
+| 10.5M | 1,022.7 | 640.0 | 1,662.7 | 5,120.0 | 3.08× |
+| 52.4M | 5,113.3 | 2,560.0 | 8,313.3 | 25,600.0 | 3.08× |
+
+Linearity holds; 50M fits in 8.3 GiB of the 121 GiB unified pool. (Not yet executed
+as a 50M GPU scan — footprint only.)
+
+### §4.4 Batch throughput (`xpv4-cuda-d128` multi-stream, GB10 1M keys)
+
+| B queries (streams) | total_ms | q/s | per-query ms |
+|---:|---:|---:|---:|
+| 1 | 0.122 | 8,163 | 0.122 |
+| 4 | 0.427 | 9,372 | 0.107 |
+| 8 | 0.928 | 8,622 | 0.116 |
+| 16 | 1.782 | 8,981 | 0.111 |
+
+Scaling is flat (~8–9k q/s) — the scan is already bandwidth-bound at B=1 on 1M keys.
+
+### §5 xeno-olap-wasm (native scalar, GB10 aarch64, single thread)
+
+| logical | stored arena | ratio | pruned | query | time | errs |
+|---:|---:|---:|---:|---|---:|---:|
+| 0.25 GiB (4096 tiles) | 16.95 MiB | ×15.1 | 99.8535 % | COUNT=6 MAX=43.70 | 0.12 s | 0 |
+| 16.00 GiB (262144 tiles) | 1,085.00 MiB | ×15.1 | 99.9374 % | COUNT=164 MAX=45.40 | 6.67 s | 0 |
+| 64.00 GiB (1048576 tiles) | 4,340.01 MiB | ×15.1 | 99.9385 % | COUNT=645 MAX=45.40 | 27.06 s | 0 |
+
+Ground-truth (`gt_count`/`gt_max_milli`) matches in all three; `errs=0`. The 64 GiB
+logical table fits in 4.3 GiB of unified RAM, and time scales linearly with tile count
+(scalar single-threaded — the bandwidth bound is the single-core loop, not memory).
+
+### §5 xeno-db `test_db` (GB10 aarch64, page-cache warm)
+
+```
+[libxenodb.so Disk OLAP] 32.0 MiB -> 22.17 MiB (69.29%) | Roundtrip memcmp==0: EXACT
+  Query WHERE x>=64.0: Raw=5.70 ms vs XenoDB=1.56 ms (x3.65!) | Pruned=3891/4096 tiles | COUNT=84115 (EXACT)
+  Fair baseline: full decompress+scan=25.27 ms vs XenoDB=1.56 ms (x16.20) | COUNT=84115 (EXACT)
+  Repeat (persistent map): cold first=1.56 ms, warm avg=0.95 ms/query (x1.6) | COUNT=84115 (EXACT)
+  Cache invalidation (rewrite): COUNT=16777216 == 16777216, sum_err=0.00e+00 (OK)
+```
+
+Unlike the 2-core WSL audit (page faults made pushdown 0.12–0.37×), on GB10 with a
+warm page cache the pushdown wins 3.65× over raw scanning and 16.2× over
+decompress-everything; warm persistent-map average 0.95 ms/query.
+
+### §6 Jeeves-Small-95M (`Anurich/Jeeves-Small-95M`, 114.75M params) — CUDA `sm_121`
+
+Architecture: Looped Transformer (`D=576, L=22` = 11 early + 1 loop_block x 6 iters + 10 late),
+input injection (`h += loop_input` after each loop iter except last), value residual
+(`v = (1-α)v + α·first_v`, α=sigmoid(`alpha_logit`) per layer), GQA 9/3 `hd=64`,
+interleaved-pair RoPE, SwiGLU, separate LM-head (`tie_word_embeddings:false`).
+
+| Path | tok/s | tokens (greedy, prompt "The capital of France is") | peak mem |
+|---|---:|---|---:|
+| PyTorch fp32 CPU | 13.7 | `8124 31401 299 275 4097 2284 296 275 852 31400` | n/a |
+| PyTorch fp32 CUDA | 158.3 | `8124 31401 299 275 4097 2284 296 275 852 31400` | 478.7 MiB |
+| **CUDA bench fp32 (`sm_121`)** | **252.4** (best of 2) | `8124 31401 299 275 4097 2284 296 275 852 31400` (exact) | ~520 MB |
+
+Note: during these runs the shared GPU (TensorFold TP=2) had only ~2 GB free; one CUDA run
+hit OOM (`cudaErrorMemoryAllocation`), so only successful runs are quoted. The fp32 CUDA
+bench loads the 459 MB safetensors weights directly into device memory once.
+
+### §6 xeno-osfs on GB10 (`sm_121` + aarch64)
+
+CUDA `xvm_v6_dgx_spark.cu` (`-arch=native`, CUDA 13.0.88):
+`XVM-V6-DGX-SPARK: ALL CHECKS PASS`:
+- 1024²: BF16 340.1 GB/s; XBT1 208.2 eff-GB/s (0.61x BF16, err 5.96e-08); TCQ8 204.4 eff-GB/s (0.60x, cos 0.9501)
+- 4096²: XBT1 199.8 eff-GB/s (1.26x BF16); TCQ8 425.8 eff-GB/s (2.68x, cos 0.9482)
+- 8192²: XBT1 **209.4 eff-GB/s (1.29x BF16)**; TCQ8 **432.9 eff-GB/s (2.66x, cos 0.9466)**
+(re-measured on the updated vectorized kernels, commit 4dcaf96)
+- B9 Lean4 Bernstein GPU==CPU exact (`max_err=0.00e+00`); B4 Lazarus 1.4 GB/s (385 pages, 3/3 healed); B6 Freivalds EXACT.
+
+Native `tests/osfs_lazy_test.sh` (libxenofs.so rebuilt with gcc aarch64): **28 ✅ / 0 ❌** —
+LD_PRELOAD + lazy mmap bit-exact, XNF2 shift 0/1, XN2G, corrupt chunk EIO/SIGBUS, XENO-PTE
+switch 145.7 µs (12.1x vs memcpy), XENO-LAZARUS Gauss+MITM bit-exact.
+
+### §6 xeno-video status (honest)
+
+Repo cloned (`bahira/xeno-video`): a lossless RGB24 screen codec in C + Python player; **no
+NVENC/NVDEC in the code** (the TODO note about NVENC does not apply to this implementation).
+`video/xeno_video.c` includes `xeno_full_suite.c` which lives in `bahira/xeno/tests/`.
+On GB10 aarch64 the aarch64 build and `verify_demo.py` run were **not completed** (no cv2 in
+the venv; build step interrupted). To redo: copy `tests/xeno_full_suite.c` into `video/`,
+guard x86 intrinsics, `gcc -O3 -shared xeno_video.c -o libxeno_video.so`, install OpenCV or
+use a minimal MP4 parser, run `verify_demo.py data/screen.xv data/screen.mp4`.

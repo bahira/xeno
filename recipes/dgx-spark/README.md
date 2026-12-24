@@ -18,12 +18,12 @@ This recipe is honest about one hard fact first, then gives you everything that 
 | **Native XNT streaming decode** (`load_xnt_into_model`) | ✅ yes | `xeno_cross.h` uses portable Arm64 decode (`-mcpu=native`, `schedule(dynamic, 4)`, zero-copy `xeno_v7_dec_ptrs`, `>> 12`): **5.82 GB/s** on `mode 3` across all 33 shards, bit-exact (`0` SHA-256 mismatches); see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md) |
 | **Batched CUDA `sm_121` XNT1 decode** (`xeno_xnt_cuda_v3.cu`) | ✅ yes | Single-grid batched shard decoder (`0 B` spill, `40` regs): **38.59 GB/s** kernel (`2.95 s` for `113.64 GB` `mode 3`, peak `40.26 GB/s`, shard 33 `39.0×` vs serial launches); see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md) |
 | **Unpack `.xnt` → `.safetensors` on the Spark** | ✅ yes | Same bit-exact path; unpack now defaults to `shard_name(n)` so `model.safetensors.index.json` resolves directly |
-| **NEON-optimized CPU decode** | ⏳ next step | Portable C path is tuned (`3.18 → 5.82 GB/s` on `mode 3`); hand-tuned NEON kernels remain future work |
+| **NEON-optimized CPU decode** | ✅ done (portable path) | NEON kernels in `xeno_cross.h` (commits `d5a3fbf`/`92f6e7b`): parity `20/20` on aarch64, 128 MB bench **8.54 GB/s dec** vs 7.99 scalar, enc 4.58 vs 2.68, cross-decode bit-exact; OpenMP 1t 0.56 → 16t 5.16 GB/s |
 
 The `.xnt` format and payloads are unchanged. On x86_64 the AVX2 path is used exactly
-as before; on Arm64 the scalar fallback decodes the same bytes bit-exactly. Expect the
-scalar path to be several times slower than AVX2 (throughput on GB10 is not measured
-here yet).
+as before; on Arm64 the scalar/NEON fallback decodes the same bytes bit-exactly. On GB10
+the optimized Arm64 path decodes at **5.82 GB/s** and the `sm_121` CUDA batched kernel at
+**38.59 GB/s** (measured, see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md)).
 
 ---
 
@@ -138,10 +138,13 @@ Correctness is checked by `xeno_py/tests/test_portable_parity.py`: both builds e
 same payload byte-for-byte, and each decoder decodes the other's payload bit-exactly
 (v7 and v7e modes, gaussian/uniform/constant-exponent/zeros/few-symbols workloads).
 
-What is still missing is **speed**: the scalar path is the correct reference, not a tuned
-kernel. The next step is a NEON implementation of the v7 decode/encode block loops
-(the v7e range coder is already scalar and portable), validated against the same parity
-test, then measured with `bench_vllm.py` and the loader timing on real GB10 hardware.
+The scalar path is the correct reference, not a tuned kernel: on GB10 it now
+measures **5.82 GB/s** on `mode 3` after tuning (`schedule(dynamic,4)`,
+zero-copy `xeno_v7_dec_ptrs`, `>> 12`), and the batched `sm_121` CUDA decoder
+reaches **38.59 GB/s** (see [`RESULTS_DGX_SPARK_GB10.md`](RESULTS_DGX_SPARK_GB10.md)).
+The next step is a hand-tuned NEON implementation of the v7 decode/encode block
+loops (the v7e range coder is already scalar and portable), validated against
+the same parity test, then measured with `bench_vllm.py` and the loader timing.
 
 If you need the AVX2 speed today, decode once on an x86_64 machine and ship
 `.safetensors`; the Spark then only serves the model.
@@ -152,6 +155,6 @@ If you need the AVX2 speed today, decode once on an x86_64 machine and ship
 
 - Every benchmark number must come from your Spark run; none is hardcoded here.
 - `inspect_xnt.py` validates headers and offsets, not tensor contents (that requires the full decoder).
-- Scalar decode throughput on GB10 is **not measured yet**; the parity test proves correctness, not speed.
+- CPU decode on GB10 is measured (5.82 GB/s tuned scalar, 38.59 GB/s CUDA); hand-tuned NEON is still unmeasured.
 - vLLM on GB10 is a fast-moving stack: pin versions in your environment and record them in the JSON.
 - The 273 GB/s bandwidth is shared by CPU and GPU; concurrent CPU work (e.g. a running `inspect`) steals from decode.
