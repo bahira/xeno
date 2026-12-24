@@ -97,11 +97,15 @@ def _compress(w, fn):
     csz = int(fn(w.ctypes.data, n, out.ctypes.data, off.ctypes.data))
     return out[:csz].copy(), off[: nblk].astype(np.uint64).tobytes()
 
-def _validate_offsets(payload, off_bytes, n):
+def _validate_offsets(payload, off_bytes, n, mode_byte=False):
     """Validate v7 payload & block offset table before entering native C code.
 
     Prevents out-of-bounds reads/writes (0xC0000005 / SIGSEGV) on corrupted
     ``off_bytes`` or truncated payloads.
+
+    ``mode_byte`` selects the block layout: the best-of format writes
+    ``[u8 mode][3 pad][u32 total][payload]`` per block, while legacy
+    ``xeno_compress_bf16`` blocks start with ``XenoV7Hdr`` (lut16), not a mode tag.
     """
     import numpy as np
 
@@ -130,18 +134,19 @@ def _validate_offsets(payload, off_bytes, n):
         end = int(off[b + 1]) if b + 1 < nblk else pay_len
         if end - o < 8:
             raise ValueError(f"v7 block {b} truncated ({end - o} B < 8 B header)")
-        mode = int(pay_u8[o])
-        if mode not in (0, 1, 2, 3):
-            raise ValueError(f"v7 block {b} has invalid mode byte {mode}")
-        if mode == 2 and (end - o) < 8 + BLK * 2:
-            raise ValueError(f"v7 raw block {b} truncated ({end - o} B < {8 + BLK * 2} B)")
+        if mode_byte:
+            mode = int(pay_u8[o])
+            if mode not in (0, 1, 2, 3):
+                raise ValueError(f"v7 block {b} has invalid mode byte {mode}")
+            if mode == 2 and (end - o) < 8 + BLK * 2:
+                raise ValueError(f"v7 raw block {b} truncated ({end - o} B < {8 + BLK * 2} B)")
     return nblk, off
 
-def _decompress(payload, off_bytes, n, fn):
+def _decompress(payload, off_bytes, n, fn, mode_byte=False):
     import numpy as np
     if n == 0:
         return np.empty(0, dtype=np.uint16)
-    nblk, off = _validate_offsets(payload, off_bytes, n)
+    nblk, off = _validate_offsets(payload, off_bytes, n, mode_byte=mode_byte)
     out = np.empty(nblk * BLK, dtype=np.uint16)
     fn(payload.ctypes.data, off.ctypes.data, nblk * BLK, out.ctypes.data)
     return out[:n]
@@ -167,7 +172,7 @@ def compress_bf16_v7e4(w):
 
 def decompress_bf16(payload, off_bytes, n):
     """Inverse of compress_bf16. n = original element count."""
-    return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16_best)
+    return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16_best, mode_byte=True)
 
 def decompress_bf16_into(payload, off_bytes, n, out, *, fn=None):
     """Decode in place into a caller-owned uint16 buffer (zero-copy mmap path).
@@ -183,7 +188,7 @@ def decompress_bf16_into(payload, off_bytes, n, out, *, fn=None):
     if n % BLK:
         raise ValueError(f"{n} elements is not a whole number of {BLK}-element blocks")
     if n:
-        _validate_offsets(payload, off_bytes, int(n))
+        _validate_offsets(payload, off_bytes, int(n), mode_byte=(fn is lib.xeno_decompress_bf16_best))
         fn(_addr(payload), _addr(off_bytes), int(n), _addr(out))
     return out
 
@@ -192,4 +197,4 @@ def compress_bf16_v7(w):
     return _compress(w, lib.xeno_compress_bf16)
 
 def decompress_bf16_v7(payload, off_bytes, n):
-    return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16)
+    return _decompress(payload, off_bytes, n, lib.xeno_decompress_bf16, mode_byte=False)
