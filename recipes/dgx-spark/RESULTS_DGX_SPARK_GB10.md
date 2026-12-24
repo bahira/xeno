@@ -99,3 +99,29 @@ as a 50M GPU scan — footprint only.)
 | 16 | 1.782 | 8,981 | 0.111 |
 
 Scaling is flat (~8–9k q/s) — the scan is already bandwidth-bound at B=1 on 1M keys.
+
+### §5 xeno-olap-wasm (native scalar, GB10 aarch64, single thread)
+
+| logical | stored arena | ratio | pruned | query | time | errs |
+|---:|---:|---:|---:|---|---:|---:|
+| 0.25 GiB (4096 tiles) | 16.95 MiB | ×15.1 | 99.8535 % | COUNT=6 MAX=43.70 | 0.12 s | 0 |
+| 16.00 GiB (262144 tiles) | 1,085.00 MiB | ×15.1 | 99.9374 % | COUNT=164 MAX=45.40 | 6.67 s | 0 |
+| 64.00 GiB (1048576 tiles) | 4,340.01 MiB | ×15.1 | 99.9385 % | COUNT=645 MAX=45.40 | 27.06 s | 0 |
+
+Ground-truth (`gt_count`/`gt_max_milli`) matches in all three; `errs=0`. The 64 GiB
+logical table fits in 4.3 GiB of unified RAM, and time scales linearly with tile count
+(scalar single-threaded — the bandwidth bound is the single-core loop, not memory).
+
+### §5 xeno-db `test_db` (GB10 aarch64, page-cache warm)
+
+```
+[libxenodb.so Disk OLAP] 32.0 MiB -> 22.17 MiB (69.29%) | Roundtrip memcmp==0: EXACT
+  Query WHERE x>=64.0: Raw=5.70 ms vs XenoDB=1.56 ms (x3.65!) | Pruned=3891/4096 tiles | COUNT=84115 (EXACT)
+  Fair baseline: full decompress+scan=25.27 ms vs XenoDB=1.56 ms (x16.20) | COUNT=84115 (EXACT)
+  Repeat (persistent map): cold first=1.56 ms, warm avg=0.95 ms/query (x1.6) | COUNT=84115 (EXACT)
+  Cache invalidation (rewrite): COUNT=16777216 == 16777216, sum_err=0.00e+00 (OK)
+```
+
+Unlike the 2-core WSL audit (page faults made pushdown 0.12–0.37×), on GB10 with a
+warm page cache the pushdown wins 3.65× over raw scanning and 16.2× over
+decompress-everything; warm persistent-map average 0.95 ms/query.
