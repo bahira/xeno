@@ -1840,6 +1840,7 @@ int xnf8_scatter_rows_mt(
 
 static void fadvise_drop_range(int fd, uint64_t off, uint64_t len, int is_write) {
     if (fd < 0 || len == 0u) return;
+    (void)off; /* used only by the Linux sync_file_range / fadvise paths */
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
     if (is_write) {
         (void)sync_file_range(fd, (off_t)off, (off_t)len,
