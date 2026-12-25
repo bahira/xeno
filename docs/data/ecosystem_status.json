@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-12-22",
+  "generated_at": "2026-12-25",
   "hub_repo": "bahira/xeno",
   "plan_doc": "docs/PLAN_SSS_TOP25_2026-12-16.md",
   "core_repos": [
@@ -10,7 +10,7 @@
       "url": "https://github.com/bahira/xeno",
       "primary_language": "C",
       "secondary_languages": ["CUDA", "Python", "Assembly"],
-      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + AdaptiveSpecBudget + DS41-Fast lossless jewels (Split-Nibble INT8, Philox4x32 Gumbel-Max, TAGE+RAS, MoE-TETRIS), SimpleLoop C99/Python runtime (bf16_split3, LoopKV XOR-delta+v7), XenoPrefixKVCache (.xpkv), pack_store, CUDA VocabHorizon & Holder KV kernels.",
+      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + DS41-Fast lossless jewels, SimpleLoop C99/Python runtime (bf16_split3, LoopKV XOR-delta+v7), XenoPrefixKVCache (.xpkv), XENO-FRONTIER hybrid scaffold (#98), DGX Spark GB10 sm_121 NEON/CUDA receipts (27 claims), real WebGPU Top7 WGSL, and CUDA VocabHorizon & Holder KV kernels.",
       "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all satellite repos.",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar E (v1.0/Adoption)",
       "status": "v1.0.0-rc"
@@ -21,8 +21,8 @@
       "url": "https://github.com/bahira/xeno-osfs",
       "primary_language": "C",
       "secondary_languages": ["Shell"],
-      "role": "XVM v3/v4 (XENO Virtual Memory): transparent compressed VFS for Linux (LD_PRELOAD, PROT_NONE/SIGSEGV demand paging, FIFO/LFU/aging-LFU eviction, FALLOC_FL_PUNCH_HOLE) and Windows (IAT hooks), plus XVM v4 bytecode tensor VM. Tracks XVM v1-v5 in docs/XVM_TAXONOMY.md.",
-      "xeno_integration_target": "Upstream sync with `osfs/libxenofs.c` in `bahira/xeno`; powers fixed-RAM execution (36 MiB in 2 MiB RAM, 0 bit drift) and unified XVM v1-v5 taxonomy.",
+      "role": "XVM v3/v4/v6 + XVM-CERT (XENO Virtual Memory): transparent compressed VFS (LD_PRELOAD, PROT_NONE/SIGSEGV, Win32 IAT, 28/28 lazy, ARM64 CI), XVM v4 bytecode tensor VM, and XVM v6 (XBT1/TCQ8 zero-unpack 432.9 eff-GB/s on GB10 + SuperPage + Lean 4 Bernstein + Lazarus dual-CRC + SHA-256/Freivalds receipts). Tracks XVM v1-v6 in docs/XVM_TAXONOMY.md.",
+      "xeno_integration_target": "Upstream sync with `osfs/libxenofs.c` in `bahira/xeno`; powers fixed-RAM execution (36 MiB in 2 MiB RAM, 0 bit drift) and unified XVM v1-v6 taxonomy.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion) & Pillar D (Rigor/Security)",
       "status": "active"
     },
@@ -32,8 +32,8 @@
       "url": "https://github.com/bahira/xeno-lang",
       "primary_language": "Python",
       "secondary_languages": ["C"],
-      "role": "XL: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Persistent Mode XL v2.0 + XVM v5, State-Gated Model Specializer (`tests/specializer_gates.xl`), SimpleLoop XL runtime/autotuner/PDL profiler (`tests/loop_runtime.xl`), and DFlash2 tree kernels (`tests/dflash_tree.xl`).",
-      "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers, execute inside XVM v3/v4, and orchestrate deadline-driven optimization via XVM v5.",
+      "role": "XL: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Persistent Mode XL v2.0 + XVM v5, State-Gated Model Specializer (`tests/specializer_gates.xl`), SimpleLoop XL runtime/autotuner/PDL profiler (`tests/loop_runtime.xl`), DFlash2 tree kernels (`tests/dflash_tree.xl`), and DGX Spark `--arch` / aarch64 CUDA verifier (#54).",
+      "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers, execute inside XVM v3/v4/v6, and orchestrate deadline-driven optimization via XVM v5.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion)",
       "status": "active"
     },
