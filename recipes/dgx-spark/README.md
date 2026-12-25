@@ -155,6 +155,6 @@ If you need the AVX2 speed today, decode once on an x86_64 machine and ship
 
 - Every benchmark number must come from your Spark run; none is hardcoded here.
 - `inspect_xnt.py` validates headers and offsets, not tensor contents (that requires the full decoder).
-- CPU decode on GB10 is measured (5.82 GB/s tuned scalar, 38.59 GB/s CUDA); hand-tuned NEON is still unmeasured.
+- CPU decode on GB10 is measured (5.82 GB/s tuned scalar, 38.59 GB/s CUDA); NEON decode 8.54 GB/s (128 MB bench). `xpv4-d128` GQA NEON port measured (B=1 0.396 ms, 2,372 q/s).
 - vLLM on GB10 is a fast-moving stack: pin versions in your environment and record them in the JSON.
 - The 273 GB/s bandwidth is shared by CPU and GPU; concurrent CPU work (e.g. a running `inspect`) steals from decode.

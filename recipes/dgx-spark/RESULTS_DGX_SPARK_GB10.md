@@ -70,10 +70,11 @@ TP=2 DeepSeek-V4.1 was resident (~115 GB) during these CPU/small-CUDA runs.
 | §4.5 `xpv4-moe-d128` (CPU) | 8/8 experts exact, 8.4 ms vs 312.1 ms, PASS |
 | §4.5 `xeno-kv` (CPU) | RoPE-KV 56.28 % memcmp=OK (1539 MiB/s dec); T=32768 system 99.2 % pruned, 0 FalsePruned |
 | §4.5 `xeno-olap-wasm` (native CPU) | 0.25 GiB → 16.95 MiB, ×15.1, 99.85 % pruned |
+| §4.5 `xpv4-d128` GQA (aarch64 NEON) | 1M keys, D=128, `DSCALE=10`, 16 threads: B=1 **0.396 ms (2,372 q/s)**, B=8 3.011 ms, B=16 5.086 ms; Van FP32 44.1×/47.3×/57.0×; hits 1/1, 6/8, 12/16; min_cos 0.999409/0.996095/0.971116; 299.25 MiB (3.42× vs FP32); `immintrin.h` guarded, NEON `vmull_s16` exact dots |
 | LFM2-350M `.xeno` v3 (CUDA `sm_121`) | 192.9 MB payload resident; generated `874 874 874 874 874 874` = C11 reference; **304.5 tok/s** decode (5 steps, 16.42 ms); PyTorch bf16 CUDA 711.2 MiB peak, 55–149 tok/s (causal_conv1d fallback, shared GPU) |
 
-Honest limits: no §2 notebook/manifest run, no §4.3 INT4 10M/50M, no §4.4 batch q/s, no
-`xpv4-d128` GQA port (unguarded `immintrin.h` on aarch64), no §5 olap-wasm 64 GiB /
+Honest limits: no §2 notebook/manifest run, no §4.3 INT4 10M/50M, no §4.4 batch q/s
+(`xpv4-d128` GQA aarch64/NEON port done — see §4.5 row), no §5 olap-wasm 64 GiB /
 xeno-db 12 GiB / xeno-video NVENC / xeno-osfs, no Jeeves-75M. Pushes to
 `bahira/xpv4-cuda-d128`, `bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account
 `Yoann-AA` (archived / no write access): commits are made locally in `/tmp/dgx_repos/`.
@@ -99,6 +100,28 @@ as a 50M GPU scan — footprint only.)
 | 16 | 1.782 | 8,981 | 0.111 |
 
 Scaling is flat (~8–9k q/s) — the scan is already bandwidth-bound at B=1 on 1M keys.
+
+### §4.5 `xpv4-d128` GQA on aarch64 (NEON port)
+
+`xp_d128_gqa.c` now compiles on aarch64: `immintrin.h`/AVX2/AVX-512 are guarded with
+`#if defined(__x86_64__)`, `xp512_d128.c` is an empty TU on aarch64, and the exact
+integer dots use NEON `vmull_s16` + `vaddvq_s32` (no saturation), plus `vfmaq_f32`
+for the FP32 path. `fast_exp256_ps` falls back to `expf` on non-x86.
+
+GB10 (aarch64, gcc 13.3, `-O3 -march=native -ffp-contract=off -fopenmp`, CPU-only,
+`OMP_NUM_THREADS=16`, `DSCALE=10`; build 112.39 ms; footprint 299.25 MiB):
+
+| batch | XPv4 min | q/s | Van FP32 | speedup | hits | min_cos | max_dlogZ | ck |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.396 ms | 2,372 | 17.45 ms | 44.1× | 1/1 | 0.999409 | 0.00071 | 2,234 |
+| 8 | 3.011 ms | 2,383 | 142.47 ms | 47.3× | 6/8 | 0.996095 | 0.00615 | 18,149 |
+| 16 | 5.086 ms | 2,868 | 289.95 ms | 57.0× | 12/16 | 0.971116 | 0.06929 | 28,107 |
+
+Deterministic columns identical across `OMP_NUM_THREADS` 1/2/4/16. Note: the clone's
+data generator/needle layout differs from the i7 README table (hits 6/8 and 12/16
+here vs 8/8 and 16/16 there); verified not a NEON bug (DSCALE sweep: at DSCALE=100+
+quality collapses as expected). Commit on fork `Yoann-AA/xpv4-d128` `24c4069`
+(local `bahira/xpv4-d128` push is 403 read-only for Yoann-AA).
 
 ### §5 xeno-olap-wasm (native scalar, GB10 aarch64, single thread)
 
