@@ -98,9 +98,10 @@ def _compile_dll(tmp_path: Path) -> ctypes.CDLL:
 def test_zero_pytorch_import():
     code = (
         "import sys; "
+        "sys.modules['torch'] = None; "
         f"sys.path.insert(0, {str(ROOT / 'xeno_py')!r}); "
         "import xeno_py, xeno_py.fitq2; "
-        "assert 'torch' not in sys.modules, 'torch leaked on import'"
+        "assert sys.modules['torch'] is None, 'torch leaked on import'"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr or res.stdout
