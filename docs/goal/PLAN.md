@@ -20,6 +20,7 @@ docs.
 | M2 | Compile + run verification on Windows | `gcc` builds `test_xvm_v6_cert`, `test_xvm_v6_hardening`, `xenofs_genpack`, `xenofs_pack`, `xl_xenos_host`; the two XVM tests run green | real check |
 | M3 | Correct stale docs claims | every stale claim about `xeno-osfs` found in this repo's docs fixed with verified statements | quick win |
 | M4 | Ledger + local commit | `PLAN.md` ticked, findings files complete, local commit (no push) | bookkeeping |
+| M5 | Push + XVM coverage in CI | pushed on explicit approval; `tests/osfs_vm_test.sh` + v6 cert/hardening steps added to `ci.yml`; final CI run green | follow-up |
 
 ## Scope decisions
 
@@ -48,6 +49,7 @@ docs.
 - [x] M2
 - [x] M3
 - [x] M4
+- [ ] M5
 
 ## Results (2026-12-25)
 

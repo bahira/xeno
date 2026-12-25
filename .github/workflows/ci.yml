@@ -154,6 +154,23 @@ jobs:
           gcc -O2 -mavx2 -c osfs/asm/xeno_v7_dec_blk_asm.S -o /tmp/xeno_v7_asm.o
           gcc -O2 -mavx2 -mbmi2 osfs/asm/test_v7_dec.c /tmp/xeno_v7_asm.o -o /tmp/test_v7_dec -lm
           /tmp/test_v7_dec
+      - name: XVM (XENO Virtual Tensor Machine + SPEAR fast-slots + bound pruning + v6/CERT)
+        if: success() || failure()
+        run: bash tests/osfs_vm_test.sh
+      - name: XVM v6 + XVM-CERT ASan/UBSan + hardening zero-alloc
+        if: success() || failure()
+        run: |
+          TD=$(mktemp -d)
+          gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I osfs/xl_bridge -I osfs/vm osfs/vm/xvm_kernels.c osfs/vm/xvm.c tests/test_xvm_v6_cert.c -o "$TD/test_xvm_v6_cert_san" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_cert_san")
+          gcc -std=c99 -O3 -Wall -Wextra -Werror -DXVM_TEST_WRAP_ALLOC -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
+            -I osfs/vm tests/test_xvm_v6_hardening.c -o "$TD/test_xvm_v6_hardening" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_hardening")
+          gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I osfs/vm tests/test_xvm_v6_hardening.c -o "$TD/test_xvm_v6_hardening_san" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_hardening_san")
+          rm -rf "$TD"
 
   llm-asm:
     runs-on: ubuntu-latest
