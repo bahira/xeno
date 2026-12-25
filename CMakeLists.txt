@@ -295,6 +295,17 @@ if(NOT MSVC)
 endif()
 add_test(NAME loop_engine_verification COMMAND test_loop_engine)
 
+# Header-only FITQ 2.0 (fq0p5..fq6) C99/AVX2 decoder, A8, GEMV & CPU encoder test (core/xeno_fitq2.h)
+add_executable(test_fitq2
+    tests/test_fitq2.c
+)
+target_include_directories(test_fitq2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_fitq2 PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_fitq2 PRIVATE -ffp-contract=off)
+endif()
+add_test(NAME fitq2_v2_verification COMMAND test_fitq2)
+
 if(NOT MSVC)
     # libFuzzer / standalone C99 fuzz harness (core/xeno_xpv4_mmap.h + core/xeno_cross.h)
     add_executable(fuzz_xeno

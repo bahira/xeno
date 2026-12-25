@@ -551,6 +551,31 @@ footer a { color: var(--text-muted); }
   </div>
 </section>
 
+<section id="stack-2026-12-25">
+  <h2>FITQ 2.0 Full Stack &amp; Upstream Cross-Verification (2026-12-25)</h2>
+  <p class="sec-lead">Complete C99/AVX2 + pure-NumPy <code>FITQ 2.0</code> support (<code>fq0p5</code>&ndash;<code>fq6</code> + <code>plain8</code>, container v2, block-128 <code>A8</code>, CPU quantizer &amp; <code>+0 B</code> row-scale healer), verified bit-for-bit against upstream <code>Morrowmake/fitq</code> <code>vectors_v2/</code>.</p>
+  <div class="grid-3">
+    <div class="card">
+      <h3>15-Code AVX2 SWAR &amp; GEMV</h3>
+      <div class="pill-row"><span class="pill ok">387/387 C99 Checks</span><span class="pill info">Zero Saturation</span></div>
+      <p><code>core/xeno_fitq2.h</code>: <code>fq0p5</code>&ndash;<code>fq6</code> (<code>V&isin;{4,8,16}</code>), <code>memcmp=0</code> on 1000 tiles/code, signed-<code>i8</code> <code>input_major</code> GEMV, FP64 <code>FWHT</code> &amp; CPU Viterbi encoder.</p>
+      <p class="mono" style="color:var(--accent)">0.116&ndash;0.764 ns/w (65.5&ndash;261.9&times;) &middot; 1.31&ndash;8.62 GB/s</p>
+    </div>
+    <div class="card">
+      <h3>Container v2 &amp; Upstream Parity</h3>
+      <div class="pill-row"><span class="pill ok">15/15 dot_u8_sha256</span><span class="pill purp">Zero PyTorch</span></div>
+      <p><code>xeno_py/xeno_py/fitq2.py</code>: sharded <code>safetensors</code> (<code>256 B</code>/<code>16 KiB</code>), all 6 kinds, float-free <code>weights_sha256</code>, overwrite guard, quantizer &amp; <code>+0 B</code> healer.</p>
+      <p class="mono" style="color:var(--accent-3)">33/33 tensors &middot; max_y_rot = max_y_a8 = 0.00e+00</p>
+    </div>
+    <div class="card">
+      <h3>Conformance Gate &amp; CI</h3>
+      <div class="pill-row"><span class="pill ok">6/6 Faults Caught</span><span class="pill warn">pytest 13/13</span></div>
+      <p><code>tools/check_xeno_spec.py</code> verifies 19 v1.0 + 19 v2.0 vectors, legacy <code>t2..t6</code> refusals, <code>A8</code> ties-to-even, and single/sharded invariance.</p>
+      <p class="mono" style="color:var(--accent-warn)">--plant-fault all: missed=[] (rc=1)</p>
+    </div>
+  </div>
+</section>
+
 <section id="benchmarks">
   <h2>Measured &amp; Verified Telemetry</h2>
   <div class="grid-2">

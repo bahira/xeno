@@ -10,10 +10,16 @@ Inspired by Morrowmake/fitq check_spec.py. Audits:
   3. XTFQ (xeno_py/xeno_py/tfq.py): lossless Tier-1 + Tier-2 XOR residual round-trip.
   4. drafter.target (xeno_py/xeno_py/pack_store.py): generic & pinned binding checks.
 
+  5. FITQ2 (core/xeno_fitq2.h + xeno_py/xeno_py/fitq2.py): all 19 FITQ 2.0 vectors
+     (15 full tiles + 4 short rings) on C99 scalar & AVX2, signed-i8 factored-centre,
+     block-128 A8 ties-to-even + 1e-8 floor, pad-bit/V16/legacy-code refusals,
+     normative float-free v2 weights_sha256 vector & single/sharded container round-trip.
+
 Usage:
   python tools/check_xeno_spec.py
   python tools/check_xeno_spec.py --plant-fault all       # must exit 1
   python tools/check_xeno_spec.py --plant-fault fitq      # must exit 1
+  python tools/check_xeno_spec.py --plant-fault fitq2     # must exit 1
   python tools/check_xeno_spec.py --plant-fault xnf8      # must exit 1
   python tools/check_xeno_spec.py --plant-fault xtfq      # must exit 1
   python tools/check_xeno_spec.py --plant-fault drafter   # must exit 1
@@ -22,8 +28,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import platform
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,15 +43,33 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "xeno_py"))
 
 from xeno_py import tfq  # noqa: E402
+from xeno_py.fitq2 import (  # noqa: E402
+    FITQ2_CODE_ORDER,
+    FITQ2_CODES,
+    ExactRecord,
+    Fitq2FormatError,
+    Fitq2Reader,
+    Fitq2Writer,
+    PackedRecord,
+    SignRecord,
+    decode_rings,
+    logical_weights_sha256_v2,
+    matrix_to_input_major,
+    pack_sign_bits,
+    quantize_a8_blocks,
+    ring_word_counts,
+)
 from xeno_py.pack_store import (  # noqa: E402
     DrafterTargetRef,
     PackVerificationError,
     compute_config_sha256,
     compute_weights_sha256,
+    compute_weights_sha256_v2,
     verify_drafter_pair,
 )
 
 CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
+FITQ2_SHORT_RINGS = (("fq0p5", 64), ("fq0p75", 192), ("fq1", 160), ("fq5p5", 128))
 MADE_UP = ("t7", "t1", "T3", "t3 ", "unknown", "")
 RULE_FAIL = {
     9: "unknown code name was not refused by fitq_code_by_name",
@@ -308,12 +334,212 @@ def check_drafter(plant_fault: bool) -> bool:
     return True
 
 
+def _fitq2_det_words(code_name: str, ring_vals: int) -> list[int]:
+    ct = FITQ2_CODES[code_name]
+    ns = ring_vals // ct.V
+    wc, wf = ring_word_counts(ns, ct)
+    words = []
+    for i in range(wc + wf):
+        h = hashlib.sha256(f"fitq20-golden:{code_name}:{ring_vals}:{i}".encode()).digest()
+        words.append(int.from_bytes(h[:4], "little"))
+    cpad = 32 * wc - ns * ct.kS_c
+    if cpad > 0:
+        words[wc - 1] &= (~((1 << cpad) - 1)) & 0xFFFFFFFF
+    if ct.f_bits == 1 and (ns % 8) == 4:
+        words[wc + wf - 1] &= 0x0F0F0F0F
+    elif ct.f_bits == 3 and (ns % 8) == 4:
+        words[wc + wf - 2] &= 0x3F3F3F3F
+        words[wc + wf - 1] &= 0x3F3F3F3F
+    return words
+
+
+def check_fitq2(plant_fault: bool) -> bool:
+    import math as _math
+
+    vectors = []
+    cases = [(c, 256) for c in FITQ2_CODE_ORDER] + list(FITQ2_SHORT_RINGS)
+    for cname, rvals in cases:
+        words = _fitq2_det_words(cname, rvals)
+        ct = FITQ2_CODES[cname]
+        q_arr = decode_rings(np.asarray(words, dtype=np.uint32)[None, :], rvals, ct)[0]
+        w_f32 = ((q_arr.astype(np.float32) - np.float32(ct.centre)) * np.float32(ct.unit_f32)) * np.float32(0.1375)
+        w_u32 = [struct.unpack("<I", struct.pack("<f", float(x)))[0] for x in w_f32[:8]]
+        vectors.append((cname, rvals, words, [int(x) for x in q_arr.tolist()], w_u32))
+
+    # Block-128 A8 tie/spike/zero-floor test vector
+    x_a8 = np.zeros(256, dtype=np.float32)
+    x_a8[0], x_a8[1], x_a8[2], x_a8[3] = 127.0, 0.5, 1.5, 2.5
+    x_a8[4], x_a8[5], x_a8[6], x_a8[7] = -0.5, -1.5, -2.5, -127.0
+    for i in range(8, 128):
+        x_a8[i] = np.float32(_math.sin(i * 1.3) * 37.25)
+    a_ref, sc_ref, _ = quantize_a8_blocks(x_a8, block_size=128)
+    sc_u32 = [struct.unpack("<I", struct.pack("<f", float(v)))[0] for v in sc_ref.tolist()]
+    x_hex = [struct.unpack("<I", struct.pack("<f", float(v)))[0] for v in x_a8.tolist()]
+
+    if plant_fault:
+        c0, r0, w0, q0, wu0 = vectors[13]  # fq5p5
+        w0 = list(w0)
+        w0[0] ^= 1
+        vectors[13] = (c0, r0, w0, q0, wu0)
+
+    lines = [
+        "#include <math.h>",
+        "#include <stdint.h>",
+        "#include <stdio.h>",
+        "#include <string.h>",
+        '#include "xeno_fitq2.h"',
+        "int main(void) {",
+        "  uint8_t q[256], qa[256];",
+        "  const fitq2_code_type *c;",
+        '  if (fitq2_code_by_name("t4") || fitq2_code_by_name("fq7") || fitq2_code_by_name("")) return 9;',
+        "  for (int ci = 0; ci < XENO_FITQ2_NUM_CODES; ci++) {",
+        "    static const uint32_t z[48] = {0};",
+        "    fitq2_decode_tile_ref(&FITQ2_CODE_TYPES[ci], z, q);",
+        "    fitq2_decode_tile_avx2(&FITQ2_CODE_TYPES[ci], z, qa);",
+        "    for (int i = 0; i < 256; i++) if (q[i] != 0 || qa[i] != 0) return 11;",
+        "  }",
+        '  { uint32_t b[4] = {0}; if (fitq2_check_pad_bits(fitq2_code_by_name("fq0p5"), b, 32) == 0) return 12; }',
+        '  { uint32_t b[4] = {0}; if (fitq2_check_pad_bits(fitq2_code_by_name("fq0p5"), b, 96) == 0) return 12; }',
+        '  { uint32_t b[8] = {0}; b[7] = 1u; if (fitq2_check_pad_bits(fitq2_code_by_name("fq2p5"), b, 96) == 0) return 12; }',
+        '  { uint32_t b[8] = {0}; b[5] = 1u; if (fitq2_check_pad_bits(fitq2_code_by_name("fq1p75"), b, 96) == 0) return 12; }',
+        '  { uint32_t b[24] = {0}; if (fitq2_check_pad_bits(fitq2_code_by_name("fq5"), b, 112) == 0) return 12; }',
+    ]
+    for idx, (cname, rvals, words, q_ref, wu_ref) in enumerate(vectors):
+        ws = ", ".join(f"0x{x:08X}u" for x in words)
+        qs = ", ".join(str(x) for x in q_ref)
+        wus = ", ".join(f"0x{x:08X}u" for x in wu_ref)
+        lines += [
+            f'  {{ static const uint32_t ww[{len(words)}] = {{{ws}}};',
+            f'    static const uint8_t qref[{rvals}] = {{{qs}}};',
+            f'    static const uint32_t wref[8] = {{{wus}}};',
+            f'    c = fitq2_code_by_name("{cname}"); if (!c) return 2;',
+            f'    if (fitq2_check_pad_bits(c, ww, {rvals}) != 0) return 5;',
+            f'    fitq2_decode_ring_ref(c, ww, {rvals}, q);',
+            f'    for (int i = 0; i < {rvals}; i++) if (q[i] != qref[i]) return {100 + idx};',
+        ]
+        if rvals == 256:
+            lines += [
+                "    fitq2_decode_tile_avx2(c, ww, qa);",
+                "    if (memcmp(q, qa, 256) != 0) return 13;",
+            ]
+        lines += [
+            "    float u = fitq2_u32_to_f32(c->unit_u32);",
+            "    for (int i = 0; i < 8; i++) {",
+            "      float wf = fitq2_packed_weight_f32(c, q[i], u, 0.1375f);",
+            f"      if (fitq2_f32_to_u32(wf) != wref[i]) return {200 + idx};",
+            "    }",
+            "    int64_t dot_u = 0, dot_s = 0, sum_a = 0; int nx = fitq2_needs_signed_xor(c);",
+            f"    for (int i = 0; i < {rvals}; i++) {{",
+            "      int8_t av = (int8_t)((i * 7 - 31) % 61); if (av == 0) av = 1;",
+            "      sum_a += av; dot_u += (int64_t)q[i] * av;",
+            "      dot_s += (int64_t)(nx ? (int8_t)(q[i] ^ 0x80u) : (int8_t)q[i]) * av;",
+            "    }",
+            "    double eu = (double)dot_u - (double)c->centre * (double)sum_a;",
+            "    double es = (double)dot_s - (double)(c->centre - (nx ? 128.0f : 0.0f)) * (double)sum_a;",
+            "    if (fabs(eu - es) > 1e-9) return 30;",
+            "    if (sum_a != 0 && fabs((double)dot_u - eu) < 1e-6) return 31;",
+            "  }",
+        ]
+    xh_s = ", ".join(f"fitq2_u32_to_f32(0x{v:08X}u)" for v in x_hex)
+    ar_s = ", ".join(str(int(v)) for v in a_ref.tolist())
+    sr_s = ", ".join(f"0x{v:08X}u" for v in sc_u32)
+    lines += [
+        f"  {{ float xa[256] = {{{xh_s}}}; int8_t ao[256]; float so[2];",
+        f"    static const int8_t aref[256] = {{{ar_s}}};",
+        f"    static const uint32_t sref[2] = {{{sr_s}}};",
+        "    fitq2_quantize_a8_block128(xa, 256, ao, so, NULL);",
+        "    for (int i = 0; i < 256; i++) if (ao[i] != aref[i]) return 40;",
+        "    for (int b = 0; b < 2; b++) if (fitq2_f32_to_u32(so[b]) != sref[b]) return 41;",
+        "  }",
+        "  return 0;",
+        "}",
+    ]
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        td = Path(d)
+        src, exe = td / "fitq2_chk.c", td / "fitq2_chk.exe"
+        src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        arch = platform.machine().lower()
+        for label, flags in (
+            ("C99-scalar", ["-DXENO_FORCE_SCALAR=1", "-DNDEBUG", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off"]),
+            ("AVX2", ["-std=c99", "-O3", "-mavx2", "-Wall", "-Wextra", "-Werror"]),
+        ):
+            if label == "AVX2" and arch not in ("x86_64", "amd64"):
+                print(f"[FITQ2 {label}] SKIP (host arch {arch})")
+                continue
+            r = subprocess.run(
+                ["gcc", *flags, f"-I{ROOT / 'core'}", str(src), "-lm", "-o", str(exe)],
+                capture_output=True, text=True,
+            )
+            if r.returncode:
+                print(f"[FITQ2 {label}] COMPILE FAIL:\n{r.stderr}")
+                return False
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"[FITQ2 {label}] FAIL (exit {res.returncode})")
+                return False
+            print(f"[FITQ2 {label}] PASS ({len(vectors)}/{len(vectors)} vectors + signed-i8 + A8 ties + invariants)")
+
+        # Normative float-free v2 weights_sha256 vector & container v2 single/sharded round-trip
+        unit_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
+        tsha_vec = {"L0.in.q": "11" * 32, "model.layers.0.self_attn.q_proj.weight": "22" * 32}
+        tens_vec = {
+            "L0.in.q": {"block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"}, "role": "signs", "shape": [16], "shard": 0},
+            "model.layers.0.self_attn.q_proj.weight": {
+                "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
+                "parts": {"s_row": "model.layers.0.self_attn.q_proj.weight.s_row", "streams": "model.layers.0.self_attn.q_proj.weight.streams"},
+                "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+                "tile_order": "input_major", "unit": unit_f32, "shard": 1,
+            },
+        }
+        want_sha = "a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57"
+        if logical_weights_sha256_v2(tsha_vec, tens_vec) != want_sha or compute_weights_sha256_v2(tsha_vec, tens_vec) != want_sha:
+            print("[FITQ2 Container] FAIL (weights_sha256 vector mismatch)")
+            return False
+
+        w0 = np.asarray(_fitq2_det_words("fq0p5", 256), dtype=np.uint32)
+        w1 = w0 ^ np.uint32(0xA5A55A5A)
+        st_im = matrix_to_input_major(np.stack([w0, w1], axis=0).reshape(2, 1, 4), 32, 16)
+        recs = [
+            SignRecord(name="L0.in.k", layer=0, n=16, block=16, bits=pack_sign_bits(np.zeros(16, dtype=np.uint8))),
+            PackedRecord(
+                name="model.layers.0.k_proj.weight", layer=0, shape=(32, 16), code="fq0p5",
+                streams_in_major=st_im, s_row=np.linspace(0.05, 0.25, 32, dtype=np.float32),
+                role="attn", rot_in=16, rot_out=1, sign_in="L0.in.k",
+            ),
+            ExactRecord(name="model.layers.0.norm.weight", layer=0, dtype="BF16", data=np.full(32, 0x3F80, dtype="<u2")),
+        ]
+        d_s, d_sh = td / "v2_single", td / "v2_sharded"
+        ws, wsh = Fitq2Writer(d_s, shard_bytes=0), Fitq2Writer(d_sh, shard_bytes=256)
+        for rec in recs:
+            ws.add(rec)
+            wsh.add(rec)
+        rs, rsh = ws.close(), wsh.close()
+        if rs["weights_sha256"] != rsh["weights_sha256"]:
+            print("[FITQ2 Container] FAIL (single != sharded weights_sha256)")
+            return False
+        with Fitq2Reader(d_sh) as rd:
+            if rd.weights_sha256 != rs["weights_sha256"]:
+                print("[FITQ2 Container] FAIL (reader weights_sha256 mismatch)")
+                return False
+        try:
+            wdup = Fitq2Writer(d_sh, shard_bytes=256)
+            wdup.add(recs[-1])
+            wdup.close()
+            print("[FITQ2 Container] FAIL (overwrite guard missed)")
+            return False
+        except Fitq2FormatError:
+            pass
+        print("[FITQ2 Container] PASS (v2 weights_sha256 + single/sharded invariance + overwrite guard)")
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--vectors", type=Path, default=ROOT / "tests" / "fitq_vectors.txt")
     ap.add_argument(
         "--plant-fault",
-        choices=("none", "all", "fitq", "xnf8", "xtfq", "xtfq-off", "drafter"),
+        choices=("none", "all", "fitq", "fitq2", "xnf8", "xtfq", "xtfq-off", "drafter"),
         default="none",
         help="Plant 1-bit fault in selected suite(s) (must exit 1).",
     )
@@ -322,6 +548,7 @@ def main() -> int:
 
     results = {
         "fitq": check_fitq(args.vectors, plant_fault=(pf in ("all", "fitq"))),
+        "fitq2": check_fitq2(plant_fault=(pf in ("all", "fitq2"))),
         "xnf8": check_xnf8(plant_fault=(pf in ("all", "xnf8"))),
         "xtfq": check_xtfq(plant_fault=(pf in ("all", "xtfq"))),
         "drafter": check_drafter(plant_fault=(pf in ("all", "drafter"))),

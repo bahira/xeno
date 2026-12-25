@@ -21,6 +21,7 @@ __all__ = [
     "DrafterTargetRef",
     "compute_config_sha256",
     "compute_weights_sha256",
+    "compute_weights_sha256_v2",
     "verify_drafter_pair",
     "SealedPackManifest",
     "deduplicate_shared_shards",
@@ -84,6 +85,42 @@ def compute_weights_sha256(tensor_records: Dict[str, Any], payload_sha256: Optio
             raise PackVerificationError(f"Malformed payload_sha256: {payload_sha256!r}")
         body["payload_sha256"] = payload_sha256
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_weights_sha256_v2(
+    tensor_sha256: Dict[str, str],
+    tensors: Dict[str, Dict[str, Any]],
+) -> str:
+    """Compute layout-invariant, float-free FITQ 2.0 ``weights_sha256`` (FORMAT.md §1.2).
+
+    Omits physical layout keys (``parts``, ``shard``) and encodes numeric ``unit`` fields
+    as 8-character lowercase big-endian IEEE-754 binary32 hex strings before canonical
+    ASCII JSON serialization and SHA-256 hashing. Stdlib-only (zero NumPy dependency).
+    """
+    import math
+    import struct
+
+    logical: Dict[str, Dict[str, Any]] = {}
+    for name, rec in tensors.items():
+        ent: Dict[str, Any] = {}
+        for k, v in rec.items():
+            if k in ("parts", "shard"):
+                continue
+            if k == "unit" and type(v) in (int, float):
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise PackVerificationError(f"Non-finite unit for {name!r}: {v!r}")
+                ent[k] = struct.pack(">f", fv).hex()
+            else:
+                ent[k] = v
+        logical[name] = ent
+    canonical = json.dumps(
+        {"tensor_sha256": tensor_sha256, "tensors": logical},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
     return hashlib.sha256(canonical).hexdigest()
 
 

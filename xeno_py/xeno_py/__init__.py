@@ -39,6 +39,16 @@ from .loop_runtime import (
     split3_bf16,
     gemv_split3_bf16,
 )
+from .fitq2 import (
+    FITQ2_CODES,
+    Fitq2FormatError,
+    Fitq2Reader,
+    Fitq2Writer,
+    logical_weights_sha256_v2,
+    quantize_a8_blocks,
+    quantize_linear_fitq2,
+    heal_s_row_fitq2,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -99,6 +109,14 @@ __all__ = [
     "DepthNamespacedRadixKVCache",
     "split3_bf16",
     "gemv_split3_bf16",
+    "FITQ2_CODES",
+    "Fitq2FormatError",
+    "Fitq2Reader",
+    "Fitq2Writer",
+    "logical_weights_sha256_v2",
+    "quantize_a8_blocks",
+    "quantize_linear_fitq2",
+    "heal_s_row_fitq2",
     "lib",
     "native",
     "XenoInfLinear",

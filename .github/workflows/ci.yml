@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 on: [push, workflow_dispatch]
 
 jobs:
@@ -321,6 +321,7 @@ jobs:
             tests/test_proof_ledger.py tests/test_tfq_dual_tier.py \
             tests/test_vocab_horizon_quant_cert.py tests/test_vocab_horizon_2stage_cuda_math.py \
             tests/test_xeno_py_xpv4.py \
+            tests/test_fitq2.py tests/test_pack_store.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'

@@ -242,6 +242,14 @@ Verified MD5 parity: **`11/11`** files identical with `bahira/xeno-osfs` (`tests
 | **Conformance Gate & `v7` Safety Fix** (`1687c78`) | `tools/check_xeno_spec.py`, `xeno_py/xeno_py/{v7,tfq,dflash_tree}.py`, `core/xeno_fp8.c`, `.github/workflows/ci.yml` | Normal `exit 0` · `--plant-fault all` **`5/5` caught** · `pytest` **`29/29`** + **`14/14`** | Fixes `0xC0000005` OOB crash on corrupted `v7` `off_bytes`; adds Win32 shims in `core/xeno_fp8.c` & `verify_drafter_target_binding` |
 | **2026-12-20 Docs Merge** (`4532ca9`) | `docs/{SESSION_BILAN,XVM_RAMCAP_STATUS,CI_R1LID_J15_RESULTS,PAPERS_FORMATTING_AUDIT}_2026-12-20.md`, `papers/pdf/CORRIGENDUM-UPLOAD-2026-12-20.md` | Verified docs only | Merges XVM `fileno()` RSS note & `HESTON-1/2` corrigenda; excludes stripped pypdf PDFs/MDs |
 
+## 2026-12-25 Update: `FITQ 2.0` (`fq0p5`–`fq6` + `plain8`, Container v2, Block-128 `A8` & CPU Quantizer)
+
+| Component | File(s) | Verified Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **`FITQ 2.0` C99/AVX2 Engine** | `core/xeno_fitq2.h`, `tests/test_fitq2.c`, `benchmarks/bench_fitq2_avx2.c`, `benchmarks/xeno_fitq_dll.c` | **`387/387`** checks (scalar `-DNDEBUG` & AVX2) · **`0.116–0.764 ns/w`** (**`65.5×–261.9×`** vs scalar, **`1.31–8.62 GB/s`**) | All 15 codes (`V ∈ {4,8,16}`, `f_bits ∈ {0..4}`) + `plain8`, zero-saturation signed-`i8` `input_major` GEMV (`maxErr=0.000e+00`; `[4864×896], M=16`: `fq4=7.561 ms`, `9.22 GB/s eff`), block-128 `A8`, FP64 `FWHT`, CPU tail-biting Viterbi encoder |
+| **Pure-NumPy Container v2 & Healer** | `xeno_py/xeno_py/fitq2.py`, `xeno_py/xeno_py/pack_store.py`, `xeno_py/xeno_py/__init__.py` | Upstream `vectors_v2/`: `33/33` tensors · `15/15` codes **`dot_u8_sha256` exact** · `max_y_rot=0.00e+00`, `max_y_a8=0.00e+00` | Zero PyTorch / zero mandatory `safetensors` dep; all 6 storage kinds, `256 B`/`16 KiB` alignment, overwrite guard, float-free `compute_weights_sha256_v2`, `quantize_linear_fitq2`, `+0 B` `heal_s_row_fitq2`, stock `safetensors.safe_open` interop |
+| **Tests & Conformance Gate** | `tests/test_fitq2.py`, `tools/check_xeno_spec.py`, `.github/workflows/ci.yml` | CTest **`31/31`** (`-Werror`) · `pytest` **`13/13`** · `check_xeno_spec.py` **PASS** · `--plant-fault all` **`6/6` caught** (`rc=1`) | Covers `19/19` v1.0 + `19/19` v2.0 vectors, legacy `t2..t6` & pad-bit refusals, `weights_sha256` vector, and single/sharded container round-trip |
+
 ## XENO Ecosystem
 
 | Repository | Role | Live GitHub Pages |
