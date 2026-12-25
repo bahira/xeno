@@ -1,48 +1,68 @@
-# GOAL 2026-12-20 (evening) - breakthrough-seeking, CI-measured
+# GOAL 2026-12-25 - sync vendored `osfs/` with `bahira/xeno-osfs`
 
-Objective: turn the open levers of `docs/SPEED_BREAKTHROUGH_PLAN_2026-12-20.md`
-into at least one real, CI-measured speed win (paired same-runner A/B), and
-close the remaining cheap questions with evidence instead of re-litigating
-them. Three workstreams: (a) the llama.cpp TQ1_0 hook gets an ALU-cheap
-in-memory layout (2 bits/trit) and a batch-reusing kernel - the hook is at
-pp16 0.95x / tg8 1.14x today (run 50566293203) with ~9-10 AVX2 ops per 32
-weights; the 2-bit layout cuts digit extraction from 28 to 7 ops per 128
-weights and the batch kernel stops re-reading the weight stream per token;
-(b) the XVM fault path gets the hot-set aging-LFU item #3 (LFU without aging
-was a 1.72x regression: 52.61 s vs 30.53 s FIFO, run 50637287835); (c) the KV
-online winner (exponential aging) gets the output-cosine gamma sweep in CI
-(decay90 already beats decay85 on real cosine: 0.8467/0.9153 vs 0.8444/0.9090,
-run 50655309635).
+Old goal: `docs/goal/PLAN_2026-12-20.md`.
 
-Everything verified in CI; every quoted number carries its run ID and raw log
-path; negatives are kept. Push is explicitly approved by the user (carte
-blanche). Old goal: `docs/goal/PLAN_2026-12-19.md`.
+**Objective:** the `osfs/` subtree vendored in `bahira/xeno` is behind the standalone
+`bahira/xeno-osfs` repo (HEAD `3dc5217`, 2026-12-25). Bring the vendored copy back in
+sync with upstream (source files, the new `osfs/vm/` XVM subtree, its tests and the
+aarch64 portability fixes in `core/`), keep local build artifacts untouched, verify
+what can be verified on Windows, and correct the stale parity claims in this repo's
+docs.
+
+**Upstream snapshot:** `bahira/xeno-osfs@3dc5217` cloned shallow to
+`%TEMP%\opencode\xeno-osfs-check` (reference copy, not part of the repo).
 
 ## Milestones
 
-| # | Milestone | Done criterion | Quick win | Status |
-|---|---|---|---|---|
-| M1 | Goal ledger + GitHub issue mirror | this PLAN + one issue per milestone with the measured baseline numbers | yes | DONE (this commit + issues) |
-| M2 | B2 layout (2 bits/trit) for the llama.cpp TQ1_0 hook | self-test bit-exact; CI `bench.yml` shows the new kernels vs B243 on the same runner; CI `t3-llamacpp.yml` PAIRED run on llama.cpp 1579b02: PPL parity, pp16 and tg8 ratios beat the B243 baseline (0.95x / 1.14x, run 50566293203); else the negative is recorded | no | DONE (rerun 50665358257 after dispatch-gate fix d36965d: pp16 336.58 vs stock 262.08 = 1.284x, tg8 92.38 vs 60.71 = 1.522x, both > same-run B243 266.05/90.12; PPL == B243 bit-identical 5335.9548; RAM 125.93%; first run 50662734908 invalid - corrected on #89) |
-| M3 | XVM hot-set aging-LFU (item #3) in `osfs/libxenofs.c` | `XENO_OS_HOTSET=2` + decay: one `xvm-b243.yml` run at window 8 MiB, PPL identical to FIFO, wall <= FIFO baseline and << LFU (52.61 s vs 30.53 s); else the negative is recorded | no | DONE (2 runs 50661402316/50662925830: aging 17.39/17.49 s vs FIFO 16.81/17.38 = +3.4/+0.6%, LFU 31.90/32.22 s removed at 0.55x/0.54x, PPL bit-identical; strict wall<=FIFO NOT met -> robustness win only, HOTSET=2 env-gated default off) |
-| M4 | KV aging gamma sweep on real output cosine (CI) | one `xpv4-real-peel.yml` run ranking decay75/80/85/90 (and a two-scale variant) on real-v output cosine at 8x/4x; logs archived; verdict on whether anything beats decay90 | yes-ish | DONE (run 50659440916: best aging decay90 0.8467 / decay95 0.9197, both below tail 0.8487 / 0.9261; mix85_95 0.8428 / 0.9152; no new winner, hook NOT WIRED) |
-| M5 | Socratic review + docs + push | every number tied to run ID + raw log; docs updated in both repos; reviews recorded in `docs/goal/`; committed and pushed | yes | TODO |
+| # | Milestone | Done criterion | Type |
+| :- | :--- | :--- | :--- |
+| M1 | Sync `osfs/` + supporting files from upstream | every in-scope upstream file is byte-identical locally (`Get-FileHash` parity), local binaries (`*.so`, `*.exe`, `_lazy.*`) still present | quick win |
+| M2 | Compile + run verification on Windows | `gcc` builds `test_xvm_v6_cert`, `test_xvm_v6_hardening`, `xenofs_genpack`, `xenofs_pack`, `xl_xenos_host`; the two XVM tests run green | real check |
+| M3 | Correct stale docs claims | every stale claim about `xeno-osfs` found in this repo's docs fixed with verified statements | quick win |
+| M4 | Ledger + local commit | `PLAN.md` ticked, findings files complete, local commit (no push) | bookkeeping |
 
-## Execution notes
+## Scope decisions
 
-- Workstreams touch non-overlapping files: M2 = `bahira/xeno-llamacpp`
-  (`xeno_b243.c`, `integrations/llama.cpp-t3/xeno_b243_ggml_hook.c`); M3 =
-  `bahira/xeno` (`osfs/libxenofs.c`, `.github/workflows/xvm-b243.yml`); M4 =
-  `bahira/xeno` (`real-kv-validation/bench_spear_kv_fidelity.py`).
-- Local checks limited to compilation + self-test (MinGW gcc on this
-  i7-7660U: AVX2, no VNNI) and numpy on extracted data; every published
-  number comes from a GitHub Actions run.
-- Quick wins first: M1 then M4 (Python-only, one CI run in the background)
-  while M2 and M3 are coded.
+- **IN:** `osfs/**` (incl. new `osfs/vm/`), `tests/osfs*`, `tests/xenofs_genpack.c`,
+  `tests/xn27_pack.c` (new), `tests/test_xvm_v6_*` (new), `tests/bench_ci.py` (new),
+  `core/xeno_core.h`, `core/crc32c.h`, `cuda/` (new XVM bench), `docs/CI.md`,
+  `docs/XVM_TAXONOMY.md`, `docs/receipts/xvm_v6_hardening_proof.json`.
+- **OUT (repo-specific to xeno-osfs, must not overwrite xeno's own):** `.gitattributes`,
+  `.gitignore`, `LICENSE`, `README.md`, `pyproject.toml`, `.github/workflows/*`,
+  `docs/index.html`, `docs/dashboard.svg`, `xeno_osfs/` (python CLI - no local consumer,
+  nothing here imports it).
+- **Never touched:** untracked build artifacts in `osfs/` (`libxenofs.so`,
+  `linux/libxeno_uffd.so`, `linux/test_xeno_uffd`, `win/xeno_lazy_test.exe`,
+  `win/_lazy.raw`, `win/_lazy.xlp`).
 
-## Progress log
+## Swarm plan
 
-- (start) M1: PLAN written, issues created, baselines recorded.
-- M4: gamma sweep wired into bench_spear_kv_fidelity.py (commit 26876a7), run 50659440916 success. Best aging decay90 0.8467 (8x) / decay95 0.9197 (4x) both below tail 0.8487 / 0.9261; mix85_95 dominated; d85+tail / d90+tail still below tail. Verdict doc docs/goal/M4-kv-aging-sweep.md, raw log docs/goal/M4-kv-aging-sweep-run-50659440916.txt. No hook wiring.
-- M3: aging-LFU XENO_OS_HOTSET=2 coded (commit 25d4554) + sweep block; two runs 50661402316 / rerun 50662925830: LFU regression 31.90/32.22 s removed at aging 17.39/17.49 s (0.55x/0.54x of LFU) vs FIFO 16.81/17.38 (+3.4/+0.6%), PPL bit-identical; strict wall<=FIFO not met -> robustness win only, env-gated off. Docs docs/goal/M3-xvm-aging-lfu.md + raw logs archived; echo-line and -lm fixes in 25d4554.
-- M2: B2 kernels + hook XENO_B2=1 coded (4fe1ae0); first CI run 50662734908 INVALID (dispatch gate XENO_B243 only, hook never reached: corrected on #89, fix d36965d incl. leftover-rows multi-token bug); rerun 50665358257 DONE: pp16 336.58 vs stock 262.08 = 1.284x, tg8 92.38 vs 60.71 = 1.522x, beats same-run B243 both; PPL == B243 bit-identical 5335.9548; RAM 125.93%. bench.yml 50662735205: b2 dotq8 1.41x, gemv4q8 1.62x, gemv4x2q8 2.44x per weight-token vs B243, selftest PASS.
+- Code sync (M1/M2) runs directly: one shared working tree, sequential dependency -
+  parallel editors would race. Per AGENTS.md, small/single-area work stays direct.
+- M3 docs audit runs as one subagent in parallel (independent scope, writes only
+  `docs/goal/M3_docs_findings.md`), then is reviewed Socratic-style before acceptance.
+
+## Ledger
+
+- [x] M1
+- [x] M2
+- [x] M3
+- [x] M4
+
+## Results (2026-12-25)
+
+- **M1:** 52 files copied from `xeno-osfs@3dc5217`; `Get-FileHash` parity over the whole
+  upstream tree: 0 missing / 0 different in scope (remaining differences are the OUT
+  list only); `osfs/` subtree: 0 parity issues. The 6 local build artifacts are intact.
+- **M2 (Windows 11, MinGW gcc 15.2.0, `-Wall -Wextra -Werror` where upstream uses it):**
+  - builds exit 0: `xvm.exe`, `test_xvm_v6_cert.exe`, `test_xvm_v6_hardening.exe`,
+    `xenofs_pack.exe`, `xenofs_genpack.exe`, `xl_xenos_host.exe`.
+  - `test_xvm_v6_cert`: 7/7 `[PASS]` + `XVM-V6 + XVM-CERT: ALL CHECKS PASS`.
+  - `test_xvm_v6_hardening`: `PASS XVM-V6-HARDENING: prefix_checks=1649 adversarial=13 torn=8 heals=4 wrap_alloc=0 hot_path_heap_allocs=0`.
+  - `xvm run` exact vs prune: identical `out_hash=5936ba408081d91f` (4 MiB, 8 tiles, 4 layers).
+  - `xenofs_pack -v7`: 4194304 o -> 3150361 o (75.11%), `couv=100.0%`.
+  - `xl_xenos_host --mmap`: `out_hash=c0692f9c679cb580`.
+- **Not verified here:** Linux-only suites (`LD_PRELOAD` lazy VFS, `osfs_vm_test.sh`
+  end-to-end), CI run IDs, PDF papers - covered by `xeno-osfs` CI.
+- **M3:** 8 findings applied (see `M3_docs_findings.md`); unverified counts replaced by
+  re-run numbers.

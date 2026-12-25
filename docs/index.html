@@ -494,8 +494,8 @@ footer a { color: var(--text-muted); }
     </div>
     <div class="card">
       <h3>ASM v7 + Memory Parity</h3>
-      <div class="pill-row"><span class="pill ok">Bit-Exact</span><span class="pill warn">MD5 11/11 Sync</span></div>
-      <p>Eliminated YMM false dependency in <code>xeno_v7_dec_blk_asm.S</code> (<code>2.9 &rarr; 4.7 GB/s</code>, <code>1.62&times;</code>). Verified 3/3 parity on <code>xl_v04_bucket_xpv4.h</code> (<code>10b5527a...</code>) and 11/11 parity with <code>xeno-osfs</code>.</p>
+      <div class="pill-row"><span class="pill ok">Bit-Exact</span><span class="pill warn">osfs @3dc5217</span></div>
+      <p>Eliminated YMM false dependency in <code>xeno_v7_dec_blk_asm.S</code> (<code>2.9 &rarr; 4.7 GB/s</code>, <code>1.62&times;</code>). Verified 3/3 parity on <code>xl_v04_bucket_xpv4.h</code> (<code>10b5527a...</code>) and byte-identical <code>osfs/</code> with <code>xeno-osfs@3dc5217</code> (2026-12-25).</p>
       <p class="mono" style="color:var(--accent-warn)">Matches C intrinsics (4.4&ndash;4.7 GB/s)</p>
     </div>
   </div>

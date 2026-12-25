@@ -219,7 +219,7 @@ flowchart LR
 | **`M10` `XPv4-ADAPTIVE`** | `xl_v04_bucket_xpv4.h` (`10b5527a...`) | Needles **`20.5×–43.0×`** (`SOA3`); Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | Probes `P<=2` SPs, switches to flat scan when pruning `< 12.5%`; `100%` exact + Freivalds PASS |
 | **`asm v7` Fix** | `osfs/asm/xeno_v7_dec_blk_asm.S` | **`2.9 → 4.7 GB/s`** (**`+62%`**, **`1.62×`**, bit-exact) | `vbroadcasti128` + `.p2align 5` removes YMM false dependency; matches C intrinsics |
 
-Verified MD5 parity: **`11/11`** files identical with `bahira/xeno-osfs` (`tests/osfs_lazy_test.sh` `28/28`, `osfs_test.sh` `17/17`), and **`3/3`** identical on `xl_v04_bucket_xpv4.h` (`xeno`, `xeno-lang`, `SpearVM`).
+Verified file parity: **`osfs/` byte-identical to `bahira/xeno-osfs@3dc5217`** (re-synced `2026-12-25`, SHA-256 checked file by file), and **`3/3`** identical on `xl_v04_bucket_xpv4.h` (`xeno`, `xeno-lang`, `SpearVM`). XVM v6 tests re-run on Windows: `test_xvm_v6_cert` `7/7`, `test_xvm_v6_hardening` PASS.
 
 ## 2026-12-22 Update: DFlash2, Prefix KV Cache, `DS41-Fast` & `SimpleLoop` Runtime
 

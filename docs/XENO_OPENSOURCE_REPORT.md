@@ -21,7 +21,7 @@ needs to be, and what could be verified on this machine (Windows 11, MinGW gcc
 |---|---|
 | [xenocodec](https://github.com/bahira/xenocodec) | Real code. PyPI 0.4.0 + npm 0.1.0 (npm staged, awaiting 2FA approval). |
 | [xeno-papers](https://github.com/bahira/xeno-papers) | Codex v2.0, v3.0 addendum, T4 re-run, notebook. |
-| [xeno-osfs](https://github.com/bahira/xeno-osfs) | README home only, no code yet. |
+| [xeno-osfs](https://github.com/bahira/xeno-osfs) | Real code: `osfs/` VFS (`libxenofs.c`, `xenofs_pack.c`, `asm/`, `linux/`, `win/`, `xl_bridge/`, `vm/` XVM v6), `core/` headers, `cuda/` DGX Spark bench, `tests/`, CI workflows and the `xeno_osfs` Python CLI. |
 | [xeno-exact-numerics](https://github.com/bahira/xeno-exact-numerics) | README home only, no code yet. |
 | [xenocc](https://github.com/bahira/xenocc) | README home only, no code yet. |
 
@@ -79,11 +79,9 @@ screen recording, remote desktop, codec research.
 most run with the documented numbers. This is the research corpus that backs
 every claim in the papers.
 
-### P1 - populate `xeno-osfs`
+### P1 - sync vendored `osfs/` with `xeno-osfs` (done 2026-12-25)
 
-The repo exists but is README-only. Extract `osfs/` (Linux VFS, Windows IAT hook,
-lazy page store, asm decoder). The Windows half builds here; the Linux half is
-covered by CI.
+`xeno-osfs` is populated (HEAD `3dc5217`: VFS, XVM v6, CUDA bench, tests, CI). The vendored copy in this monorepo was behind; it is now byte-identical to upstream `osfs/` (re-synced 2026-12-25). Keep it in sync instead of extracting it.
 
 ### P1 - `xeno-web`
 
@@ -140,7 +138,7 @@ but distinctive. Could live inside `xeno`.
 
 1. Clean the tree (data via LFS, drop `.exe`), add per-family Makefiles.
 2. Publish `xeno` (core + cli + docs + tests) and `xeno-video`.
-3. Populate the existing homes (`xeno-osfs`, `xenocc`, `xeno-exact-numerics`).
+3. Keep the populated `xeno-osfs` in sync (`3dc5217`); populate `xenocc` and `xeno-exact-numerics`.
 4. Publish `xeno-experiments` (or flip the monorepo public once 1 is done).
 5. Approve the staged npm packages, publish `xenocodec-mcp`.
 6. Keep the UEFI kernel and GPU work private until they can be tested.
