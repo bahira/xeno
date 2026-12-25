@@ -52,4 +52,16 @@ Machine: NVIDIA DGX Spark GB10 (sparks-1), 20-core aarch64, 121 GiB unified, sm_
 | `lfm2_350m_pytorch_cuda` | 149.4 | tok/s | [50.0, 200.0] | `torch_lfm2_bench.py (bf16 CUDA, causal_conv1d fallback)` |
 | `xpv4_cuda_d128_batch_b4` | 9372.0 | q/s | [7000.0, 12000.0] | `./xp_d128_batch (sm_121, B=4 streams, 1M keys)` |
 
-Total: 27 claims.
+## `claims_2026-12-25.json` - 2026-12-25 (commit 85d7b57)
+
+Machine: NVIDIA DGX Spark GB10 (sparks-1), 20-core aarch64, 121.7 GiB unified, sm_121, CUDA 13.0.88, driver 580.178.04
+
+| metric | value | unit | expected range | command |
+|---|---:|---|---|---|
+| `xnt_quick_3shards_ratio` | 66.45 | % | [64.0, 69.0] | `XENO_DGX_Spark.ipynb cell 3 (RUN_MODE='quick', shards 1, 17, 33 of 33) header audit` |
+| `xnt_shard01_verify_tensors` | 12 | tensors | [12, 12] | `iter_xnt_tensors('model-00001-of-00033.safetensors.xnt', device='cpu', verify=True)` |
+| `xnt_shard17_verify_tensors` | 5 | tensors | [5, 5] | `iter_xnt_tensors('model-00017-of-00033.safetensors.xnt', device='cpu', verify=True)` |
+| `xnt_shard33_verify_tensors` | 617 | tensors | [617, 617] | `iter_xnt_tensors('model-00033-of-00033.safetensors.xnt', device='cpu', verify=True)` |
+| `xnt_quick_3shards_sha256_mismatch` | 0 | count | [0, 0] | `iter_xnt_tensors verify=True on shards 1, 17, 33 (634 tensors, 8.84 GB BF16)` |
+
+Total: 32 claims.

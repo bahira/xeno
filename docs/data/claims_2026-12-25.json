@@ -1,0 +1,47 @@
+{
+  "date": "2026-12-25",
+  "machine": "NVIDIA DGX Spark GB10 (sparks-1), 20-core aarch64, 121.7 GiB unified, sm_121, CUDA 13.0.88, driver 580.178.04",
+  "commit": "85d7b57",
+  "entries": [
+    {
+      "metric": "xnt_quick_3shards_ratio",
+      "value": 66.45,
+      "unit": "%",
+      "command": "XENO_DGX_Spark.ipynb cell 3 (RUN_MODE='quick', shards 1, 17, 33 of 33) header audit",
+      "output": "3 shards - 634 tensors; BF16 raw 8.84 GB -> XENO 5.87 GB (66.45%)",
+      "expected_range": [64.0, 69.0]
+    },
+    {
+      "metric": "xnt_shard01_verify_tensors",
+      "value": 12,
+      "unit": "tensors",
+      "command": "iter_xnt_tensors('model-00001-of-00033.safetensors.xnt', device='cpu', verify=True)",
+      "output": "12 tenseurs verifies (SHA-256, 0 mismatch) - 3.84 GB - 4.3s - 0.89 GB/s",
+      "expected_range": [12, 12]
+    },
+    {
+      "metric": "xnt_shard17_verify_tensors",
+      "value": 5,
+      "unit": "tensors",
+      "command": "iter_xnt_tensors('model-00017-of-00033.safetensors.xnt', device='cpu', verify=True)",
+      "output": "5 tenseurs verifies (SHA-256, 0 mismatch) - 3.22 GB - 2.7s - 1.20 GB/s",
+      "expected_range": [5, 5]
+    },
+    {
+      "metric": "xnt_shard33_verify_tensors",
+      "value": 617,
+      "unit": "tensors",
+      "command": "iter_xnt_tensors('model-00033-of-00033.safetensors.xnt', device='cpu', verify=True)",
+      "output": "617 tenseurs verifies (SHA-256, 0 mismatch) - 1.78 GB - 2.2s - 0.82 GB/s",
+      "expected_range": [617, 617]
+    },
+    {
+      "metric": "xnt_quick_3shards_sha256_mismatch",
+      "value": 0,
+      "unit": "count",
+      "command": "iter_xnt_tensors verify=True on shards 1, 17, 33 (634 tensors, 8.84 GB BF16)",
+      "output": "634 tensors, 0 SHA-256 mismatch, 8.84 GB raw decoded",
+      "expected_range": [0, 0]
+    }
+  ]
+}

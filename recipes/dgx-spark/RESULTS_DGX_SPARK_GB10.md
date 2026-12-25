@@ -73,11 +73,12 @@ TP=2 DeepSeek-V4.1 was resident (~115 GB) during these CPU/small-CUDA runs.
 | §4.5 `xpv4-d128` GQA (aarch64 NEON) | 1M keys, D=128, `DSCALE=10`, 16 threads: B=1 **0.396 ms (2,372 q/s)**, B=8 3.011 ms, B=16 5.086 ms; Van FP32 44.1×/47.3×/57.0×; hits 1/1, 6/8, 12/16; min_cos 0.999409/0.996095/0.971116; 299.25 MiB (3.42× vs FP32); `immintrin.h` guarded, NEON `vmull_s16` exact dots |
 | LFM2-350M `.xeno` v3 (CUDA `sm_121`) | 192.9 MB payload resident; generated `874 874 874 874 874 874` = C11 reference; **304.5 tok/s** decode (5 steps, 16.42 ms); PyTorch bf16 CUDA 711.2 MiB peak, 55–149 tok/s (causal_conv1d fallback, shared GPU) |
 
-Honest limits: no §2 notebook/manifest run, no §4.3 INT4 10M/50M, no §4.4 batch q/s
-(`xpv4-d128` GQA aarch64/NEON port done — see §4.5 row), no §5 olap-wasm 64 GiB /
-xeno-db 12 GiB / xeno-video NVENC / xeno-osfs, no Jeeves-75M. Pushes to
-`bahira/xpv4-cuda-d128`, `bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account
-`Yoann-AA` (archived / no write access): commits are made locally in `/tmp/dgx_repos/`.
+Honest limits: §2 notebook validated in `quick` mode only (3 of 33 shards — see below);
+no §4.3 INT4 10M/50M, no §4.4 batch q/s (`xpv4-d128` GQA aarch64/NEON port done — see §4.5
+row), no §5 olap-wasm 64 GiB / xeno-db 12 GiB / xeno-osfs, no Jeeves-75M, no NVENC (absent
+from the xeno-video code). Pushes to `bahira/xpv4-d128` (fork `Yoann-AA/xpv4-d128` used),
+`bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account `Yoann-AA` (archived / no write
+access): commits are made locally in `/tmp/dgx_repos/`.
 
 ### §4.3 INT4 Tier-0 footprint (computed, host)
 
@@ -185,10 +186,39 @@ switch 145.7 µs (12.1x vs memcpy), XENO-LAZARUS Gauss+MITM bit-exact.
 Repo cloned (`bahira/xeno-video`): a lossless RGB24 screen codec in C + Python player; **no
 NVENC/NVDEC in the code** (the TODO note about NVENC does not apply to this implementation).
 `video/xeno_video.c` includes `xeno_full_suite.c` which lives in `bahira/xeno/tests/`.
-On GB10 aarch64 the aarch64 build and `verify_demo.py` run were **not completed** (no cv2 in
-the venv; build step interrupted). To redo: copy `tests/xeno_full_suite.c` into `video/`,
-guard x86 intrinsics, `gcc -O3 -shared xeno_video.c -o libxeno_video.so`, install OpenCV or
-use a minimal MP4 parser, run `verify_demo.py data/screen.xv data/screen.mp4`.
+On GB10 aarch64 the NEON/scalar port of `video/xeno_full_suite.c` (57 `_mm256_*` + `_bzhi_u64`
+guarded, NEON fallbacks bit-exact) is done and pushed (`bahira/xeno-video` `87978cf`):
+suite output `memcmp=OK` for 8000 B mode-0, 3936 B exp + 8192 B sm mode 6a, and
+27676 B (84.46 %) `max_diff=5.96e-07` for mode 6b; `libxeno_video.so` decoded
+`data/screen.xv` 90/90 frames with 0 bad and exact intra/plane round-trips.
+`verify_demo.py` itself still needs OpenCV/cv2 (not installed in the venv).
+
+### §2 `XENO_DGX_Spark.ipynb` notebook validation (GB10 aarch64, sm_121) — quick mode
+
+Notebook: `papers/notebooks/XENO_DGX_Spark.ipynb`. Run natively on the GB10
+(aarch64, 20-core, 121.7 GiB unified, sm_121, driver 580.178.04, CUDA 13.0.88) with
+`RUN_MODE='quick'` (3 of 33 shards: 1, 17, 33 of `ichibanm/Qwen4-35B-A3B-XENO`):
+
+- Cell 1 (hardware audit): Ubuntu aarch64, `MemTotal` 121.7 GiB, `MemAvailable` ~6.8 GiB
+  (shared host), disk free 993.9 GiB; `nvidia-smi` GB10 driver 580.178.04.
+- Cell 3 (header audit, no decode): **3 shards · 634 tensors**, BF16 raw `8.84 GB` →
+  XENO `5.87 GB` (**66.45 %**) — consistent with the documented 66.32 % full-33 ratio.
+- Cell 4 (memory budget): 114 GB BF16 ≤ 121.7 GiB → "TIENT" with ~7.7 GB margin; 82 GB
+  compressed fits; one streamed shard (~3.4 GB decoded) fits.
+- Cell 5 (bit-exact SHA-256 on CPU):
+  - shard 01: 12 tensors · 3.84 GB · 4.3 s · 0.89 GB/s · **0 mismatch**
+  - shard 17: 5 tensors · 3.22 GB · 2.7 s · 1.20 GB/s · **0 mismatch**
+  - shard 33: 617 tensors · 1.78 GB · 2.2 s · 0.82 GB/s · **0 mismatch**
+  - total verified: **634 tensors, 8.84 GB raw, 0 SHA-256 mismatch**.
+- JSON manifest archived: `docs/data/claims_2026-12-25.json` (5 entries, checked by
+  `tests/test_bench_regression.py` → 1 passed).
+
+Honest limits of this run: only `quick` mode (3 of 33 shards downloaded, ~5.87 GB stored);
+cell 6 (`RUN_FULL=True`, full 33-shard load + generation ~114 GB) was **not** executed
+(RAM available on the shared host was ~6.8 GiB); the notebook's own cell 2 clones
+`bahira/xeno-2765` and uses its `xnt` module — here we ran the same cells against the
+`xeno-spark-bench/xeno` checkout's `xnt.py` with shards fetched to `/tmp/qwen4-xeno`.
+Full 75.38 GB stream was not loaded into RAM.
 
 ### §6 Plato's Key (`.plato` v1) real pair on GB10 — Jeeves-95M (576D) ↔ LFM2-350M (1024D)
 
