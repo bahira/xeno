@@ -63,8 +63,8 @@ dates de commit comme preuve d'antériorité.
 - **Code** : auteur unique, historique Git horodaté (preuve d'antériorité). Licence actuelle : MIT.
 - **Stratégie recommandée** : *open core*. Noyau de recherche ouvert (adoption, crédibilité, NLnet) ;
   éditions industrielles (bibliothèques statiques C++/Rust, AVX-512/NEON optimisées, multi-thread,
-  support/SLA, certification) sous **licence commerciale**. À trancher avant le dépôt : garder MIT
-  pour le cœur ou passer les nouveaux modules en AGPLv3 + licence commerciale (double licence).
+  support/SLA, certification) sous **licence commerciale**. À trancher avant le dépôt : garder le cœur et les nouveaux modules sous licence MIT,
+  avec prestations d'intégration/SLA séparées.
 - **Brevets** : évaluer avec un conseil en PI (pré-diagnostic PI Bpifrance/INPI possible) un
   dépôt sur le procédé d'élagage certifié appliqué à l'échantillonnage LM-head. ⚠️ Toute
   publication ouverte détruit la nouveauté : décider **avant** de publier de nouveaux résultats.

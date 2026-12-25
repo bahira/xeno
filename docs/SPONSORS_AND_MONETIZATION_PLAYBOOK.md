@@ -65,7 +65,7 @@ Ce n'est pas un *slide deck* : chaque métrique ci-dessous est **reproductible l
   - **Bronze — 500 €/mois** : Logo dans README/benchmarks + triage prioritaire des issues *(cible : 4–6 startups = 2k–3k€/mois)*.
   - **Silver — 1 500 €/mois** : 2 h/mois d'*office hours* architecture + runs de benchmarks sur les modèles/datasets du sponsor *(cible : 2–3 scale-ups = 3k–4,5k€/mois)*.
   - **Gold — 5 000 €/mois** : Feuille de route noyaux/codecs prioritaire + SLA commercial + builds privés AVX-512/NEON *(cible : 1–2 leaders infra)*.
-- **Dual-Licensing Commercial (AGPLv3 / Apache-2.0 + Licence Commerciale via Polar.sh)** : Cœur recherche/benchmarks ouvert ; bibliothèques statiques C++/Rust/MISRA-C, `xenocodec` Pro (streaming safetensors + AVX-512/NEON) et bindings multi-thread entreprise à **500€–2 000€/mois/org** ou **10k€–25k€/an**.
+- **MIT + Prestations Commerciales Optionnelles (via Ko-fi / Polar.sh)** : Cœur recherche/benchmarks ouvert ; bibliothèques statiques C++/Rust/MISRA-C, `xenocodec` Pro (streaming safetensors + AVX-512/NEON) et bindings multi-thread entreprise à **500€–2 000€/mois/org** ou **10k€–25k€/an**.
 
 #### Tier 3 : 90+ Jours — Fort Levier (50k€–500k€+)
 - **Licences R&D Industrielles + Levier CIR (30 %)** : L'agrément CIR (ou co-développement France 2030 / Bpifrance) permet aux grands comptes (Thales, OVHcloud, Mistral) de récupérer 30 % de la facture, débloquant des PoC de **30k€–80k€**.

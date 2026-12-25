@@ -78,4 +78,4 @@ phi32 « all 2^32 » (repo phi16 exhaustif + edge cases) ; 1T==8T/Freivalds chif
 - CI dispatch experiments : `gh workflow run bench.yml --repo bahira/experiments -f scripts="r1_lid j15_blind_isometry" -f repeats="3"` (lancé 02:46Z, outputs commités sur main docs/bench/actions).
 - CI xeno-2765 : `.github/workflows/ci.yml` tout-vert #749 ; bench hebdo `bench.yml` → branch `bench-data/runs/<id>` (dernier 50423215460, 0 misses).
 - Papers déjà publics : `https://bahira.github.io/bahira/papers/<NAME>.pdf` ; DOI Zenodo **à réconcilier** (3 valeurs : 25120890 README / 25120889 CITATION.cff / 25122211 brief, aucune confirmée) avant citation.
-- Licence : root MIT (Romain Abdel-Aal/bahira), dual AGPLv3/commercial `LICENSE-COMMERCIAL.md` — diffusion publique avec attribution couverte ; confirmer author avant upload.
+- Licence : root MIT (Romain Abdel-Aal/bahira), services commerciaux optionnels `LICENSE-COMMERCIAL.md` — diffusion publique avec attribution couverte ; confirmer author avant upload.
