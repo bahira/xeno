@@ -1,4 +1,5 @@
 """Tests for N-09 analytic BF16 ratio predictor (zero PyTorch)."""
+import subprocess
 import sys
 
 import numpy as np
@@ -9,7 +10,13 @@ from xeno_py.bf16 import f32_to_bf16
 
 
 def test_zero_pytorch_root_import():
-    assert "torch" not in sys.modules
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, xeno_py; assert 'torch' not in sys.modules"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def _measured_ratio(raw_u16: np.ndarray) -> float:
