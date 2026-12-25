@@ -75,8 +75,10 @@ TP=2 DeepSeek-V4.1 was resident (~115 GB) during these CPU/small-CUDA runs.
 
 Honest limits: §2 notebook validated in `quick` mode only (3 of 33 shards — see below);
 no §4.3 INT4 10M/50M, no §4.4 batch q/s (`xpv4-d128` GQA aarch64/NEON port done — see §4.5
-row), no §5 olap-wasm 64 GiB / xeno-db 12 GiB / xeno-osfs, no Jeeves-75M, no NVENC (absent
-from the xeno-video code). Pushes to `bahira/xpv4-d128` (fork `Yoann-AA/xpv4-d128` used),
+row), no §5 olap-wasm 64 GiB / xeno-db 12 GiB / xeno-osfs, no Jeeves-75M. NVENC is now
+implemented as an optional side path in `bahira/xeno-video` commit `90b09ff` (libnvidia-encode,
+H.264 High 4:4:4 lossless via G/R-G/B-G planes + NV12 lossy; 640x480: 90/90 frames, 1.82 MB,
+~820 fps; real screen.xv re-encode 90/90, 8.43 MB) — it is not part of the `.xv` codec itself. Pushes to `bahira/xpv4-d128` (fork `Yoann-AA/xpv4-d128` used),
 `bahira/xeno-gpu`, `bahira/xeno-kv` return 403 for account `Yoann-AA` (archived / no write
 access): commits are made locally in `/tmp/dgx_repos/`.
 
@@ -184,7 +186,10 @@ switch 145.7 µs (12.1x vs memcpy), XENO-LAZARUS Gauss+MITM bit-exact.
 ### §6 xeno-video status (honest)
 
 Repo cloned (`bahira/xeno-video`): a lossless RGB24 screen codec in C + Python player; **no
-NVENC/NVDEC in the code** (the TODO note about NVENC does not apply to this implementation).
+NVENC/NVDEC in the code** (the TODO note about NVENC did not apply to the original `.xv` codec;
+a separate optional NVENC side path was added in `video/xeno_nvenc.c`, commit `90b09ff`:
+libnvidia-encode, H.264 High 4:4:4 lossless (G/R-G/B-G planes, QP0, transform-bypass) or NV12,
+640x480 90/90 frames ~820 fps; SDK 12 header required because the driver reports NVENC API 12.0).
 `video/xeno_video.c` includes `xeno_full_suite.c` which lives in `bahira/xeno/tests/`.
 On GB10 aarch64 the NEON/scalar port of `video/xeno_full_suite.c` (57 `_mm256_*` + `_bzhi_u64`
 guarded, NEON fallbacks bit-exact) is done and pushed (`bahira/xeno-video` `87978cf`):
