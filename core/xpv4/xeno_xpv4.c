@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __AVX2__
+#if (defined(__AVX2__) || defined(__AVX512F__)) && !defined(XENO_FORCE_SCALAR)
 #include <immintrin.h>
 #endif
 
@@ -162,7 +162,34 @@ static inline void eval_dual_ub_block(
     int32_t dot_box = 0;
     int32_t dot_mu  = 0;
 
-#ifdef __AVX2__
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(XENO_FORCE_SCALAR)
+    __m512i vzero = _mm512_setzero_si512();
+    __m512i acc_box = _mm512_setzero_si512();
+    __m512i acc_mu  = _mm512_setzero_si512();
+    for (int d = 0; d < qq->d_pad; d += 32) {
+        __m512i q16 = _mm512_loadu_si512((const void *)(qq->q16 + d));
+        __m256i l8  = _mm256_loadu_si256((const __m256i *)(L_q + d));
+        __m256i u8  = _mm256_loadu_si256((const __m256i *)(U_q + d));
+        __m256i m8  = _mm256_loadu_si256((const __m256i *)(mu_q + d));
+
+        __m512i l16 = _mm512_cvtepi8_epi16(l8);
+        __m512i u16 = _mm512_cvtepi8_epi16(u8);
+        __m512i m16 = _mm512_cvtepi8_epi16(m8);
+
+        __mmask32 neg_mask = _mm512_cmplt_epi16_mask(q16, vzero);
+        __m512i b16        = _mm512_mask_blend_epi16(neg_mask, u16, l16);
+
+#  ifdef __AVX512VNNI__
+        acc_box = _mm512_dpwssd_epi32(acc_box, q16, b16);
+        acc_mu  = _mm512_dpwssd_epi32(acc_mu,  q16, m16);
+#  else
+        acc_box = _mm512_add_epi32(acc_box, _mm512_madd_epi16(q16, b16));
+        acc_mu  = _mm512_add_epi32(acc_mu,  _mm512_madd_epi16(q16, m16));
+#  endif
+    }
+    dot_box = _mm512_reduce_add_epi32(acc_box);
+    dot_mu  = _mm512_reduce_add_epi32(acc_mu);
+#elif defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     __m256i vzero = _mm256_setzero_si256();
     __m256i acc_box = _mm256_setzero_si256();
     __m256i acc_mu  = _mm256_setzero_si256();
@@ -223,7 +250,20 @@ static inline void eval_dual_ub_block(
 
 static inline float dot_q16_k8(const xpv4_qquant_t *qq, const int8_t *k8, float k_sc) {
     int32_t acc = 0;
-#ifdef __AVX2__
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(XENO_FORCE_SCALAR)
+    __m512i vacc = _mm512_setzero_si512();
+    for (int d = 0; d < qq->d_pad; d += 32) {
+        __m512i q16 = _mm512_loadu_si512((const void *)(qq->q16 + d));
+        __m256i kv8 = _mm256_loadu_si256((const __m256i *)(k8 + d));
+        __m512i k16 = _mm512_cvtepi8_epi16(kv8);
+#  ifdef __AVX512VNNI__
+        vacc = _mm512_dpwssd_epi32(vacc, q16, k16);
+#  else
+        vacc = _mm512_add_epi32(vacc, _mm512_madd_epi16(q16, k16));
+#  endif
+    }
+    acc = _mm512_reduce_add_epi32(vacc);
+#elif defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
     __m256i vacc = _mm256_setzero_si256();
     for (int d = 0; d < qq->d_pad; d += 16) {
         __m256i q16 = _mm256_loadu_si256((const __m256i *)(qq->q16 + d));
@@ -243,6 +283,94 @@ static inline float dot_q16_k8(const xpv4_qquant_t *qq, const int8_t *k8, float 
     }
 #endif
     return (float)((double)acc * (double)qq->q_s * (double)k_sc * (double)qq->inv_sqrt_d);
+}
+
+XPV4_API int32_t xpv4_dot_i16_i8(const int16_t *q16, const int8_t *k8, int dim) {
+    if (!q16 || !k8 || dim <= 0) return 0;
+    int32_t acc = 0;
+    int d = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(XENO_FORCE_SCALAR)
+    __m512i vacc = _mm512_setzero_si512();
+    for (; d + 32 <= dim; d += 32) {
+        __m512i qv = _mm512_loadu_si512((const void *)(q16 + d));
+        __m256i kv8 = _mm256_loadu_si256((const __m256i *)(k8 + d));
+        __m512i kv = _mm512_cvtepi8_epi16(kv8);
+#  ifdef __AVX512VNNI__
+        vacc = _mm512_dpwssd_epi32(vacc, qv, kv);
+#  else
+        vacc = _mm512_add_epi32(vacc, _mm512_madd_epi16(qv, kv));
+#  endif
+    }
+    acc = _mm512_reduce_add_epi32(vacc);
+#elif defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
+    __m256i vacc = _mm256_setzero_si256();
+    for (; d + 16 <= dim; d += 16) {
+        __m256i qv = _mm256_loadu_si256((const __m256i *)(q16 + d));
+        __m128i kv8 = _mm_loadu_si128((const __m128i *)(k8 + d));
+        __m256i kv = _mm256_cvtepi8_epi16(kv8);
+        vacc = _mm256_add_epi32(vacc, _mm256_madd_epi16(qv, kv));
+    }
+    __m128i lo = _mm256_castsi256_si128(vacc);
+    __m128i hi = _mm256_extracti128_si256(vacc, 1);
+    __m128i s  = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    acc = _mm_cvtsi128_si32(s);
+#endif
+    for (; d < dim; d++) {
+        acc += (int32_t)q16[d] * (int32_t)k8[d];
+    }
+    return acc;
+}
+
+XPV4_API int32_t xpv4_box_dot_i16_i8(const int16_t *q16, const int8_t *L_q, const int8_t *U_q, int dim) {
+    if (!q16 || !L_q || !U_q || dim <= 0) return 0;
+    int32_t acc = 0;
+    int d = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(XENO_FORCE_SCALAR)
+    __m512i vzero = _mm512_setzero_si512();
+    __m512i vacc = _mm512_setzero_si512();
+    for (; d + 32 <= dim; d += 32) {
+        __m512i qv = _mm512_loadu_si512((const void *)(q16 + d));
+        __m256i l8 = _mm256_loadu_si256((const __m256i *)(L_q + d));
+        __m256i u8 = _mm256_loadu_si256((const __m256i *)(U_q + d));
+        __m512i l16 = _mm512_cvtepi8_epi16(l8);
+        __m512i u16 = _mm512_cvtepi8_epi16(u8);
+        __mmask32 neg_mask = _mm512_cmplt_epi16_mask(qv, vzero);
+        __m512i b16 = _mm512_mask_blend_epi16(neg_mask, u16, l16);
+#  ifdef __AVX512VNNI__
+        vacc = _mm512_dpwssd_epi32(vacc, qv, b16);
+#  else
+        vacc = _mm512_add_epi32(vacc, _mm512_madd_epi16(qv, b16));
+#  endif
+    }
+    acc = _mm512_reduce_add_epi32(vacc);
+#elif defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
+    __m256i vzero = _mm256_setzero_si256();
+    __m256i vacc = _mm256_setzero_si256();
+    for (; d + 16 <= dim; d += 16) {
+        __m256i qv = _mm256_loadu_si256((const __m256i *)(q16 + d));
+        __m128i l8 = _mm_loadu_si128((const __m128i *)(L_q + d));
+        __m128i u8 = _mm_loadu_si128((const __m128i *)(U_q + d));
+        __m256i l16 = _mm256_cvtepi8_epi16(l8);
+        __m256i u16 = _mm256_cvtepi8_epi16(u8);
+        __m256i neg_mask = _mm256_cmpgt_epi16(vzero, qv);
+        __m256i b16 = _mm256_blendv_epi8(u16, l16, neg_mask);
+        vacc = _mm256_add_epi32(vacc, _mm256_madd_epi16(qv, b16));
+    }
+    __m128i lo = _mm256_castsi256_si128(vacc);
+    __m128i hi = _mm256_extracti128_si256(vacc, 1);
+    __m128i s  = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    acc = _mm_cvtsi128_si32(s);
+#endif
+    for (; d < dim; d++) {
+        int32_t qv = (int32_t)q16[d];
+        int32_t bv = (qv >= 0) ? (int32_t)U_q[d] : (int32_t)L_q[d];
+        acc += qv * bv;
+    }
+    return acc;
 }
 
 static inline float dot_q16_k4(const xpv4_qquant_t *qq, const int8_t *k4, float k_sc) {

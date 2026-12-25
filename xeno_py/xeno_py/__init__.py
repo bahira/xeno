@@ -49,6 +49,7 @@ from .fitq2 import (
     quantize_linear_fitq2,
     heal_s_row_fitq2,
 )
+from .ratio_model import Bf16RatioEstimate, predict_bf16_ratio
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -117,6 +118,8 @@ __all__ = [
     "quantize_a8_blocks",
     "quantize_linear_fitq2",
     "heal_s_row_fitq2",
+    "Bf16RatioEstimate",
+    "predict_bf16_ratio",
     "lib",
     "native",
     "XenoInfLinear",

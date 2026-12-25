@@ -246,6 +246,12 @@ add_executable(test_xpv4_unprecedented
 target_link_libraries(test_xpv4_unprecedented PRIVATE xeno_xpv4_codex xeno_compile_opts)
 add_test(NAME xpv4_unprecedented_engines COMMAND test_xpv4_unprecedented)
 
+add_executable(test_xpv4_simd_parity
+    tests/test_xpv4_simd_parity.c
+)
+target_link_libraries(test_xpv4_simd_parity PRIVATE xeno_xpv4_codex xeno_compile_opts)
+add_test(NAME xpv4_simd_parity_m17 COMMAND test_xpv4_simd_parity)
+
 # Header-only INT8 pre-filter exactness test (core/xeno_xpv4.h)
 add_executable(test_topk_i8
     tests/test_topk_i8.c

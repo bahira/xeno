@@ -345,6 +345,19 @@ XPV4_API int xpv4_dp_sample(
     double *out_delta_cut_used,
     int *out_chunks_opened);
 
+/* Standalone exact integer XPv4 inner-product & box-bound primitives
+ * (identical integer sums across AVX-512VNNI, AVX-512BW, AVX2, and scalar). */
+XPV4_API int32_t xpv4_dot_i16_i8(
+    const int16_t *q16,
+    const int8_t *k8,
+    int dim);
+
+XPV4_API int32_t xpv4_box_dot_i16_i8(
+    const int16_t *q16,
+    const int8_t *L_q,
+    const int8_t *U_q,
+    int dim);
+
 #ifdef __cplusplus
 }
 #endif
