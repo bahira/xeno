@@ -49,7 +49,7 @@ docs.
 - [x] M2
 - [x] M3
 - [x] M4
-- [ ] M5
+- [x] M5
 
 ## Results (2026-12-25)
 
@@ -68,3 +68,7 @@ docs.
   end-to-end), CI run IDs, PDF papers - covered by `xeno-osfs` CI.
 - **M3:** 8 findings applied (see `M3_docs_findings.md`); unverified counts replaced by
   re-run numbers.
+- **M5:** pushed on explicit approval - `eb2d205` (sync) and `95f38da` (XVM steps in
+  `ci.yml`); CI green on both: runs `51830341834` and `51830781776` (linux job shows
+  `XVM (XENO Virtual Tensor Machine ...)` and `XVM v6 + XVM-CERT ASan/UBSan + hardening
+  zero-alloc` ✓), plus silicon / XENO-SPEAR / Shift-Left / pages green.
