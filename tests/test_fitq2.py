@@ -77,14 +77,17 @@ def _deterministic_words(code_name: str, ring_vals: int) -> np.ndarray:
 
 
 def _compile_dll(tmp_path: Path) -> ctypes.CDLL:
-    so = tmp_path / "libxeno_fitq.so"
+    ext = ".dll" if sys.platform == "win32" else ".so"
+    so = tmp_path / f"libxeno_fitq{ext}"
     cmd = [
-        "gcc", "-O3", "-std=c99", "-shared", "-fPIC",
+        "gcc", "-O3", "-std=c99", "-shared",
         "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
         f"-I{ROOT / 'core'}",
         str(ROOT / "benchmarks" / "xeno_fitq_dll.c"),
         "-lm", "-o", str(so),
     ]
+    if sys.platform != "win32":
+        cmd.insert(5, "-fPIC")
     import platform
     if platform.machine().lower() in ("x86_64", "amd64"):
         cmd.insert(2, "-mavx2")
@@ -93,7 +96,14 @@ def _compile_dll(tmp_path: Path) -> ctypes.CDLL:
 
 
 def test_zero_pytorch_import():
-    assert "torch" not in sys.modules
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(ROOT / 'xeno_py')!r}); "
+        "import xeno_py, xeno_py.fitq2; "
+        "assert 'torch' not in sys.modules, 'torch leaked on import'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr or res.stdout
 
 
 def test_normative_weights_sha256_v2_vector():

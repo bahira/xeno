@@ -306,6 +306,17 @@ if(NOT MSVC)
 endif()
 add_test(NAME fitq2_v2_verification COMMAND test_fitq2)
 
+# Host-emulation parity test for FITQ 2.0 CUDA device math (core/cuda/xeno_fitq2_cuda_math.cuh)
+add_executable(test_fitq2_cuda_math
+    tests/test_fitq2_cuda_math.c
+)
+target_include_directories(test_fitq2_cuda_math PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_fitq2_cuda_math PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_fitq2_cuda_math PRIVATE -ffp-contract=off)
+endif()
+add_test(NAME fitq2_cuda_math_emul COMMAND test_fitq2_cuda_math)
+
 if(NOT MSVC)
     # libFuzzer / standalone C99 fuzz harness (core/xeno_xpv4_mmap.h + core/xeno_cross.h)
     add_executable(fuzz_xeno

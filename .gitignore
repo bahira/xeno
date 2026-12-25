@@ -96,3 +96,7 @@ tools/kernels/*.dylib
 
 # XN27 conformance vectors (tests/vectors) must be tracked.
 !tests/vectors/*.xn27
+
+# DGX Spark FITQ 2.0 recipe generated outputs
+recipes/fitq2-dgx-spark/build/
+recipes/fitq2-dgx-spark/results/
