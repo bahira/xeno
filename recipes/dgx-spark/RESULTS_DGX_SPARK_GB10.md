@@ -188,9 +188,13 @@ capped 4,096, fit 80% (3,276) / eval 20% (820):
 - Note: the parser script had to pass `--` none: `fit_rectangular_plato_key(X_a, X_b)` takes
   only the two matrices, and `map_b_to_a_adjoint` divides by `scale_s` (adjoint scale is
   `1/s`, verified against the formula in `tools/plato_donor_bridge.py`).
-- Vocab-retrieval GEMV cost on Jeeves 32000x576 (CPU, 576-d query): **1.17 ms** per query
-  (73.7 MB fp32, ~63 GB/s); GPU run on GB10 not measured (the shared TensorFold TP=2 left
-  ~2 GB free and torch CUDA init hit OOM during this session).
+- Vocab-retrieval GEMV cost on Jeeves 32000x576 (576-d query), fp32 bank 73.7 MB:
+  - CPU (`torch` fp32): **1.17 ms/query** (~63 GB/s).
+  - **GB10 `sm_121` CUDA kernel** (`k_gemv` fp32, best-of-5, 200 iters, `<<<32000,256>>>`):
+    **0.313 ms/query (235.3 GB/s)**, maxerr 1.49e-08 vs CPU fp64;
+    int8 `__dp4a` variant: **0.158 ms/query (117.6 GB/s)** — per-query scale load cost,
+    see note. Measured with the shared TP=2 TensorFold holding ~115 GB (only ~2 GB free):
+    bench allocated only the 73.7 MB bank. Not comparable to any T4 figure (no T4 run).
 - Honest caveat: the *untrained* XENO-Mini (640D, random-init) → Jeeves (576D) key fits
   fine numerically (s=0.71692, orth_err=2.22e-15, 0.25 s) but adjoint retrieval on 820
   unseen tokens is at chance (Top-1 0.0%, Top-10 1.2%, cos 0.2770), as expected for a random
