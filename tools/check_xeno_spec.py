@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import platform
 import re
 import subprocess
 import sys
@@ -162,8 +163,12 @@ def check_fitq(vectors_path: Path, plant_fault: bool) -> bool:
         src, exe = Path(d) / "fitq_chk.c", Path(d) / "fitq_chk.exe"
         src.write_text("\n".join(lines) + "\n", encoding="utf-8")
         # Check strict C99 scalar first, then AVX2 parity
+        arch = platform.machine().lower()
         for label, flags in (("C99-scalar", ["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"]),
                              ("AVX2", ["-std=c99", "-O3", "-mavx2", "-Wall", "-Wextra", "-Werror"])):
+            if label == "AVX2" and arch not in ("x86_64", "amd64"):
+                print(f"[FITQ {label}] SKIP (host arch {arch}: AVX2 kernel not compiled in)")
+                continue
             r = subprocess.run(
                 ["gcc", *flags, f"-I{ROOT / 'core'}", str(src), "-o", str(exe)],
                 capture_output=True, text=True,
