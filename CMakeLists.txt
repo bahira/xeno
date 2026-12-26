@@ -301,6 +301,17 @@ if(NOT MSVC)
 endif()
 add_test(NAME loop_engine_verification COMMAND test_loop_engine)
 
+# XENO-HKV L4 Cold KV Archive, Sound Box-Bound B&B, Zero-State L1-Exit Gate
+add_executable(test_hkv_l4
+    tests/test_hkv_l4.c
+)
+target_include_directories(test_hkv_l4 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_hkv_l4 PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_hkv_l4 PRIVATE -ffp-contract=off)
+endif()
+add_test(NAME hkv_l4_verification COMMAND test_hkv_l4)
+
 # Header-only FITQ 2.0 (fq0p5..fq6) C99/AVX2 decoder, A8, GEMV & CPU encoder test (core/xeno_fitq2.h)
 add_executable(test_fitq2
     tests/test_fitq2.c

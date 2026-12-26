@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -197,6 +198,7 @@ class XenoPrefixKVCache:
         block_tokens: int = 16,
         max_compressed_bytes: Optional[int] = None,
         compress: bool = True,
+        tomography_active_groups: Optional[Sequence[bool]] = None,
     ) -> None:
         if block_tokens <= 0:
             raise ValueError(f"block_tokens must be > 0, got {block_tokens}")
@@ -207,6 +209,11 @@ class XenoPrefixKVCache:
             None if max_compressed_bytes is None else int(max_compressed_bytes)
         )
         self.compress = bool(compress)
+        self.tomography_active_groups: Optional[Tuple[bool, ...]] = (
+            None
+            if tomography_active_groups is None
+            else tuple(bool(x) for x in tomography_active_groups)
+        )
 
         self.blocks: Dict[str, PrefixKVBlock] = {}
         self.roots: set[str] = set()
@@ -218,6 +225,14 @@ class XenoPrefixKVCache:
         self._total_queries: int = 0
         self._total_prompt_tokens: int = 0
         self._total_cached_tokens: int = 0
+
+    def should_cache_group(self, group_idx: int) -> bool:
+        """Return False when tomography marks a local group as bypassed."""
+        if self.tomography_active_groups is None:
+            return True
+        if group_idx < 0 or group_idx >= len(self.tomography_active_groups):
+            raise IndexError(f"group_idx {group_idx} out of range")
+        return self.tomography_active_groups[group_idx]
 
     def _next_tick(self) -> int:
         self._tick += 1
@@ -481,7 +496,7 @@ class XenoPrefixKVCache:
             "savings_ratio": savings_ratio,
         }
 
-    def save(self, path: str | Path) -> Path:
+    def save(self, path: str | Path, *, dontneed: bool = False) -> Path:
         """Persist the entire compressed Radix cache into a self-contained vault file."""
         out_path = Path(path)
         manifest_blocks: List[Dict[str, Any]] = []
@@ -549,13 +564,31 @@ class XenoPrefixKVCache:
             f.write(vault_sha)
             f.write(manifest_bytes)
             f.write(blob)
+            if dontneed and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                try:
+                    f.flush()
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
         return out_path
 
     @classmethod
-    def load(cls, path: str | Path, *, verify_hash: bool = True) -> "XenoPrefixKVCache":
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        verify_hash: bool = True,
+        dontneed: bool = False,
+    ) -> "XenoPrefixKVCache":
         """Load and integrity-verify a persisted Radix cache vault."""
         in_path = Path(path)
-        data = in_path.read_bytes()
+        with in_path.open("rb") as f:
+            data = f.read()
+            if dontneed and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                try:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
         header_len = 4 + 4 + 8 + 32
         if len(data) < header_len or data[:4] != _VAULT_MAGIC:
             raise ValueError("Invalid XenoPrefixKVCache vault header")

@@ -50,6 +50,12 @@ from .fitq2 import (
     heal_s_row_fitq2,
 )
 from .ratio_model import Bf16RatioEstimate, predict_bf16_ratio
+from .hkv_tier import (
+    TomographyAllocator,
+    ZeroStateL1ExitGate,
+    DirectIOL4Archive,
+    HorizonTieredKVCache,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
 # conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
@@ -120,6 +126,10 @@ __all__ = [
     "heal_s_row_fitq2",
     "Bf16RatioEstimate",
     "predict_bf16_ratio",
+    "TomographyAllocator",
+    "ZeroStateL1ExitGate",
+    "DirectIOL4Archive",
+    "HorizonTieredKVCache",
     "lib",
     "native",
     "XenoInfLinear",

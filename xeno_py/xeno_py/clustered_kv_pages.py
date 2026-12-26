@@ -132,3 +132,50 @@ class ClusteredKVSuperPages:
 
         pruned_pct = 100.0 * (1.0 - opened / len(page_order))
         return best_ids, best_scores, pruned_pct
+
+    def exact_topk_with_span(
+        self,
+        query: np.ndarray,
+        k: int = 16,
+        expand_lo: int = -1,
+        expand_hi: int = 4,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Exact Top-K retrieval plus contiguous token-span expansion `[-lo..+hi]`.
+
+        Returns `(expanded_ids, core_top_ids, core_top_scores, pruned_pct)`.
+        """
+        core_ids, core_scores, pruned_pct = self.exact_topk(query, k=k)
+        lo = min(0, int(expand_lo))
+        hi = max(0, int(expand_hi))
+        exp: set[int] = set()
+        for tid in core_ids.tolist():
+            if tid < 0:
+                continue
+            for off in range(lo, hi + 1):
+                exp.add(max(0, min(self.n_keys - 1, tid + off)))
+        expanded_ids = np.asarray(sorted(exp), dtype=np.int32)
+        return expanded_ids, core_ids, core_scores, pruned_pct
+
+    def to_l4_archive(
+        self,
+        values: np.ndarray,
+        disk_prefix: str,
+        *,
+        mode: str = "int8",
+        unlink_on_close: bool = True,
+    ):
+        """Spill valid clustered super-page keys/values directly into a DirectIOL4Archive."""
+        from .hkv_tier import DirectIOL4Archive
+
+        v_arr = np.asarray(values, dtype=np.float32)
+        flat_k = self.keys_sorted[self.valid_mask]
+        flat_ids = self.orig_ids[self.valid_mask]
+        arch = DirectIOL4Archive(
+            d_h=int(flat_k.shape[1]),
+            disk_prefix=disk_prefix,
+            block_size=16,
+            mode=mode,
+            unlink_on_close=unlink_on_close,
+        )
+        arch.append(flat_k, v_arr[flat_ids], flat_ids)
+        return arch
