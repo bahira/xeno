@@ -47,3 +47,38 @@ XENO_DN_API int xeno_deltanet_decode_step_f32_api(
         z_in, norm_w, norm_eps, rec_state, out, Hk, Hv, Dk, Dv, L_conv
     );
 }
+
+XENO_DN_API int xeno_deltanet_verify_chunk_f32_api(
+    const float *mixed_qkv,
+    float       *conv_state,
+    const float *conv_w,
+    const float *a_in,
+    const float *b_in,
+    const float *A_log,
+    const float *dt_bias,
+    const float *z_in,
+    const float *norm_w,
+    float        norm_eps,
+    float       *rec_state,
+    float       *out,
+    uint32_t     K,
+    uint32_t     Hk,
+    uint32_t     Hv,
+    uint32_t     Dk,
+    uint32_t     Dv,
+    uint32_t     L_conv
+) {
+    return xeno_deltanet_verify_chunk_f32(
+        mixed_qkv, conv_state, conv_w, a_in, b_in, A_log, dt_bias,
+        z_in, norm_w, norm_eps, rec_state, out, K, Hk, Hv, Dk, Dv, L_conv
+    );
+}
+
+XENO_DN_API int xeno_deltanet_state_xor_u32_api(
+    const uint32_t *base,
+    const uint32_t *cur,
+    uint32_t       *out,
+    size_t          n
+) {
+    return xeno_deltanet_state_xor_u32(base, cur, out, n);
+}

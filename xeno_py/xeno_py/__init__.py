@@ -64,6 +64,9 @@ from .lastkv import (
 )
 from .deltanet import (
     deltanet_decode_step,
+    deltanet_verify_chunk,
+    deltanet_state_xor,
+    DeltaNetStateVault,
     rmsnorm_1pw,
     patch_qwen35_deltanet,
 )
@@ -74,7 +77,11 @@ from .zipkv import (
     SplitZipFp8Codec,
     AdaCodeBf16Codec,
     ZipSlabKVCache,
+    ZipKvPageBox,
+    ZipKvBnbStats,
+    build_zipkv_page_box,
     zipkv_attend_nibble12,
+    zipkv_attend_bnb_nibble12,
 )
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
@@ -155,6 +162,9 @@ __all__ = [
     "LastKVAttention",
     "LastKVStack",
     "deltanet_decode_step",
+    "deltanet_verify_chunk",
+    "deltanet_state_xor",
+    "DeltaNetStateVault",
     "rmsnorm_1pw",
     "patch_qwen35_deltanet",
     "XENO_FP8_E5M2",
@@ -163,7 +173,11 @@ __all__ = [
     "SplitZipFp8Codec",
     "AdaCodeBf16Codec",
     "ZipSlabKVCache",
+    "ZipKvPageBox",
+    "ZipKvBnbStats",
+    "build_zipkv_page_box",
     "zipkv_attend_nibble12",
+    "zipkv_attend_bnb_nibble12",
     "lib",
     "native",
     "XenoInfLinear",

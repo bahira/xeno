@@ -49,7 +49,9 @@ def test_zero_pytorch_import_with_zipkv():
         "import xeno_py; "
         "assert hasattr(xeno_py, 'SplitZipBf16Codec'); "
         "assert hasattr(xeno_py, 'ZipSlabKVCache'); "
-        "assert hasattr(xeno_py, 'zipkv_attend_nibble12')"
+        "assert hasattr(xeno_py, 'build_zipkv_page_box'); "
+        "assert hasattr(xeno_py, 'zipkv_attend_nibble12'); "
+        "assert hasattr(xeno_py, 'zipkv_attend_bnb_nibble12')"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr or res.stdout
@@ -159,10 +161,48 @@ def test_zipslab_elastic_borrowing_and_fused_attention():
     assert pool.stats().borrowed_slabs == 0
 
 
+def test_zipkv_bnb_certified_pruning():
+    from xeno_py.zipkv import build_zipkv_page_box, zipkv_attend_bnb_nibble12
+
+    rng = np.random.default_rng(2026)
+    n_pages, pg_tok, d = 64, 16, 64
+    q = rng.standard_normal(d).astype(np.float32)
+    k_f32 = np.empty((n_pages, pg_tok, d), dtype=np.float32)
+    v_f32 = rng.uniform(-0.8, 0.8, size=(n_pages, pg_tok, d)).astype(np.float32)
+    for p in range(n_pages):
+        mult = 2.4 if p < 4 else -1.1
+        k_f32[p] = q[None, :] * mult + rng.normal(0.0, 0.12, size=(pg_tok, d)).astype(np.float32)
+
+    k_u16 = (k_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+    v_u16 = (v_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+    k_codec = SplitZipBf16Codec(k_u16)
+    v_codec = SplitZipBf16Codec(v_u16)
+
+    pages = [(k_codec.encode(k_u16[p]), v_codec.encode(v_u16[p])) for p in range(n_pages)]
+    boxes = [build_zipkv_page_box(k_u16[p], v_u16[p]) for p in range(n_pages)]
+    scale = 1.0 / np.sqrt(float(d))
+
+    out_bnb, st = zipkv_attend_bnb_nibble12(q, pages, boxes, k_codec, v_codec, scale=scale, eps_cert=1e-4)
+    k_ref = _bf16_u16_to_f32(k_u16.reshape(-1, d))
+    v_ref = _bf16_u16_to_f32(v_u16.reshape(-1, d))
+    scores = (k_ref @ q) * scale
+    scores -= scores.max()
+    w = np.exp(scores)
+    w /= w.sum()
+    ref = (w[:, None] * v_ref).sum(axis=0)
+    err = float(np.max(np.abs(out_bnb - ref)))
+
+    assert st.pages_pruned >= 50
+    assert st.pages_decoded + st.pages_pruned == n_pages
+    assert st.certified_err_ub <= 1e-4
+    assert err <= st.certified_err_ub + 1e-5
+
+
 def test_synergy_imports_with_lastkv_hkv_deltanet():
-    from xeno_py import LastKVConfig, TomographyAllocator, deltanet_decode_step
+    from xeno_py import LastKVConfig, TomographyAllocator, deltanet_decode_step, deltanet_verify_chunk
 
     cfg = LastKVConfig(num_layers=28, num_kv_heads=8, head_dim=128)
     assert cfg.num_layers == 28
     assert TomographyAllocator is not None
     assert callable(deltanet_decode_step)
+    assert callable(deltanet_verify_chunk)

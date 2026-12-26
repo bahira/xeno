@@ -31,7 +31,11 @@ __all__ = [
     "ZipSlabHandle",
     "ZipSlabStats",
     "ZipSlabKVCache",
+    "ZipKvPageBox",
+    "ZipKvBnbStats",
+    "build_zipkv_page_box",
     "zipkv_attend_nibble12",
+    "zipkv_attend_bnb_nibble12",
     "load_zipkv_lib",
 ]
 
@@ -86,6 +90,27 @@ class _CZipKvPageView(ctypes.Structure):
         ("v_esc_exp", ctypes.POINTER(ctypes.c_uint8)),
         ("v_esc_count", ctypes.c_size_t),
         ("n_tokens", ctypes.c_uint32),
+    ]
+
+
+class _CZipKvPageBox(ctypes.Structure):
+    _fields_ = [
+        ("k_scale", ctypes.c_float),
+        ("v_max_abs", ctypes.c_float),
+        ("k_min", ctypes.POINTER(ctypes.c_int8)),
+        ("k_max", ctypes.POINTER(ctypes.c_int8)),
+    ]
+
+
+class _CZipKvBnbStats(ctypes.Structure):
+    _fields_ = [
+        ("pages_total", ctypes.c_uint32),
+        ("pages_decoded", ctypes.c_uint32),
+        ("pages_pruned", ctypes.c_uint32),
+        ("tokens_decoded", ctypes.c_uint32),
+        ("tokens_pruned", ctypes.c_uint32),
+        ("certified_err_ub", ctypes.c_double),
+        ("pruned_mass_ub", ctypes.c_double),
     ]
 
 
@@ -261,6 +286,26 @@ def load_zipkv_lib():
     lib.xeno_zipslab_free_page_api.restype = ctypes.c_int
     lib.xeno_zipslab_stats_api.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CZipSlabStats)]
     lib.xeno_zipslab_stats_api.restype = None
+
+    pi8 = ctypes.POINTER(ctypes.c_int8)
+    lib.xeno_zipkv_build_page_box_bf16_api.argtypes = [
+        pu16, pu16, ctypes.c_uint32, ctypes.c_uint32,
+        pi8, pi8, ctypes.POINTER(_CZipKvPageBox),
+    ]
+    lib.xeno_zipkv_build_page_box_bf16_api.restype = ctypes.c_int
+
+    lib.xeno_zipkv_page_box_ub_f64_api.argtypes = [
+        pf32, ctypes.POINTER(_CZipKvPageBox), ctypes.c_uint32,
+    ]
+    lib.xeno_zipkv_page_box_ub_f64_api.restype = ctypes.c_double
+
+    lib.xeno_zipkv_attend_bnb_nibble12_f32_api.argtypes = [
+        pf32, ctypes.POINTER(_CZipKvPageView), ctypes.POINTER(_CZipKvPageBox),
+        ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(_CSplitZipBf16Codebook), ctypes.POINTER(_CSplitZipBf16Codebook),
+        ctypes.c_float, ctypes.c_float, pf32, ctypes.POINTER(_CZipKvBnbStats),
+    ]
+    lib.xeno_zipkv_attend_bnb_nibble12_f32_api.restype = ctypes.c_int
 
     _LIB_CACHE = lib
     return lib
@@ -692,3 +737,123 @@ def zipkv_attend_nibble12(
     if rc != 0:
         raise RuntimeError(f"zipkv_attend_nibble12 failed (rc={rc})")
     return out
+
+
+@dataclass(frozen=True)
+class ZipKvPageBox:
+    k_scale: float
+    v_max_abs: float
+    k_min: np.ndarray
+    k_max: np.ndarray
+
+
+@dataclass(frozen=True)
+class ZipKvBnbStats:
+    pages_total: int
+    pages_decoded: int
+    pages_pruned: int
+    tokens_decoded: int
+    tokens_pruned: int
+    certified_err_ub: float
+    pruned_mass_ub: float
+
+
+def build_zipkv_page_box(k_u16: np.ndarray, v_u16: np.ndarray) -> ZipKvPageBox:
+    """Build a sound outward-rounded INT8 bounding box for a BF16 KV page (n_tokens, head_dim)."""
+    lib = load_zipkv_lib()
+    k_arr = np.ascontiguousarray(k_u16, dtype=np.uint16)
+    v_arr = np.ascontiguousarray(v_u16, dtype=np.uint16)
+    if k_arr.ndim != 2 or v_arr.ndim != 2 or k_arr.shape != v_arr.shape:
+        raise ValueError(f"k_u16 and v_u16 must share 2D shape (n_tokens, head_dim), got {k_arr.shape} vs {v_arr.shape}")
+    n_tok, head_dim = int(k_arr.shape[0]), int(k_arr.shape[1])
+    k_min = np.empty(head_dim, dtype=np.int8)
+    k_max = np.empty(head_dim, dtype=np.int8)
+    c_box = _CZipKvPageBox()
+    rc = lib.xeno_zipkv_build_page_box_bf16_api(
+        k_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        v_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        n_tok,
+        head_dim,
+        k_min.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+        k_max.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+        ctypes.byref(c_box),
+    )
+    if rc != 0:
+        raise ValueError(f"build_zipkv_page_box failed (rc={rc}; non-finite values?)")
+    return ZipKvPageBox(
+        k_scale=float(c_box.k_scale),
+        v_max_abs=float(c_box.v_max_abs),
+        k_min=k_min,
+        k_max=k_max,
+    )
+
+
+def zipkv_attend_bnb_nibble12(
+    q: np.ndarray,
+    kv_pages: Sequence[Tuple[SplitZipBf16Packet, SplitZipBf16Packet]],
+    boxes: Sequence[ZipKvPageBox],
+    k_codec: SplitZipBf16Codec,
+    v_codec: SplitZipBf16Codec,
+    *,
+    scale: float = 0.0,
+    eps_cert: float = 1e-4,
+) -> Tuple[np.ndarray, ZipKvBnbStats]:
+    """Certified B&B-pruned online-softmax attention over SplitZip-BF16 KV pages."""
+    lib = load_zipkv_lib()
+    qf = np.ascontiguousarray(q, dtype=np.float32).ravel()
+    head_dim = qf.size
+    n_pages = len(kv_pages)
+    if len(boxes) != n_pages:
+        raise ValueError(f"len(boxes)={len(boxes)} != len(kv_pages)={n_pages}")
+    out = np.empty(head_dim, dtype=np.float32)
+
+    if n_pages == 0:
+        out.fill(0.0)
+        return out, ZipKvBnbStats(0, 0, 0, 0, 0, 0.0, 0.0)
+
+    views = (_CZipKvPageView * n_pages)()
+    c_boxes = (_CZipKvPageBox * n_pages)()
+    for i, ((kp, vp), bx) in enumerate(zip(kv_pages, boxes)):
+        views[i].k_codes = kp.codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        views[i].k_sm = kp.sm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        views[i].k_esc_pos = kp.esc_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if kp.esc_pos.size else None
+        views[i].k_esc_exp = kp.esc_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if kp.esc_exp.size else None
+        views[i].k_esc_count = kp.esc_pos.size
+        views[i].v_codes = vp.codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        views[i].v_sm = vp.sm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        views[i].v_esc_pos = vp.esc_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if vp.esc_pos.size else None
+        views[i].v_esc_exp = vp.esc_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if vp.esc_exp.size else None
+        views[i].v_esc_count = vp.esc_pos.size
+        views[i].n_tokens = int(kp.shape[0])
+
+        c_boxes[i].k_scale = float(bx.k_scale)
+        c_boxes[i].v_max_abs = float(bx.v_max_abs)
+        c_boxes[i].k_min = bx.k_min.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+        c_boxes[i].k_max = bx.k_max.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+
+    c_stats = _CZipKvBnbStats()
+    rc = lib.xeno_zipkv_attend_bnb_nibble12_f32_api(
+        qf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        views,
+        c_boxes,
+        n_pages,
+        head_dim,
+        ctypes.byref(k_codec._cb),
+        ctypes.byref(v_codec._cb),
+        ctypes.c_float(scale),
+        ctypes.c_float(eps_cert),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ctypes.byref(c_stats),
+    )
+    if rc != 0:
+        raise RuntimeError(f"zipkv_attend_bnb_nibble12 failed (rc={rc})")
+    stats = ZipKvBnbStats(
+        pages_total=int(c_stats.pages_total),
+        pages_decoded=int(c_stats.pages_decoded),
+        pages_pruned=int(c_stats.pages_pruned),
+        tokens_decoded=int(c_stats.tokens_decoded),
+        tokens_pruned=int(c_stats.tokens_pruned),
+        certified_err_ub=float(c_stats.certified_err_ub),
+        pruned_mass_ub=float(c_stats.pruned_mass_ub),
+    )
+    return out, stats

@@ -333,9 +333,109 @@ static int run_bench(void) {
     return 0;
 }
 
+static int test_verify_chunk_parity(void) {
+    const uint32_t Hk = 4u, Hv = 8u, Dk = 64u, Dv = 70u, L = 4u; /* Dv=70 tests 32+8+scalar tail */
+    const uint32_t ks[4] = {1u, 4u, 8u, 16u};
+    const size_t D_conv = (size_t)2u * Hk * Dk + (size_t)Hv * Dv;
+    const size_t val_dim = (size_t)Hv * Dv;
+    const size_t rec_n = (size_t)Hv * Dk * Dv;
+
+    for (int ki = 0; ki < 4; ++ki) {
+        uint32_t K = ks[ki];
+        float *mixed = (float *)malloc((size_t)K * D_conv * sizeof(float));
+        float *conv_seq = (float *)malloc(D_conv * L * sizeof(float));
+        float *conv_chk = (float *)malloc(D_conv * L * sizeof(float));
+        float *conv_w = (float *)malloc(D_conv * L * sizeof(float));
+        float *a_in = (float *)malloc((size_t)K * Hv * sizeof(float));
+        float *b_in = (float *)malloc((size_t)K * Hv * sizeof(float));
+        float *A_log = (float *)malloc((size_t)Hv * sizeof(float));
+        float *dt_bias = (float *)malloc((size_t)Hv * sizeof(float));
+        float *z_in = (float *)malloc((size_t)K * val_dim * sizeof(float));
+        float *norm_w = (float *)malloc((size_t)Dv * sizeof(float));
+        float *rec_seq = (float *)malloc(rec_n * sizeof(float));
+        float *rec_chk = (float *)malloc(rec_n * sizeof(float));
+        float *out_seq = (float *)malloc((size_t)K * val_dim * sizeof(float));
+        float *out_chk = (float *)malloc((size_t)K * val_dim * sizeof(float));
+        CHECK(mixed && conv_seq && conv_chk && conv_w && a_in && b_in &&
+              A_log && dt_bias && z_in && norm_w && rec_seq && rec_chk && out_seq && out_chk, "malloc failed");
+
+        uint64_t rng = 0x99887766ULL + (uint64_t)K;
+        for (size_t i = 0; i < D_conv * L; ++i) {
+            conv_seq[i] = conv_chk[i] = randf(&rng, 0.4f);
+            conv_w[i] = randf(&rng, 0.2f);
+        }
+        for (uint32_t h = 0; h < Hv; ++h) {
+            A_log[h] = randf(&rng, 0.5f) - 1.0f;
+            dt_bias[h] = randf(&rng, 0.4f);
+        }
+        for (uint32_t j = 0; j < Dv; ++j) norm_w[j] = 1.0f + randf(&rng, 0.2f);
+        for (size_t i = 0; i < rec_n; ++i) rec_seq[i] = rec_chk[i] = randf(&rng, 0.1f);
+        for (size_t i = 0; i < (size_t)K * D_conv; ++i) mixed[i] = randf(&rng, 0.7f);
+        for (size_t i = 0; i < (size_t)K * val_dim; ++i) z_in[i] = randf(&rng, 0.9f);
+        for (size_t i = 0; i < (size_t)K * Hv; ++i) { a_in[i] = randf(&rng, 0.8f); b_in[i] = randf(&rng, 0.8f); }
+
+        for (uint32_t t = 0u; t < K; ++t) {
+            CHECK(xeno_deltanet_decode_step_f32(
+                mixed + (size_t)t * D_conv, conv_seq, conv_w,
+                a_in + (size_t)t * Hv, b_in + (size_t)t * Hv,
+                A_log, dt_bias, z_in + (size_t)t * val_dim, norm_w, 1e-6f,
+                rec_seq, out_seq + (size_t)t * val_dim, Hk, Hv, Dk, Dv, L
+            ) == 0, "seq decode_step failed");
+        }
+        CHECK(xeno_deltanet_verify_chunk_f32(
+            mixed, conv_chk, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
+            rec_chk, out_chk, K, Hk, Hv, Dk, Dv, L
+        ) == 0, "verify_chunk failed");
+
+        double max_o = 0.0, max_r = 0.0, max_c = 0.0;
+        for (size_t i = 0; i < (size_t)K * val_dim; ++i) {
+            double e = fabs((double)out_chk[i] - (double)out_seq[i]);
+            if (e > max_o) max_o = e;
+        }
+        for (size_t i = 0; i < rec_n; ++i) {
+            double e = fabs((double)rec_chk[i] - (double)rec_seq[i]);
+            if (e > max_r) max_r = e;
+        }
+        for (size_t i = 0; i < D_conv * L; ++i) {
+            double e = fabs((double)conv_chk[i] - (double)conv_seq[i]);
+            if (e > max_c) max_c = e;
+        }
+        printf("[OK] verify_chunk K=%u Dv=%u: max_o=%.3e max_r=%.3e max_c=%.3e\n", K, Dv, max_o, max_r, max_c);
+        CHECK(max_o < 1e-5 && max_r < 1e-5 && max_c < 1e-5, "verify_chunk parity failed");
+
+        free(mixed); free(conv_seq); free(conv_chk); free(conv_w);
+        free(a_in); free(b_in); free(A_log); free(dt_bias);
+        free(z_in); free(norm_w); free(rec_seq); free(rec_chk);
+        free(out_seq); free(out_chk);
+    }
+    return 0;
+}
+
+static int test_state_xor_bit_exact(void) {
+    const size_t n = 4097u;
+    uint32_t *base = (uint32_t *)malloc(n * sizeof(uint32_t));
+    uint32_t *cur = (uint32_t *)malloc(n * sizeof(uint32_t));
+    uint32_t *delta = (uint32_t *)malloc(n * sizeof(uint32_t));
+    uint32_t *rt = (uint32_t *)malloc(n * sizeof(uint32_t));
+    CHECK(base && cur && delta && rt, "malloc xor failed");
+    uint64_t rng = 0x1234ABCDULL;
+    for (size_t i = 0; i < n; ++i) {
+        base[i] = (uint32_t)splitmix64(&rng);
+        cur[i] = (uint32_t)splitmix64(&rng);
+    }
+    CHECK(xeno_deltanet_state_xor_u32(base, cur, delta, n) == 0, "xor encode failed");
+    CHECK(xeno_deltanet_state_xor_u32(base, delta, rt, n) == 0, "xor decode failed");
+    CHECK(memcmp(cur, rt, n * sizeof(uint32_t)) == 0, "xor roundtrip mismatch");
+    printf("[OK] state_xor n=%zu memcmp=0\n", n);
+    free(base); free(cur); free(delta); free(rt);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (test_geometry("qwen35_08b_16x128", 16u, 16u, 128u, 128u, 4u, 4, 0x11223344ULL)) return 1;
     if (test_geometry("grouped_4x8x64", 4u, 8u, 64u, 64u, 4u, 4, 0x55667788ULL)) return 1;
+    if (test_verify_chunk_parity()) return 1;
+    if (test_state_xor_bit_exact()) return 1;
     if (test_rmsnorm_1pw()) return 1;
     if (test_arg_guards()) return 1;
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {

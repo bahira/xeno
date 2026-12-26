@@ -186,3 +186,43 @@ XENO_ZKV_API void xeno_zipslab_stats_api(
 ) {
     xeno_zipslab_stats(pool, st);
 }
+
+XENO_ZKV_API int xeno_zipkv_build_page_box_bf16_api(
+    const uint16_t *k_bf16,
+    const uint16_t *v_bf16,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    int8_t *k_min_out,
+    int8_t *k_max_out,
+    XenoZipKvPageBox *box_out
+) {
+    return xeno_zipkv_build_page_box_bf16(
+        k_bf16, v_bf16, n_tokens, head_dim, k_min_out, k_max_out, box_out
+    );
+}
+
+XENO_ZKV_API double xeno_zipkv_page_box_ub_f64_api(
+    const float *q,
+    const XenoZipKvPageBox *box,
+    uint32_t head_dim
+) {
+    return xeno_zipkv_page_box_ub_f64(q, box, head_dim);
+}
+
+XENO_ZKV_API int xeno_zipkv_attend_bnb_nibble12_f32_api(
+    const float *q,
+    const XenoZipKvPageView *pages,
+    const XenoZipKvPageBox *boxes,
+    uint32_t n_pages,
+    uint32_t head_dim,
+    const XenoSplitZipBf16Codebook *k_cb,
+    const XenoSplitZipBf16Codebook *v_cb,
+    float scale,
+    float eps_cert,
+    float *out,
+    XenoZipKvBnbStats *stats_out
+) {
+    return xeno_zipkv_attend_bnb_nibble12_f32(
+        q, pages, boxes, n_pages, head_dim, k_cb, v_cb, scale, eps_cert, out, stats_out
+    );
+}

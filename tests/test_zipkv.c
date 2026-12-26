@@ -292,13 +292,203 @@ static int test_fused_nibble12_attention(void) {
     return (max_err < 1e-5) ? 0 : 1;
 }
 
+static int test_splitzip_sizes_edge(void) {
+    const size_t sizes[10] = {0u, 1u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 4097u};
+    uint32_t rng = 0x51A71234u;
+    for (int s = 0; s < 10; ++s) {
+        size_t n = sizes[s];
+        size_t alloc_n = (n == 0u) ? 1u : n;
+        uint16_t *in = (uint16_t *)malloc(alloc_n * sizeof(uint16_t));
+        uint16_t *out = (uint16_t *)malloc(alloc_n * sizeof(uint16_t));
+        uint8_t *codes = (uint8_t *)malloc((alloc_n + 1u) / 2u);
+        uint8_t *sm = (uint8_t *)malloc(alloc_n);
+        uint32_t *esc_pos = (uint32_t *)malloc(alloc_n * sizeof(uint32_t));
+        uint8_t *esc_exp = (uint8_t *)malloc(alloc_n);
+        if (!in || !out || !codes || !sm || !esc_pos || !esc_exp) return 1;
+        for (size_t i = 0u; i < n; ++i) {
+            uint32_t r = xorshift32(&rng);
+            uint16_t e = (r % 25u == 0u) ? (uint16_t)(r & 0xFFu) : (uint16_t)(122u + (r % 6u));
+            in[i] = make_bf16((uint16_t)(r >> 31), e, (uint16_t)((r >> 8) & 0x7Fu));
+        }
+        if (n >= 4u) {
+            in[0] = 0x0000u;
+            in[1] = 0x8000u;
+            in[2] = 0x7FC7u; /* NaN payload */
+            in[3] = 0xFF80u; /* -Inf */
+        }
+        XenoSplitZipBf16Codebook cb;
+        xeno_splitzip_bf16_calibrate(in, n, &cb);
+        size_t esc = 0u;
+        if (xeno_splitzip_bf16_encode(in, n, &cb, codes, sm, esc_pos, esc_exp, alloc_n, &esc) != 0) return 1;
+        if (n > 0u) memset(out, 0xA5, n * sizeof(uint16_t));
+        if (xeno_splitzip_bf16_decode(codes, sm, esc_pos, esc_exp, esc, &cb, n, out) != 0) return 1;
+        if (n > 0u && memcmp(in, out, n * sizeof(uint16_t)) != 0) {
+            fprintf(stderr, "FAIL: SplitZip edge size=%zu memcmp mismatch\n", n);
+            free(in); free(out); free(codes); free(sm); free(esc_pos); free(esc_exp);
+            return 1;
+        }
+        free(in); free(out); free(codes); free(sm); free(esc_pos); free(esc_exp);
+    }
+    printf("[SplitZip-Edge] 10 sizes (0..4097) memcmp=0\n");
+    return 0;
+}
+
+static int test_bnb_certified_compressed_attention(void) {
+    uint32_t rng = 0xBADC0FFEu;
+    const uint32_t n_pages = 64u;
+    const uint32_t pg_tok = 16u;
+    const uint32_t d = 70u; /* non-multiple of 16 exercises AVX2 + scalar tail */
+    const size_t total_tok = (size_t)n_pages * (size_t)pg_tok;
+    const size_t pg_elems = (size_t)pg_tok * (size_t)d;
+
+    float *q = (float *)malloc(d * sizeof(float));
+    float *out_bnb = (float *)malloc(d * sizeof(float));
+    float *out_ref = (float *)malloc(d * sizeof(float));
+    uint16_t *k_all = (uint16_t *)malloc(total_tok * d * sizeof(uint16_t));
+    uint16_t *v_all = (uint16_t *)malloc(total_tok * d * sizeof(uint16_t));
+    float *scores = (float *)malloc(total_tok * sizeof(float));
+    int8_t *k_min_buf = (int8_t *)malloc((size_t)n_pages * d);
+    int8_t *k_max_buf = (int8_t *)malloc((size_t)n_pages * d);
+    XenoZipKvPageBox *boxes = (XenoZipKvPageBox *)malloc((size_t)n_pages * sizeof(XenoZipKvPageBox));
+    XenoZipKvPageView *views = (XenoZipKvPageView *)malloc((size_t)n_pages * sizeof(XenoZipKvPageView));
+    uint8_t **bufs = (uint8_t **)calloc((size_t)n_pages * 6u, sizeof(uint8_t *));
+    uint32_t **pbufs = (uint32_t **)calloc((size_t)n_pages * 2u, sizeof(uint32_t *));
+    if (!q || !out_bnb || !out_ref || !k_all || !v_all || !scores ||
+        !k_min_buf || !k_max_buf || !boxes || !views || !bufs || !pbufs) return 1;
+
+    for (uint32_t j = 0u; j < d; ++j) {
+        q[j] = ((float)(xorshift32(&rng) & 0xFFFFu) / 32768.0f) - 1.0f;
+    }
+    /* Create strongly clustered keys: pages 0..3 align strongly with +q, rest oppose q. */
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        float dir = (p < 4u) ? 2.5f : -1.2f;
+        for (uint32_t t = 0u; t < pg_tok; ++t) {
+            for (uint32_t j = 0u; j < d; ++j) {
+                float noise = (((float)(xorshift32(&rng) & 0xFFFFu) / 32768.0f) - 1.0f) * 0.15f;
+                float kf = q[j] * dir + noise;
+                float vf = (((float)(xorshift32(&rng) & 0xFFFFu) / 32768.0f) - 1.0f) * 0.8f;
+                uint32_t ku, vu;
+                memcpy(&ku, &kf, sizeof(ku));
+                memcpy(&vu, &vf, sizeof(vu));
+                k_all[((size_t)p * pg_tok + t) * d + j] = (uint16_t)(ku >> 16);
+                v_all[((size_t)p * pg_tok + t) * d + j] = (uint16_t)(vu >> 16);
+            }
+        }
+    }
+
+    /* Inject one rare outlier escape in page 1 to verify escape fallback inside B&B */
+    k_all[(1u * pg_tok + 3u) * d + 5u] = 0x3F80u; /* 1.0f */
+    v_all[(2u * pg_tok + 7u) * d + 11u] = 0x4000u; /* 2.0f */
+
+    XenoSplitZipBf16Codebook k_cb, v_cb;
+    xeno_splitzip_bf16_calibrate(k_all, total_tok * d, &k_cb);
+    xeno_splitzip_bf16_calibrate(v_all, total_tok * d, &v_cb);
+
+    uint32_t box_violations = 0u;
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        size_t off = (size_t)p * pg_elems;
+        if (xeno_zipkv_build_page_box_bf16(
+                k_all + off, v_all + off, pg_tok, d,
+                k_min_buf + (size_t)p * d, k_max_buf + (size_t)p * d, &boxes[p]
+            ) != 0) return 1;
+        /* Touch all box fields explicitly (FTLC -Werror=unused-field) */
+        if (boxes[p].k_scale < 0.0f || boxes[p].v_max_abs < 0.0f ||
+            boxes[p].k_min[0] > boxes[p].k_max[0]) return 1;
+
+        double ub = xeno_zipkv_page_box_ub_f64(q, &boxes[p], d);
+        for (uint32_t t = 0u; t < pg_tok; ++t) {
+            double dot = 0.0;
+            for (uint32_t j = 0u; j < d; ++j) {
+                dot += (double)q[j] * (double)xeno_zipkv_bf16_to_f32(k_all[off + (size_t)t * d + j]);
+            }
+            if (dot > ub) box_violations++;
+        }
+
+        uint8_t *kc = (uint8_t *)malloc((pg_elems + 1u) / 2u);
+        uint8_t *ks = (uint8_t *)malloc(pg_elems);
+        uint32_t *kp = (uint32_t *)malloc(pg_elems * sizeof(uint32_t));
+        uint8_t *ke = (uint8_t *)malloc(pg_elems);
+        uint8_t *vc = (uint8_t *)malloc((pg_elems + 1u) / 2u);
+        uint8_t *vs = (uint8_t *)malloc(pg_elems);
+        uint32_t *vp = (uint32_t *)malloc(pg_elems * sizeof(uint32_t));
+        uint8_t *ve = (uint8_t *)malloc(pg_elems);
+        bufs[p * 6u + 0u] = kc; bufs[p * 6u + 1u] = ks; bufs[p * 6u + 2u] = ke;
+        bufs[p * 6u + 3u] = vc; bufs[p * 6u + 4u] = vs; bufs[p * 6u + 5u] = ve;
+        pbufs[p * 2u + 0u] = kp; pbufs[p * 2u + 1u] = vp;
+        size_t kesc = 0u, vesc = 0u;
+        if (xeno_splitzip_bf16_encode(k_all + off, pg_elems, &k_cb, kc, ks, kp, ke, pg_elems, &kesc) != 0) return 1;
+        if (xeno_splitzip_bf16_encode(v_all + off, pg_elems, &v_cb, vc, vs, vp, ve, pg_elems, &vesc) != 0) return 1;
+        views[p].k_codes = kc; views[p].k_sm = ks;
+        views[p].k_esc_pos = kp; views[p].k_esc_exp = ke; views[p].k_esc_count = kesc;
+        views[p].v_codes = vc; views[p].v_sm = vs;
+        views[p].v_esc_pos = vp; views[p].v_esc_exp = ve; views[p].v_esc_count = vesc;
+        views[p].n_tokens = pg_tok;
+    }
+
+    float scale = 1.0f / sqrtf((float)d);
+    double max_s = -1e300;
+    for (size_t t = 0u; t < total_tok; ++t) {
+        double dot = 0.0;
+        for (uint32_t j = 0u; j < d; ++j) dot += (double)q[j] * (double)xeno_zipkv_bf16_to_f32(k_all[t * d + j]);
+        scores[t] = (float)(dot * (double)scale);
+        if (scores[t] > max_s) max_s = scores[t];
+    }
+    double denom = 0.0;
+    for (size_t t = 0u; t < total_tok; ++t) denom += exp((double)scores[t] - max_s);
+    for (uint32_t j = 0u; j < d; ++j) {
+        double acc = 0.0;
+        for (size_t t = 0u; t < total_tok; ++t) {
+            acc += (exp((double)scores[t] - max_s) / denom) * (double)xeno_zipkv_bf16_to_f32(v_all[t * d + j]);
+        }
+        out_ref[j] = (float)acc;
+    }
+
+    const float eps_list[3] = {0.0f, 1e-4f, 1e-3f};
+    int ok = (box_violations == 0u);
+    for (int ei = 0; ei < 3; ++ei) {
+        XenoZipKvBnbStats st;
+        if (xeno_zipkv_attend_bnb_nibble12_f32(
+                q, views, boxes, n_pages, d, &k_cb, &v_cb, scale, eps_list[ei], out_bnb, &st
+            ) != 0) return 1;
+        double max_err = 0.0;
+        for (uint32_t j = 0u; j < d; ++j) {
+            double e = fabs((double)out_bnb[j] - (double)out_ref[j]);
+            if (e > max_err) max_err = e;
+        }
+        printf("[ZipKV-B&B] eps=%.1e pages=%u dec=%u prune=%u tok_dec=%u tok_prune=%u err=%.3e cert_ub=%.3e mass_ub=%.3e box_viol=%u\n",
+               (double)eps_list[ei], st.pages_total, st.pages_decoded, st.pages_pruned,
+               st.tokens_decoded, st.tokens_pruned, max_err, st.certified_err_ub, st.pruned_mass_ub, box_violations);
+        if (st.pages_decoded + st.pages_pruned != st.pages_total) ok = 0;
+        if (st.tokens_decoded + st.tokens_pruned != (uint32_t)total_tok) ok = 0;
+        if (eps_list[ei] == 0.0f) {
+            if (st.pages_pruned != 0u || max_err >= 1e-5) ok = 0;
+        } else {
+            if (st.pages_pruned == 0u) ok = 0;
+            if (st.certified_err_ub > (double)eps_list[ei]) ok = 0;
+            if (max_err > st.certified_err_ub + 1e-5) ok = 0;
+            if (st.pruned_mass_ub < 0.0 || st.pruned_mass_ub > 1.0) ok = 0;
+        }
+    }
+
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        for (uint32_t k = 0u; k < 6u; ++k) free(bufs[p * 6u + k]);
+        free(pbufs[p * 2u + 0u]); free(pbufs[p * 2u + 1u]);
+    }
+    free(bufs); free(pbufs); free(views); free(boxes);
+    free(k_min_buf); free(k_max_buf);
+    free(q); free(out_bnb); free(out_ref); free(k_all); free(v_all); free(scores);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_splitzip_bf16();
+    rc |= test_splitzip_sizes_edge();
     rc |= test_splitzip_fp8();
     rc |= test_adacode_bf16();
     rc |= test_zipslab_elastic_borrowing();
     rc |= test_fused_nibble12_attention();
+    rc |= test_bnb_certified_compressed_attention();
     printf(rc == 0 ? "ALL XENO ZIPKV SYNERGY TESTS PASS\n" : "FAILURE\n");
     return rc == 0 ? 0 : 1;
 }

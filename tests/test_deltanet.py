@@ -125,12 +125,73 @@ def test_rmsnorm_1pw_parity():
         assert np.max(np.abs(y.astype(np.float64) - ref)) < 1e-5
 
 
+def test_deltanet_verify_chunk_and_state_vault():
+    from xeno_py.deltanet import DeltaNetStateVault, deltanet_state_xor, deltanet_verify_chunk
+
+    rng = np.random.default_rng(2026)
+    K, Hk, Hv, Dk, Dv, L = 8, 4, 8, 64, 64, 4
+    D_conv = 2 * Hk * Dk + Hv * Dv
+    conv_root = rng.normal(0, 0.3, (D_conv, L)).astype(np.float32)
+    conv_w = rng.normal(0, 0.2, (D_conv, L)).astype(np.float32)
+    a_log = rng.normal(-1.0, 0.3, (Hv,)).astype(np.float32)
+    dt_bias = rng.normal(0.0, 0.3, (Hv,)).astype(np.float32)
+    norm_w = (1.0 + rng.normal(0, 0.2, (Dv,))).astype(np.float32)
+    rec_root = rng.normal(0, 0.1, (Hv, Dk, Dv)).astype(np.float32)
+
+    mixed = rng.normal(0, 0.5, (K, D_conv)).astype(np.float32)
+    z_in = rng.normal(0, 0.8, (K, Hv * Dv)).astype(np.float32)
+    a_in = rng.normal(0, 0.8, (K, Hv)).astype(np.float32)
+    b_in = rng.normal(0, 0.8, (K, Hv)).astype(np.float32)
+
+    conv_seq, rec_seq = conv_root.copy(), rec_root.copy()
+    out_seq = np.stack([
+        deltanet_decode_step(
+            mixed[t], conv_seq, conv_w, a_in[t], b_in[t], a_log, dt_bias, z_in[t], norm_w, rec_seq,
+            Hk=Hk, Hv=Hv, Dk=Dk, Dv=Dv,
+        )
+        for t in range(K)
+    ])
+
+    conv_chk, rec_chk = conv_root.copy(), rec_root.copy()
+    out_chk = deltanet_verify_chunk(
+        mixed, conv_chk, conv_w, a_in, b_in, a_log, dt_bias, z_in, norm_w, rec_chk,
+        Hk=Hk, Hv=Hv, Dk=Dk, Dv=Dv,
+    )
+    assert np.max(np.abs(out_chk - out_seq)) < 1e-5
+    assert np.max(np.abs(rec_chk - rec_seq)) < 1e-5
+    assert np.max(np.abs(conv_chk - conv_seq)) < 1e-5
+
+    # Bit-exact XOR-delta + StateVault rollback
+    dx = deltanet_state_xor(rec_root, rec_chk)
+    assert np.array_equal(deltanet_state_xor(rec_root, dx), rec_chk)
+
+    vault = DeltaNetStateVault(rec_root, conv_root)
+    vault.save_branch("b1", rec_chk, conv_chk)
+    # Diverge further and verify bit-exact restore of both root and b1
+    r_mut, c_mut = rec_chk.copy(), conv_chk.copy()
+    _ = deltanet_decode_step(
+        mixed[0], c_mut, conv_w, a_in[0], b_in[0], a_log, dt_bias, z_in[0], norm_w, r_mut,
+        Hk=Hk, Hv=Hv, Dk=Dk, Dv=Dv,
+    )
+    vault.save_branch("b2", r_mut, c_mut, parent="b1")
+    vault.restore_into("b1", r_mut, c_mut)
+    assert np.array_equal(r_mut, rec_chk)
+    assert np.array_equal(c_mut, conv_chk)
+    vault.restore_into("root", r_mut, c_mut)
+    assert np.array_equal(r_mut, rec_root)
+    assert np.array_equal(c_mut, conv_root)
+    assert vault.compression_ratio < 1.0
+
+
 def test_zero_pytorch_import():
     code = (
         "import sys; sys.modules['torch'] = None; "
         f"sys.path.insert(0, {str(REPO / 'xeno_py')!r}); "
         "import xeno_py; "
         "assert hasattr(xeno_py, 'deltanet_decode_step'); "
+        "assert hasattr(xeno_py, 'deltanet_verify_chunk'); "
+        "assert hasattr(xeno_py, 'deltanet_state_xor'); "
+        "assert hasattr(xeno_py, 'DeltaNetStateVault'); "
         "assert hasattr(xeno_py, 'rmsnorm_1pw'); "
         "assert hasattr(xeno_py, 'patch_qwen35_deltanet')"
     )

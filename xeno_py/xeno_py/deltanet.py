@@ -13,7 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Optional
+import zlib
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
@@ -21,6 +22,9 @@ from ._dll import load_cdll
 
 __all__ = [
     "deltanet_decode_step",
+    "deltanet_verify_chunk",
+    "deltanet_state_xor",
+    "DeltaNetStateVault",
     "rmsnorm_1pw",
     "patch_qwen35_deltanet",
     "load_deltanet_lib",
@@ -115,6 +119,7 @@ def load_deltanet_lib():
 
     lib = load_cdll(path)
     pf = ctypes.POINTER(ctypes.c_float)
+    pu32 = ctypes.POINTER(ctypes.c_uint32)
     lib.xeno_deltanet_rmsnorm_1pw_f32_api.argtypes = [
         pf, pf, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, pf
     ]
@@ -124,6 +129,15 @@ def load_deltanet_lib():
         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
     ]
     lib.xeno_deltanet_decode_step_f32_api.restype = ctypes.c_int
+    lib.xeno_deltanet_verify_chunk_f32_api.argtypes = [
+        pf, pf, pf, pf, pf, pf, pf, pf, pf, ctypes.c_float, pf, pf,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.xeno_deltanet_verify_chunk_f32_api.restype = ctypes.c_int
+    lib.xeno_deltanet_state_xor_u32_api.argtypes = [
+        pu32, pu32, pu32, ctypes.c_size_t
+    ]
+    lib.xeno_deltanet_state_xor_u32_api.restype = ctypes.c_int
     _LIB_CACHE = lib
     return lib
 
@@ -270,6 +284,186 @@ def deltanet_decode_step(
     if not rec_in_place:
         np.copyto(rec_state, rec_buf.astype(rec_state.dtype, copy=False))
     return out
+
+
+def deltanet_verify_chunk(
+    mixed_qkv: np.ndarray,
+    conv_state: np.ndarray,
+    conv_w: np.ndarray,
+    a_in: np.ndarray,
+    b_in: np.ndarray,
+    a_log: np.ndarray,
+    dt_bias: np.ndarray,
+    z_in: np.ndarray,
+    norm_w: np.ndarray,
+    rec_state: np.ndarray,
+    *,
+    norm_eps: float = 1e-6,
+    Hk: Optional[int] = None,
+    Hv: Optional[int] = None,
+    Dk: Optional[int] = None,
+    Dv: Optional[int] = None,
+) -> np.ndarray:
+    """Run K-token L1-resident speculative/chunk GatedDeltaNet verify, updating states in-place."""
+    if rec_state.ndim != 3:
+        raise ValueError(f"rec_state must have shape (Hv, Dk, Dv), got {rec_state.shape}")
+    hv_i, dk_i, dv_i = (int(rec_state.shape[0]), int(rec_state.shape[1]), int(rec_state.shape[2]))
+    Hv = hv_i if Hv is None else int(Hv)
+    Dk = dk_i if Dk is None else int(Dk)
+    Dv = dv_i if Dv is None else int(Dv)
+    if Hk is None:
+        d_conv = int(conv_state.shape[0])
+        rem = d_conv - Hv * Dv
+        if rem <= 0 or rem % (2 * Dk) != 0:
+            raise ValueError(f"Cannot infer Hk from conv_state shape {conv_state.shape}")
+        Hk = rem // (2 * Dk)
+    Hk = int(Hk)
+    L_conv = int(conv_state.shape[1])
+    d_conv = 2 * Hk * Dk + Hv * Dv
+
+    qkv_arr = np.ascontiguousarray(mixed_qkv, dtype=np.float32)
+    if qkv_arr.ndim != 2 or qkv_arr.shape[1] != d_conv:
+        raise ValueError(f"mixed_qkv must have shape (K, {d_conv}), got {qkv_arr.shape}")
+    K = int(qkv_arr.shape[0])
+    if K <= 0:
+        raise ValueError("K must be >= 1")
+
+    cw_arr = np.ascontiguousarray(conv_w, dtype=np.float32).reshape(d_conv, L_conv)
+    a_arr = np.ascontiguousarray(a_in, dtype=np.float32).reshape(K, Hv)
+    b_arr = np.ascontiguousarray(b_in, dtype=np.float32).reshape(K, Hv)
+    al_arr = np.ascontiguousarray(a_log, dtype=np.float32).reshape(Hv)
+    dt_arr = np.ascontiguousarray(dt_bias, dtype=np.float32).reshape(Hv)
+    z_arr = np.ascontiguousarray(z_in, dtype=np.float32).reshape(K, Hv * Dv)
+    nw_arr = np.ascontiguousarray(norm_w, dtype=np.float32).reshape(Dv)
+
+    cst_in_place = conv_state.dtype == np.float32 and conv_state.flags["C_CONTIGUOUS"]
+    rec_in_place = rec_state.dtype == np.float32 and rec_state.flags["C_CONTIGUOUS"]
+    cst_buf = conv_state if cst_in_place else np.ascontiguousarray(conv_state, dtype=np.float32)
+    rec_buf = rec_state if rec_in_place else np.ascontiguousarray(rec_state, dtype=np.float32)
+    out = np.empty((K, Hv * Dv), dtype=np.float32)
+
+    lib = load_deltanet_lib()
+    if lib is not None:
+        pf = ctypes.POINTER(ctypes.c_float)
+        rc = lib.xeno_deltanet_verify_chunk_f32_api(
+            qkv_arr.ctypes.data_as(pf),
+            cst_buf.ctypes.data_as(pf),
+            cw_arr.ctypes.data_as(pf),
+            a_arr.ctypes.data_as(pf),
+            b_arr.ctypes.data_as(pf),
+            al_arr.ctypes.data_as(pf),
+            dt_arr.ctypes.data_as(pf),
+            z_arr.ctypes.data_as(pf),
+            nw_arr.ctypes.data_as(pf),
+            float(norm_eps),
+            rec_buf.ctypes.data_as(pf),
+            out.ctypes.data_as(pf),
+            K, Hk, Hv, Dk, Dv, L_conv,
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_deltanet_verify_chunk_f32_api failed with rc={rc}")
+    else:
+        for t in range(K):
+            out[t] = deltanet_decode_step(
+                qkv_arr[t], cst_buf, cw_arr, a_arr[t], b_arr[t],
+                al_arr, dt_arr, z_arr[t], nw_arr, rec_buf,
+                norm_eps=norm_eps, Hk=Hk, Hv=Hv, Dk=Dk, Dv=Dv,
+            )
+
+    if not cst_in_place:
+        np.copyto(conv_state, cst_buf.astype(conv_state.dtype, copy=False))
+    if not rec_in_place:
+        np.copyto(rec_state, rec_buf.astype(rec_state.dtype, copy=False))
+    return out
+
+
+def deltanet_state_xor(base: np.ndarray, cur: np.ndarray) -> np.ndarray:
+    """Bit-exact self-inverse AVX2 XOR-delta on equal-sized contiguous float32/uint32 arrays."""
+    b_u32 = np.ascontiguousarray(base).view(np.uint32).ravel()
+    c_u32 = np.ascontiguousarray(cur).view(np.uint32).ravel()
+    if b_u32.size != c_u32.size:
+        raise ValueError(f"State size mismatch: {b_u32.size} vs {c_u32.size}")
+    out_u32 = np.empty_like(b_u32)
+    lib = load_deltanet_lib()
+    if lib is not None and b_u32.size > 0:
+        pu32 = ctypes.POINTER(ctypes.c_uint32)
+        rc = lib.xeno_deltanet_state_xor_u32_api(
+            b_u32.ctypes.data_as(pu32),
+            c_u32.ctypes.data_as(pu32),
+            out_u32.ctypes.data_as(pu32),
+            b_u32.size,
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_deltanet_state_xor_u32_api failed with rc={rc}")
+    else:
+        np.bitwise_xor(b_u32, c_u32, out=out_u32)
+    return out_u32.view(base.dtype).reshape(base.shape)
+
+
+def _byte_transpose_4(arr_u32: np.ndarray) -> bytes:
+    b = arr_u32.view(np.uint8).reshape(-1, 4)
+    return np.ascontiguousarray(b.T).tobytes()
+
+
+def _byte_untranspose_4(data: bytes, count: int) -> np.ndarray:
+    b = np.frombuffer(data, dtype=np.uint8).reshape(4, count)
+    return np.ascontiguousarray(b.T).view(np.uint32).reshape(count)
+
+
+class DeltaNetStateVault:
+    """Bit-exact XOR-delta checkpoint vault for speculative tree rollback on hybrid models.
+
+    Stores a root snapshot verbatim and child checkpoints as byte-transposed zlib-compressed
+    XOR deltas against their parent snapshot (`np.array_equal` / `memcmp == 0` guaranteed).
+    """
+
+    def __init__(self, rec_state: np.ndarray, conv_state: np.ndarray, *, compress_level: int = 1) -> None:
+        self._rec_shape = tuple(rec_state.shape)
+        self._rec_dtype = rec_state.dtype
+        self._conv_shape = tuple(conv_state.shape)
+        self._conv_dtype = conv_state.dtype
+        self._compress_level = int(compress_level)
+        self._root_rec = np.ascontiguousarray(rec_state).copy()
+        self._root_conv = np.ascontiguousarray(conv_state).copy()
+        self._snapshots: Dict[str, Tuple[Optional[str], bytes, bytes]] = {}
+        self._raw_bytes_total = int(self._root_rec.nbytes + self._root_conv.nbytes)
+        self._stored_bytes_total = self._raw_bytes_total
+
+    def save_branch(self, name: str, rec_state: np.ndarray, conv_state: np.ndarray, *, parent: Optional[str] = None) -> int:
+        if name == "root":
+            raise ValueError("Snapshot name 'root' is reserved")
+        p_rec, p_conv = (self._root_rec, self._root_conv) if parent in (None, "root") else self.restore_pair(parent)
+        dx_rec = deltanet_state_xor(p_rec, rec_state)
+        dx_conv = deltanet_state_xor(p_conv, conv_state)
+        c_rec = zlib.compress(_byte_transpose_4(dx_rec.view(np.uint32).ravel()), self._compress_level)
+        c_conv = zlib.compress(_byte_transpose_4(dx_conv.view(np.uint32).ravel()), self._compress_level)
+        self._snapshots[name] = (parent, c_rec, c_conv)
+        stored = len(c_rec) + len(c_conv)
+        self._stored_bytes_total += stored
+        self._raw_bytes_total += int(rec_state.nbytes + conv_state.nbytes)
+        return stored
+
+    def restore_pair(self, name: str) -> Tuple[np.ndarray, np.ndarray]:
+        if name == "root":
+            return self._root_rec.copy(), self._root_conv.copy()
+        if name not in self._snapshots:
+            raise KeyError(f"Unknown snapshot {name!r}")
+        parent, c_rec, c_conv = self._snapshots[name]
+        p_rec, p_conv = self.restore_pair("root" if parent is None else parent)
+        n_rec = int(self._root_rec.nbytes // 4)
+        n_conv = int(self._root_conv.nbytes // 4)
+        dx_rec = _byte_untranspose_4(zlib.decompress(c_rec), n_rec).view(self._rec_dtype).reshape(self._rec_shape)
+        dx_conv = _byte_untranspose_4(zlib.decompress(c_conv), n_conv).view(self._conv_dtype).reshape(self._conv_shape)
+        return deltanet_state_xor(p_rec, dx_rec), deltanet_state_xor(p_conv, dx_conv)
+
+    def restore_into(self, name: str, rec_state: np.ndarray, conv_state: np.ndarray) -> None:
+        r, c = self.restore_pair(name)
+        np.copyto(rec_state, r)
+        np.copyto(conv_state, c)
+
+    @property
+    def compression_ratio(self) -> float:
+        return self._stored_bytes_total / self._raw_bytes_total if self._raw_bytes_total else 1.0
 
 
 def patch_qwen35_deltanet(model) -> tuple[int, int]:
