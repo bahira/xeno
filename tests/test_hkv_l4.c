@@ -16,6 +16,10 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#endif
+
 #include "xeno_hkv_l4.h"
 
 static int g_fails = 0;
@@ -41,9 +45,23 @@ static float rng_f32(float lo, float hi) {
 }
 
 static double now_ms(void) {
+#if defined(_WIN32)
+    return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
+}
+
+static void make_tmp_prefix(char *out, size_t n, const char *tag) {
+#if defined(_WIN32)
+    const char *tmp = getenv("TEMP");
+    if (!tmp || tmp[0] == '\0') tmp = ".";
+    snprintf(out, n, "%s\\xeno_hkv_%s_%d", tmp, tag, _getpid());
+#else
+    snprintf(out, n, "/tmp/xeno_hkv_%s_%lu", tag, (unsigned long)getpid());
+#endif
 }
 
 static void brute_force_topk_i8(
@@ -186,7 +204,7 @@ static void test_exact_bnb_and_span_and_tamper(void) {
     make_clustered_dataset(N, D, 64u, k_raw, v_raw, pos, k_hat);
 
     char prefix[256];
-    snprintf(prefix, sizeof(prefix), "/tmp/xeno_hkv_test_%lu", (unsigned long)getpid());
+    make_tmp_prefix(prefix, sizeof(prefix), "test");
     XenoHkvArchive arch;
     int rc = xeno_hkv_archive_open(&arch, prefix, D, XENO_HKV_FLAG_DEFAULT);
     CHECK(rc == XENO_HKV_OK, "archive_open failed");
@@ -254,15 +272,12 @@ static void test_exact_bnb_and_span_and_tamper(void) {
 
     /* CRC32C 1-byte tamper detection */
     {
-        int fd = open(arch.blk_path, O_RDWR);
-        CHECK(fd >= 0, "failed to open .blk for tamper test");
         uint8_t byte = 0;
-        ssize_t r = pread(fd, &byte, 1, 7);
-        CHECK(r == 1, "pread tamper byte failed");
+        rc = xeno_hkv_io_pread(&arch, 0, &byte, 1u, 7u);
+        CHECK(rc == XENO_HKV_OK, "read tamper byte failed");
         byte ^= 0x01u;
-        ssize_t w = pwrite(fd, &byte, 1, 7);
-        CHECK(w == 1, "pwrite tamper byte failed");
-        close(fd);
+        rc = xeno_hkv_io_pwrite(&arch, 0, &byte, 1u, 7u);
+        CHECK(rc == XENO_HKV_OK, "write tamper byte failed");
 
         float q[64];
         for (uint32_t j = 0; j < D; ++j) q[j] = k_hat[j];
@@ -335,7 +350,7 @@ static void run_bench(void) {
     make_clustered_dataset(N, D, 256u, k_raw, v_raw, pos, k_hat);
 
     char prefix[256];
-    snprintf(prefix, sizeof(prefix), "/tmp/xeno_hkv_bench_%lu", (unsigned long)getpid());
+    make_tmp_prefix(prefix, sizeof(prefix), "bench");
     XenoHkvArchive arch;
     int rc = xeno_hkv_archive_open(&arch, prefix, D, XENO_HKV_FLAG_DEFAULT);
     CHECK(rc == XENO_HKV_OK, "bench open failed");

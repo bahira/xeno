@@ -5,7 +5,9 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 import numpy as np
@@ -179,4 +181,21 @@ def test_tomography_allocator_and_extensions(tmp_path: Path) -> None:
 
 
 def test_zero_pytorch_import() -> None:
-    assert "torch" not in sys.modules
+    xeno_py_dir = str(Path(__file__).resolve().parents[1] / "xeno_py")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = xeno_py_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; sys.modules['torch'] = None; "
+                "import xeno_py, xeno_py.hkv_tier; "
+                "assert hasattr(xeno_py, 'HorizonTieredKVCache')"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr

@@ -135,10 +135,10 @@ static inline uint32_t xeno_hkv_crc32c(const void *data, size_t len) {
     return xeno_hkv_crc32c_update(0u, data, len);
 }
 
-static inline void xeno_hkv_fadvise_dontneed(int fd, off_t off, off_t len) {
+static inline void xeno_hkv_fadvise_dontneed(int fd, int64_t off, int64_t len) {
 #if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
     if (fd >= 0 && len > 0) {
-        (void)posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);
+        (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
     }
 #else
     (void)fd;
@@ -158,7 +158,7 @@ static inline void xeno_hkv_apply_nocache(int fd, uint32_t flags) {
 #endif
 }
 
-/* Safe full pwrite/pread wrappers handling partial I/O & EINTR. */
+/* Safe full pwrite/pread wrappers handling partial I/O & EINTR on POSIX. */
 static inline int xeno_hkv_pwrite_all(int fd, const void *buf, size_t len, uint64_t off) {
 #if defined(_WIN32)
     (void)fd; (void)buf; (void)len; (void)off;
@@ -221,8 +221,13 @@ typedef struct XenoHkvQueryStats {
 } XenoHkvQueryStats;
 
 typedef struct XenoHkvArchive {
+#if defined(_WIN32)
+    FILE     *blk_fp;
+    FILE     *box_fp;
+#else
     int       blk_fd;
     int       box_fd;
+#endif
     char      blk_path[512];
     char      box_path[512];
     uint32_t  d_h;
@@ -242,6 +247,53 @@ typedef struct XenoHkvArchive {
     uint8_t  *blk_buf;  /* scratch [blk_bytes] */
     uint8_t  *box_buf;  /* scratch [box_bytes] */
 } XenoHkvArchive;
+
+static inline int xeno_hkv_io_pwrite(
+    const XenoHkvArchive *arch,
+    int                   is_box,
+    const void           *buf,
+    size_t                len,
+    uint64_t              off
+) {
+#if defined(_WIN32)
+    FILE *fp = is_box ? arch->box_fp : arch->blk_fp;
+    if (!fp) return XENO_HKV_ERR_IO;
+    if (_fseeki64(fp, (long long)off, SEEK_SET) != 0) return XENO_HKV_ERR_IO;
+    if (len > 0u && fwrite(buf, 1u, len, fp) != len) return XENO_HKV_ERR_IO;
+    if (fflush(fp) != 0) return XENO_HKV_ERR_IO;
+    return XENO_HKV_OK;
+#else
+    int fd = is_box ? arch->box_fd : arch->blk_fd;
+    int rc = xeno_hkv_pwrite_all(fd, buf, len, off);
+    if (rc == XENO_HKV_OK && (arch->flags & XENO_HKV_FLAG_DONTNEED) != 0u) {
+        xeno_hkv_fadvise_dontneed(fd, (int64_t)off, (int64_t)len);
+    }
+    return rc;
+#endif
+}
+
+static inline int xeno_hkv_io_pread(
+    const XenoHkvArchive *arch,
+    int                   is_box,
+    void                 *buf,
+    size_t                len,
+    uint64_t              off
+) {
+#if defined(_WIN32)
+    FILE *fp = is_box ? arch->box_fp : arch->blk_fp;
+    if (!fp) return XENO_HKV_ERR_IO;
+    if (_fseeki64(fp, (long long)off, SEEK_SET) != 0) return XENO_HKV_ERR_IO;
+    if (len > 0u && fread(buf, 1u, len, fp) != len) return XENO_HKV_ERR_IO;
+    return XENO_HKV_OK;
+#else
+    int fd = is_box ? arch->box_fd : arch->blk_fd;
+    int rc = xeno_hkv_pread_all(fd, buf, len, off);
+    if (rc == XENO_HKV_OK && (arch->flags & XENO_HKV_FLAG_DONTNEED) != 0u) {
+        xeno_hkv_fadvise_dontneed(fd, (int64_t)off, (int64_t)len);
+    }
+    return rc;
+#endif
+}
 
 static inline size_t xeno_hkv_block_byte_size(uint32_t d_h) {
     const size_t B = (size_t)XENO_HKV_BLOCK_TOKS;
@@ -367,7 +419,20 @@ static inline float xeno_hkv_dot_q_i8_f32(
 
 static inline void xeno_hkv_archive_close(XenoHkvArchive *arch, int unlink_files) {
     if (!arch) return;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    if (arch->blk_fp) {
+        (void)fclose(arch->blk_fp);
+        arch->blk_fp = NULL;
+    }
+    if (arch->box_fp) {
+        (void)fclose(arch->box_fp);
+        arch->box_fp = NULL;
+    }
+    if (unlink_files) {
+        if (arch->blk_path[0] != '\0') (void)remove(arch->blk_path);
+        if (arch->box_path[0] != '\0') (void)remove(arch->box_path);
+    }
+#else
     if (arch->blk_fd >= 0) {
         (void)close(arch->blk_fd);
         arch->blk_fd = -1;
@@ -380,8 +445,6 @@ static inline void xeno_hkv_archive_close(XenoHkvArchive *arch, int unlink_files
         if (arch->blk_path[0] != '\0') (void)unlink(arch->blk_path);
         if (arch->box_path[0] != '\0') (void)unlink(arch->box_path);
     }
-#else
-    (void)unlink_files;
 #endif
     free(arch->tail_k);
     free(arch->tail_v);
@@ -391,8 +454,10 @@ static inline void xeno_hkv_archive_close(XenoHkvArchive *arch, int unlink_files
     free(arch->blk_buf);
     free(arch->box_buf);
     memset(arch, 0, sizeof(*arch));
+#if !defined(_WIN32)
     arch->blk_fd = -1;
     arch->box_fd = -1;
+#endif
 }
 
 static inline int xeno_hkv_archive_open(
@@ -401,16 +466,14 @@ static inline int xeno_hkv_archive_open(
     uint32_t        d_h,
     uint32_t        flags
 ) {
-#if defined(_WIN32)
-    (void)arch; (void)path_prefix; (void)d_h; (void)flags;
-    return XENO_HKV_ERR_IO;
-#else
     if (!arch || !path_prefix || d_h == 0u || d_h > 4096u) {
         return XENO_HKV_ERR_ARG;
     }
     memset(arch, 0, sizeof(*arch));
+#if !defined(_WIN32)
     arch->blk_fd = -1;
     arch->box_fd = -1;
+#endif
     arch->d_h = d_h;
     arch->flags = flags;
     arch->blk_bytes = xeno_hkv_block_byte_size(d_h);
@@ -423,6 +486,15 @@ static inline int xeno_hkv_archive_open(
         return XENO_HKV_ERR_ARG;
     }
 
+#if defined(_WIN32)
+    arch->blk_fp = fopen(arch->blk_path, "w+b");
+    if (!arch->blk_fp) return XENO_HKV_ERR_IO;
+    arch->box_fp = fopen(arch->box_path, "w+b");
+    if (!arch->box_fp) {
+        xeno_hkv_archive_close(arch, 1);
+        return XENO_HKV_ERR_IO;
+    }
+#else
     arch->blk_fd = open(arch->blk_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
     if (arch->blk_fd < 0) return XENO_HKV_ERR_IO;
     arch->box_fd = open(arch->box_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
@@ -432,6 +504,7 @@ static inline int xeno_hkv_archive_open(
     }
     xeno_hkv_apply_nocache(arch->blk_fd, flags);
     xeno_hkv_apply_nocache(arch->box_fd, flags);
+#endif
 
     const size_t B = (size_t)XENO_HKV_BLOCK_TOKS;
     const size_t D = (size_t)d_h;
@@ -451,7 +524,6 @@ static inline int xeno_hkv_archive_open(
         arch->tail_pos[i] = -1;
     }
     return XENO_HKV_OK;
-#endif
 }
 
 static inline void xeno_hkv_quantize_row_i8(
@@ -556,15 +628,10 @@ static inline int xeno_hkv_flush_tail_block(XenoHkvArchive *arch) {
 
     uint64_t blk_off = (uint64_t)arch->n_blocks * (uint64_t)arch->blk_bytes;
     uint64_t box_off = (uint64_t)arch->n_blocks * (uint64_t)arch->box_bytes;
-    int rc = xeno_hkv_pwrite_all(arch->blk_fd, arch->blk_buf, arch->blk_bytes, blk_off);
+    int rc = xeno_hkv_io_pwrite(arch, 0, arch->blk_buf, arch->blk_bytes, blk_off);
     if (rc != XENO_HKV_OK) return rc;
-    rc = xeno_hkv_pwrite_all(arch->box_fd, arch->box_buf, arch->box_bytes, box_off);
+    rc = xeno_hkv_io_pwrite(arch, 1, arch->box_buf, arch->box_bytes, box_off);
     if (rc != XENO_HKV_OK) return rc;
-
-    if ((arch->flags & XENO_HKV_FLAG_DONTNEED) != 0u) {
-        xeno_hkv_fadvise_dontneed(arch->blk_fd, (off_t)blk_off, (off_t)arch->blk_bytes);
-        xeno_hkv_fadvise_dontneed(arch->box_fd, (off_t)box_off, (off_t)arch->box_bytes);
-    }
 
     arch->n_blocks += 1u;
     arch->tail_n = 0u;
@@ -794,11 +861,8 @@ static inline int xeno_hkv_query_exact_topk(
         size_t total_box_bytes = (size_t)nb * arch->box_bytes;
         uint8_t *all_boxes = (uint8_t *)malloc(total_box_bytes);
         if (!all_boxes) { rc = XENO_HKV_ERR_OOM; goto cleanup; }
-        rc = xeno_hkv_pread_all(arch->box_fd, all_boxes, total_box_bytes, 0u);
+        rc = xeno_hkv_io_pread(arch, 1, all_boxes, total_box_bytes, 0u);
         if (rc != XENO_HKV_OK) { free(all_boxes); goto cleanup; }
-        if ((arch->flags & XENO_HKV_FLAG_DONTNEED) != 0u) {
-            xeno_hkv_fadvise_dontneed(arch->box_fd, 0, (off_t)total_box_bytes);
-        }
         if (stats) {
             stats->blocks_total = nb;
             stats->pread_calls += 1u;
@@ -870,11 +934,8 @@ static inline int xeno_hkv_query_exact_topk(
                 uint32_t run_len = run_end - run_start + 1u;
                 size_t nbytes = (size_t)run_len * arch->blk_bytes;
                 uint64_t foff = (uint64_t)run_start * (uint64_t)arch->blk_bytes;
-                rc = xeno_hkv_pread_all(arch->blk_fd, run_buf, nbytes, foff);
+                rc = xeno_hkv_io_pread(arch, 0, run_buf, nbytes, foff);
                 if (rc != XENO_HKV_OK) goto cleanup;
-                if ((arch->flags & XENO_HKV_FLAG_DONTNEED) != 0u) {
-                    xeno_hkv_fadvise_dontneed(arch->blk_fd, (off_t)foff, (off_t)nbytes);
-                }
                 if (stats) {
                     stats->pread_calls += 1u;
                     stats->bytes_read += nbytes;
@@ -924,8 +985,8 @@ static inline int xeno_hkv_query_exact_topk(
                 float *ok = out_k_f32 ? (out_k_f32 + (size_t)i * D) : NULL;
                 float *ov = out_v_f32 ? (out_v_f32 + (size_t)i * D) : NULL;
                 if (bid < nb) {
-                    rc = xeno_hkv_pread_all(arch->blk_fd, arch->blk_buf, arch->blk_bytes,
-                                            (uint64_t)bid * arch->blk_bytes);
+                    rc = xeno_hkv_io_pread(arch, 0, arch->blk_buf, arch->blk_bytes,
+                                           (uint64_t)bid * arch->blk_bytes);
                     if (rc != XENO_HKV_OK) goto cleanup;
                     rc = xeno_hkv_read_block_checked(arch, arch->blk_buf, crcs[bid]);
                     if (rc != XENO_HKV_OK) goto cleanup;
@@ -984,15 +1045,11 @@ static inline int xeno_hkv_query_exact_topk(
         uint32_t fb_cur = 0;
         while (fb_cur < f_n) {
             uint32_t bid = fetch_blks[fb_cur++];
-            rc = xeno_hkv_pread_all(arch->blk_fd, arch->blk_buf, arch->blk_bytes,
-                                    (uint64_t)bid * arch->blk_bytes);
+            rc = xeno_hkv_io_pread(arch, 0, arch->blk_buf, arch->blk_bytes,
+                                   (uint64_t)bid * arch->blk_bytes);
             if (rc != XENO_HKV_OK) goto cleanup;
             rc = xeno_hkv_read_block_checked(arch, arch->blk_buf, crcs[bid]);
             if (rc != XENO_HKV_OK) goto cleanup;
-            if ((arch->flags & XENO_HKV_FLAG_DONTNEED) != 0u) {
-                xeno_hkv_fadvise_dontneed(arch->blk_fd, (off_t)((uint64_t)bid * arch->blk_bytes),
-                                          (off_t)arch->blk_bytes);
-            }
             if (stats) {
                 stats->pread_calls += 1u;
                 stats->bytes_read += arch->blk_bytes;
