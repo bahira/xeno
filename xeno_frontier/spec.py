@@ -1,7 +1,13 @@
 """Validated, dependency-light model specification for XENO-FRONTIER."""
 from __future__ import annotations
+
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+ALLOWED_OBJECTIVES = frozenset({"general", "general-v0.2"})
+SUPPORTED_ARCH_SUFFIXES = ("ForCausalLM", "ForConditionalGeneration")
+
 
 @dataclass(frozen=True)
 class BackboneSpec:
@@ -9,11 +15,15 @@ class BackboneSpec:
     revision: str | None = None
     trust_remote_code: bool = False
     expected_architectures: tuple[str, ...] = ("ForCausalLM",)
-    def __post_init__(self):
+
+    def __post_init__(self) -> None:
         if not self.model_id or not self.model_id.strip():
             raise ValueError("backbone.model_id must be non-empty")
         if self.trust_remote_code:
             raise ValueError("trust_remote_code is disabled by default; review model code explicitly")
+        if not self.expected_architectures:
+            raise ValueError("backbone.expected_architectures must be non-empty")
+
 
 @dataclass(frozen=True)
 class AdapterSpec:
@@ -22,7 +32,8 @@ class AdapterSpec:
     alpha: int = 32
     dropout: float = 0.05
     target_modules: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
-    def __post_init__(self):
+
+    def __post_init__(self) -> None:
         if self.method not in {"lora", "none"}:
             raise ValueError("adapter.method must be 'lora' or 'none'")
         if self.rank < 1 or self.alpha < 1:
@@ -31,6 +42,7 @@ class AdapterSpec:
             raise ValueError("adapter.dropout must be in [0, 1)")
         if self.method == "lora" and not self.target_modules:
             raise ValueError("LoRA requires target modules")
+
 
 @dataclass(frozen=True)
 class TrainingSpec:
@@ -41,15 +53,32 @@ class TrainingSpec:
     learning_rate: float = 2e-5
     warmup_ratio: float = 0.03
     max_steps: int = 1000
+    eval_steps: int = 50
+    val_ratio: float = 0.1
+    logging_steps: int = 10
+    save_steps: int = 100
+    assistant_only_loss: bool = True
     seed: int = 42
     bf16: bool = True
     gradient_checkpointing: bool = True
-    def __post_init__(self):
-        for key in ("sequence_length", "micro_batch_size", "gradient_accumulation_steps", "max_steps"):
+
+    def __post_init__(self) -> None:
+        for key in (
+            "sequence_length",
+            "micro_batch_size",
+            "gradient_accumulation_steps",
+            "max_steps",
+            "eval_steps",
+            "logging_steps",
+            "save_steps",
+        ):
             if getattr(self, key) < 1:
                 raise ValueError(f"training.{key} must be >= 1")
         if self.learning_rate <= 0 or not 0 <= self.warmup_ratio < 1:
             raise ValueError("invalid learning rate or warmup ratio")
+        if not 0.0 <= self.val_ratio < 0.5:
+            raise ValueError("training.val_ratio must be in [0.0, 0.5)")
+
 
 @dataclass(frozen=True)
 class XenoFrontierSpec:
@@ -58,38 +87,103 @@ class XenoFrontierSpec:
     backbone: BackboneSpec
     adapter: AdapterSpec = field(default_factory=AdapterSpec)
     training: TrainingSpec = field(default_factory=TrainingSpec)
-    xeno_features: Mapping[str, bool] = field(default_factory=lambda: {
-        "lossless_weight_archive": True, "integrity_receipts": True,
-        "custom_cuda_kernels": False, "custom_attention": False})
-    def __post_init__(self):
-        if self.objective != "general":
-            raise ValueError("v0.1 foundation supports the general-model objective")
+    xeno_features: Mapping[str, bool] = field(
+        default_factory=lambda: {
+            "lossless_weight_archive": True,
+            "integrity_receipts": True,
+            "custom_cuda_kernels": False,
+            "custom_attention": False,
+        }
+    )
+
+    def __post_init__(self) -> None:
+        if self.objective not in ALLOWED_OBJECTIVES:
+            raise ValueError(
+                f"objective must be one of {sorted(ALLOWED_OBJECTIVES)}, got {self.objective!r}"
+            )
         if self.xeno_features.get("custom_attention"):
             raise ValueError("custom attention must remain disabled until parity tests pass")
 
+
 def from_mapping(data: Mapping[str, Any]) -> XenoFrontierSpec:
     try:
-        backbone = BackboneSpec(**data["backbone"])
+        backbone_data = dict(data["backbone"])
+        if "expected_architectures" in backbone_data and not isinstance(
+            backbone_data["expected_architectures"], tuple
+        ):
+            backbone_data["expected_architectures"] = tuple(backbone_data["expected_architectures"])
+        backbone = BackboneSpec(**backbone_data)
         adapter_data = dict(data.get("adapter", {}))
-        if "target_modules" in adapter_data:
+        if "target_modules" in adapter_data and not isinstance(adapter_data["target_modules"], tuple):
             adapter_data["target_modules"] = tuple(adapter_data["target_modules"])
         return XenoFrontierSpec(
             name=data.get("name", "XENO-FRONTIER"),
             objective=data.get("objective", "general"),
-            backbone=backbone, adapter=AdapterSpec(**adapter_data),
+            backbone=backbone,
+            adapter=AdapterSpec(**adapter_data),
             training=TrainingSpec(**data.get("training", {})),
-            xeno_features=data.get("xeno_features", {}))
+            xeno_features=dict(data.get("xeno_features", {})),
+        )
     except KeyError as exc:
         raise ValueError(f"missing required config key: {exc.args[0]}") from exc
 
+
 def inspect_hf_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a Hugging Face config dict.
+
+    Supports both flat causal LM configs (*ForCausalLM) and multimodal/hybrid
+    wrapper configs (*ForConditionalGeneration) whose LM dimensions live under
+    ``config["text_config"]``.
+    """
     architectures = config.get("architectures") or []
-    if not architectures or not any("ForCausalLM" in item for item in architectures):
-        raise ValueError("checkpoint must declare a causal language-model architecture")
-    hidden, layers, vocab = (config.get(k) for k in ("hidden_size", "num_hidden_layers", "vocab_size"))
+    if not architectures or not any(
+        suffix in item for item in architectures for suffix in SUPPORTED_ARCH_SUFFIXES
+    ):
+        raise ValueError(
+            "checkpoint must declare a supported causal/conditional-generation LM architecture"
+        )
+
+    nested_text = config.get("text_config")
+    has_root_dims = all(
+        isinstance(config.get(k), int) and config.get(k) > 0
+        for k in ("hidden_size", "num_hidden_layers", "vocab_size")
+    )
+    if has_root_dims:
+        lm_cfg: Mapping[str, Any] = config
+        config_source = "root"
+    elif isinstance(nested_text, Mapping):
+        lm_cfg = nested_text
+        config_source = "text_config"
+    else:
+        lm_cfg = config
+        config_source = "root"
+
+    hidden, layers, vocab = (
+        lm_cfg.get(k) for k in ("hidden_size", "num_hidden_layers", "vocab_size")
+    )
     if not all(isinstance(x, int) and x > 0 for x in (hidden, layers, vocab)):
-        raise ValueError("config must expose positive hidden_size, num_hidden_layers and vocab_size")
-    return {"architectures": list(architectures), "model_type": config.get("model_type", "unknown"),
-            "hidden_size": hidden, "num_hidden_layers": layers, "vocab_size": vocab,
-            "max_position_embeddings": config.get("max_position_embeddings"),
-            "attention_implementation": "upstream", "xeno_custom_attention_enabled": False}
+        raise ValueError(
+            "config must expose positive hidden_size, num_hidden_layers and vocab_size "
+            "(at root or under text_config)"
+        )
+
+    raw_layer_types = lm_cfg.get("layer_types")
+    if isinstance(raw_layer_types, (list, tuple)) and raw_layer_types:
+        counts = Counter(str(item) for item in raw_layer_types)
+        layer_types_summary = {k: counts[k] for k in sorted(counts)}
+    else:
+        layer_types_summary = {}
+
+    return {
+        "architectures": list(architectures),
+        "model_type": config.get("model_type", "unknown"),
+        "config_source": config_source,
+        "hidden_size": hidden,
+        "num_hidden_layers": layers,
+        "vocab_size": vocab,
+        "max_position_embeddings": lm_cfg.get("max_position_embeddings"),
+        "layer_types_summary": layer_types_summary,
+        "is_hybrid_attention": len(layer_types_summary) > 1,
+        "attention_implementation": "upstream",
+        "xeno_custom_attention_enabled": False,
+    }

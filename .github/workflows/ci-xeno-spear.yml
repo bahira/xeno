@@ -107,7 +107,7 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           # pytest & numpy: the Pytest step below is the only thing that runs the
           # 28 python tests, and the runner image does not ship pytest.
-          pip install numpy pytest
+          pip install numpy pytest cryptography
 
       - name: Build shared libraries (libxeno_spear_v3.so, libxeno_xpv4.so, libxeno_vocab_horizon.so)
         run: |

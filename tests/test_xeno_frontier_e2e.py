@@ -1,12 +1,15 @@
-"""End-to-end CPU parity & signed receipt test for XENO-FRONTIER scaffold.
+"""End-to-end CPU parity & signed receipt test for XENO-FRONTIER.
 
-Pure stdlib + numpy (zero PyTorch required). Proves:
+Proves:
   1. configs/xeno_frontier_hybrid.yaml parses into a validated XenoFrontierSpec.
   2. Deterministic BF16 weight block round-trips bit-exact through xeno_py.v7 (memcmp == 0).
   3. Signed SHA-256 receipt verifies cleanly through xeno-audit-cli grounding rules.
+  4. Domain-separated Ed25519 receipt envelopes verify cleanly and reject tamper,
+     payload rehash, wrong pinned key, and contain zero PEM private-key headers.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import sys
@@ -21,6 +24,14 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "xeno_py"))
 
 from xeno_frontier.dataset import validate_jsonl
+from xeno_frontier.receipts import (
+    ReceiptVerificationError,
+    canonical_json_bytes,
+    generate_ed25519_keypair,
+    public_key_fingerprint,
+    sign_receipt,
+    verify_receipt,
+)
 from xeno_frontier.spec import XenoFrontierSpec, from_mapping, inspect_hf_config
 from xeno_py.v7 import compress_bf16_v7, decompress_bf16_v7
 
@@ -32,7 +43,7 @@ def _canonical_sha256(payload: dict) -> str:
 
 
 def _parse_minimal_yaml(path: Path) -> dict:
-    """Minimal indentation-aware parser for configs/xeno_frontier_hybrid.yaml."""
+    """Minimal indentation-aware parser for configs/xeno_frontier_*.yaml."""
     root: dict = {}
     stack: list[tuple[int, dict]] = [(-1, root)]
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -51,6 +62,8 @@ def _parse_minimal_yaml(path: Path) -> dict:
         elif val.startswith("[") and val.endswith("]"):
             items = [x.strip().strip("\"'") for x in val[1:-1].split(",") if x.strip()]
             stack[-1][1][key] = items
+        elif val.lower() == "null":
+            stack[-1][1][key] = None
         elif val.lower() in ("true", "false"):
             stack[-1][1][key] = val.lower() == "true"
         elif val.startswith(("\"", "'")) and val.endswith(("\"", "'")):
@@ -76,17 +89,18 @@ class XenoFrontierE2ETests(unittest.TestCase):
         self.assertIsInstance(spec, XenoFrontierSpec)
         self.assertFalse(spec.xeno_features["custom_attention"])
 
-        inspected = inspect_hf_config({
-            "architectures": ["Qwen2ForCausalLM"],
-            "hidden_size": 1024,
-            "num_hidden_layers": 16,
-            "vocab_size": 32000,
-        })
+        inspected = inspect_hf_config(
+            {
+                "architectures": ["Qwen2ForCausalLM"],
+                "hidden_size": 1024,
+                "num_hidden_layers": 16,
+                "vocab_size": 32000,
+            }
+        )
         self.assertEqual(inspected["num_hidden_layers"], 16)
 
         rng = np.random.default_rng(42)
         bf16 = rng.integers(0, 65536, size=32768, dtype=np.uint16)
-        # Cluster exponents like real LLM BF16 weights so v7 compresses cleanly.
         exp_choices = np.array([0x3E, 0x3F, 0x40, 0x3D, 0x41], dtype=np.uint16)
         exps = exp_choices[rng.integers(0, len(exp_choices), size=bf16.size)]
         bf16 = ((bf16 & np.uint16(0x807F)) | (exps << np.uint16(7))).astype(np.uint16)
@@ -129,6 +143,42 @@ class XenoFrontierE2ETests(unittest.TestCase):
                 )
                 self.assertTrue(rep["passed"], f"Receipt grounding failed: {rep}")
                 self.assertEqual(rep["grounded_count"], 3)
+
+    def test_ed25519_receipt_verify_tamper_rehash_wrong_key(self) -> None:
+        import importlib.util
+
+        if importlib.util.find_spec("cryptography") is None:
+            self.skipTest("cryptography not installed")
+        priv_b64, pub_b64 = generate_ed25519_keypair()
+        _, other_pub_b64 = generate_ed25519_keypair()
+        fp = public_key_fingerprint(pub_b64)
+        sample = {"model_id": "HuggingFaceTB/SmolLM2-135M-Instruct", "loss_improved": True}
+
+        env = sign_receipt(sample, private_key_b64=priv_b64)
+        serialized = json.dumps(env)
+        self.assertNotIn("PRIVATE KEY", serialized)
+
+        ver = verify_receipt(env, expected_public_key_b64=pub_b64, expected_fingerprint=fp)
+        self.assertTrue(ver["valid"])
+        self.assertFalse(ver["ephemeral_key"])
+
+        # 1. Tampered payload -> payload_sha256 mismatch
+        tampered = copy.deepcopy(env)
+        tampered["payload"]["loss_improved"] = False
+        with self.assertRaises(ReceiptVerificationError):
+            verify_receipt(tampered)
+
+        # 2. Tampered payload + recomputed hash -> invalid Ed25519 signature
+        rehashed = copy.deepcopy(tampered)
+        rehashed["payload_sha256"] = hashlib.sha256(
+            canonical_json_bytes(rehashed["payload"])
+        ).hexdigest()
+        with self.assertRaises(ReceiptVerificationError):
+            verify_receipt(rehashed)
+
+        # 3. Wrong pinned key -> rejected
+        with self.assertRaises(ReceiptVerificationError):
+            verify_receipt(env, expected_public_key_b64=other_pub_b64)
 
 
 if __name__ == "__main__":

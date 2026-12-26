@@ -1,10 +1,14 @@
+# Verified metadata (HF Hub API, gated=false, license=apache-2.0):
+#   model_type: qwen3_5_moe, architecture: Qwen3_5MoeForConditionalGeneration
+#   text_config: 40 layers (30 linear_attention + 10 full_attention), hidden=2048, vocab=248320, max_pos=262144
+#   Not a Tesla T4 training target; use configs/xeno_frontier_smol135m.yaml or xeno_frontier_qwen25_05b.yaml for smoke/pilot runs.
 name: XENO-FRONTIER
-objective: general
+objective: general-v0.2
 backbone:
   model_id: Qwen/Qwen3.5-35B-A3B-Base
-  revision: null
+  revision: 0f0813072d2358973511097385626f21fcb6d422
   trust_remote_code: false
-  expected_architectures: [ForCausalLM]
+  expected_architectures: [ForCausalLM, ForConditionalGeneration]
 adapter:
   method: lora
   rank: 16
@@ -19,6 +23,11 @@ training:
   learning_rate: 0.00002
   warmup_ratio: 0.03
   max_steps: 1000
+  eval_steps: 50
+  val_ratio: 0.1
+  logging_steps: 10
+  save_steps: 100
+  assistant_only_loss: true
   seed: 42
   bf16: true
   gradient_checkpointing: true
