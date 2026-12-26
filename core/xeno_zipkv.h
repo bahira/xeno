@@ -314,24 +314,22 @@ static inline int xeno_splitzip_bf16_decode(
         _mm256_storeu_si256((__m256i *)(out + i + 16u), out1);
     }
 #endif
-    size_t pairs = n >> 1;
-    for (size_t j = i >> 1; j < pairs; ++j) {
-        uint8_t byte = codes[j];
+    for (; i + 2u <= n; i += 2u) {
+        uint8_t byte = codes[i >> 1];
         uint8_t c0 = (uint8_t)(byte & 0x0Fu);
         uint8_t c1 = (uint8_t)(byte >> 4);
-        uint8_t s0 = sm[j * 2u];
-        uint8_t s1 = sm[j * 2u + 1u];
+        uint8_t s0 = sm[i];
+        uint8_t s1 = sm[i + 1u];
         uint16_t e0 = (uint16_t)cb->code_to_exp[c0];
         uint16_t e1 = (uint16_t)cb->code_to_exp[c1];
-        out[j * 2u] = (uint16_t)((((uint16_t)(s0 & 0x80u)) << 8) | (e0 << 7) | (s0 & 0x7Fu));
-        out[j * 2u + 1u] = (uint16_t)((((uint16_t)(s1 & 0x80u)) << 8) | (e1 << 7) | (s1 & 0x7Fu));
+        out[i] = (uint16_t)((((uint16_t)(s0 & 0x80u)) << 8) | (e0 << 7) | (s0 & 0x7Fu));
+        out[i + 1u] = (uint16_t)((((uint16_t)(s1 & 0x80u)) << 8) | (e1 << 7) | (s1 & 0x7Fu));
     }
-    if (n & 1u) {
-        size_t tail = n - 1u;
-        uint8_t c = (uint8_t)(codes[pairs] & 0x0Fu);
-        uint8_t s = sm[tail];
+    if (i < n) {
+        uint8_t c = (uint8_t)(codes[i >> 1] & 0x0Fu);
+        uint8_t s = sm[i];
         uint16_t e = (uint16_t)cb->code_to_exp[c];
-        out[tail] = (uint16_t)((((uint16_t)(s & 0x80u)) << 8) | (e << 7) | (s & 0x7Fu));
+        out[i] = (uint16_t)((((uint16_t)(s & 0x80u)) << 8) | (e << 7) | (s & 0x7Fu));
     }
     for (size_t k = 0u; k < esc_count; ++k) {
         uint32_t idx = esc_pos[k];
