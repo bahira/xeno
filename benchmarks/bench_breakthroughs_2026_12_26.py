@@ -52,8 +52,11 @@ def bench_real_smollm2_kv() -> dict:
     )
 
     model_id = "HuggingFaceTB/SmolLM2-135M-Instruct"
-    tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, local_files_only=True)
+    try:
+        tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, local_files_only=True)
+    except OSError as exc:
+        return {"skipped": f"model not in local HF cache: {exc}"}
     model.eval()
 
     prompt = (

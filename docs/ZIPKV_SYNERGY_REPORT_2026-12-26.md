@@ -1,6 +1,6 @@
 # XENO ZipKV Synergy Report — SplitZip × AdaCode × ZipFusion (2026-12-26)
 
-**Status:** `[measured]` on CPU (Linux x86_64, GCC 13.3, real `SmolLM2-135M-Instruct` BF16 KV activations); CUDA source `[built]` / `gpu_runtime = unverified_no_gpu`.
+**Status:** `[measured]` on CPU (Linux `x86_64`, GCC 13.3) **and** Tesla T4 (`sm_75`, CUDA 13.0) for v1 CUDA kernels ([`docs/data/t4_breakthrough_receipt_2026_12_26.json`](data/t4_breakthrough_receipt_2026_12_26.json), `sha256: bae4e4d084755fd3e3d3f5ce7be378eb8d8891418b36679203fcec81034289f0`); CUDA v2 (`vec8` + Split-K) & `GB10 sm_121` remain `unverified_no_gpu`.
 **Claims Receipt:** [`docs/data/zipkv_synergy_claims.json`](data/zipkv_synergy_claims.json) (`receipt_sha256`: `45cbb8922f7cc65af45f6c68b75c05a5293f5dd88ddd585463fc0703308b1df2`).
 
 ## 1. De-duplication Against Already-Shipped Work on `main@6b5d6ee`
@@ -19,7 +19,7 @@ Before coding, we audited `origin/main` to avoid duplicating existing assets:
 | **ZipFusion Two-Size Slab Pool** (elastic cross-layer borrow) | [`core/xeno_zipkv.h`](../core/xeno_zipkv.h) | arXiv:2610.33719 §4.3 | `external_frag_bytes == 0`, zero migration |
 | **ZipFusion Fused Nibble-12b Decode Attention** | [`core/xeno_zipkv.h`](../core/xeno_zipkv.h) | arXiv:2610.33719 §4.2 | Online softmax, zero full-KV writeback |
 | **Pure-NumPy ctypes bindings** | [`xeno_py/xeno_py/zipkv.py`](../xeno_py/xeno_py/zipkv.py) | — | Zero PyTorch import invariant |
-| **CUDA kernels (prototype)** | [`core/cuda/xeno_zipkv_cuda.cu`](../core/cuda/xeno_zipkv_cuda.cu) | GB10 `zero_copy=0` | **`unverified_no_gpu`** |
+| **CUDA kernels (v1 verified T4 `sm_75`, v2 pending)** | [`core/cuda/xeno_zipkv_cuda.cu`](../core/cuda/xeno_zipkv_cuda.cu) | GB10 `zero_copy=0` | v1 **`verified_t4_sm75`**; v2/`GB10` `unverified_no_gpu` |
 
 ## 3. Raw Measured Results
 
@@ -46,9 +46,9 @@ ALL XENO ZIPKV SYNERGY TESTS PASS
 | ZipSlab KV manager (`180` pages) | `180` compact / `0` full / `0` ext. frag / **`1.25×` capacity gain** | `[measured]` |
 | Fused Nibble-12b attention (`layer 0, head 0`) | `max_abs_err_vs_fp32 = 5e-09` | `[measured]` |
 | `GatedDeltaNet` CPU smoke (`Hk=2, Hv=4, Dk=64, Dv=64`) | `0.7748 ms/step`, finite | `[measured]` |
-| CUDA kernels (`xeno_zipkv_cuda.cu`) | Not compiled/run (CPU-only VM) | **`unverified_no_gpu`** |
+| CUDA kernels v1 on Tesla T4 (`sm_75`, CUDA 13.0) | BF16 `67.90 / 71.28 GB/s`, FP8 E5M2 `83.62 GB/s`, 1-warp attend `4618.30 us` (`err = 1.04e-07`) | **`verified_t4_sm75`** |
 
 ## 4. Honest Gaps Still Open (Hardware-Gated)
-- Compile and benchmark [`core/cuda/xeno_zipkv_cuda.cu`](../core/cuda/xeno_zipkv_cuda.cu) on T4 (`sm_75`), H100, or DGX Spark GB10 (`sm_121`) using `eval_gb10_receipt.py` to measure real HBM GB/s, INT32 ops/byte, and end-to-end decode speedup vs cuBLAS/FlashInfer.
+- Run v2 CUDA kernels (`xeno_splitzip_bf16_decode_vec8_kernel` & FlashDecoding `splitk` multi-CTA attention) on T4 (`notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb`) and verify `GB10 sm_121` using `eval_gb10_receipt.py`.
 - Run `configs/xeno_frontier_qwen25_05b.yaml` on GPU with licensed large-scale SFT corpus and pinned external Ed25519 signing key.
 - End-to-end `LastKV` / `HKV-L4` / `GatedDeltaNet` quality evaluation (PPL/tok/s) on a real hybrid Qwen3.5 checkpoint on GPU.

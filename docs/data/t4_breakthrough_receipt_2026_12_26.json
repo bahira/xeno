@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-26",
+  "git_sha": "ab13c8bfa51cead0086e288171c7c294838765e9",
+  "gpu": "Tesla T4, 580.82.07, 15360 MiB, 7.5",
+  "cuda_zipkv_sm75": {
+    "splitzip_bf16_32mib": {
+      "ratio": 0.754208,
+      "esc": 28237,
+      "memcmp_zero": true,
+      "enc_gbps": 67.898,
+      "dec_gbps": 71.284
+    },
+    "splitzip_fp8_e5m2_16mib": {
+      "esc": 20834,
+      "memcmp_zero": true,
+      "dec_gbps": 83.619
+    },
+    "zipkv_attend_nibble12_4k_d128": {
+      "tokens": 4096,
+      "head_dim": 128,
+      "latency_us": 4618.3,
+      "max_abs_err": 1.043e-07
+    }
+  },
+  "cpu_breakthroughs_colab": {
+    "derived_speedups": {
+      "splitzip_bf16_decode_avx2_vs_scalar_x": 5.03,
+      "splitzip_bf16_encode_avx2_vs_scalar_x": 1.02,
+      "zipkv_full_attend_avx2_vs_scalar_16k_d64_x": 4.94,
+      "bnb_1e3_vs_scalar_zipkv_16k_d64_x": 3.8
+    },
+    "splitzip_bf16_16mib_avx2": {
+      "ratio": 0.754171,
+      "esc": 13994,
+      "memcmp_zero": true,
+      "enc_gbps": 0.749,
+      "dec_gbps": 7.495
+    }
+  },
+  "real_smollm2_kv_t4": {
+    "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "device": "cuda",
+    "tokens": 512,
+    "head_dim": 64,
+    "pages": 32,
+    "raw_bytes": 131072,
+    "splitzip_ratio": 0.751831,
+    "adacode_ratio": 0.751549,
+    "memcmp_zero": true,
+    "box_violations": 0,
+    "full_err": 1.4901161193847656e-08,
+    "bnb_1e4_pruned": 0,
+    "bnb_1e4_err": 2.0489096641540527e-08,
+    "bnb_1e3_pruned": 0,
+    "bnb_1e3_err": 2.0489096641540527e-08
+  }
+}
