@@ -145,6 +145,10 @@ class XenoFrontierE2ETests(unittest.TestCase):
                 self.assertEqual(rep["grounded_count"], 3)
 
     def test_ed25519_receipt_verify_tamper_rehash_wrong_key(self) -> None:
+        import importlib.util
+
+        if importlib.util.find_spec("cryptography") is None:
+            self.skipTest("cryptography not installed")
         priv_b64, pub_b64 = generate_ed25519_keypair()
         _, other_pub_b64 = generate_ed25519_keypair()
         fp = public_key_fingerprint(pub_b64)

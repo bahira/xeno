@@ -58,6 +58,9 @@ jobs:
           # certified activation polynomials (kernel-forge Bernstein bounds) must stay inside their proved bounds
           gcc -O2 -Wall -Wextra -Werror -Icore tests/test_act_certified.c -o /tmp/test_act -lm
           /tmp/test_act
+          # certified interval B&B filter & exact-window learned CDF index (bahira/superspear@5956f33)
+          gcc -O3 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -Icore tests/test_spear_certified.c -o /tmp/test_spear_certified -lm
+          /tmp/test_spear_certified
           # the certified silu inside the bench must stay inside its proved bound too
           gcc -O3 -mavx2 -mfma -Icore benchmarks/bench_silu_kernel.c -o /tmp/bench_silu -lm
           /tmp/bench_silu
@@ -237,6 +240,14 @@ jobs:
           gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Wall -Wextra -Werror -std=c99 xeno_t3.c -o /tmp/xeno_t3_asan
           /tmp/xeno_t3_asan
+      - name: Certified SPEAR primitives under ASAN/UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          gcc -O1 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 -Icore tests/test_spear_certified.c -o /tmp/test_spear_certified_asan -lm
+          /tmp/test_spear_certified_asan
 
   arm64-neon:
     runs-on: ubuntu-24.04-arm
@@ -339,6 +350,7 @@ jobs:
             tests/test_vocab_horizon_quant_cert.py tests/test_vocab_horizon_2stage_cuda_math.py \
             tests/test_xeno_py_xpv4.py \
             tests/test_fitq2.py tests/test_pack_store.py \
+            tests/test_gb10_receipt_gate.py \
             tests/test_xeno_frontier_spec.py tests/test_xeno_frontier_e2e.py \
             tests/test_xeno_frontier_v02.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
