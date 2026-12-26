@@ -14,13 +14,16 @@
  *     decode with offline-calibrated codebook held in constant/shared memory.
  */
 
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
 
 #define XENO_ZKV_ESC_BF16 15u
 #define XENO_ZKV_ESC_FP8  7u
+
+__device__ __forceinline__ float xeno_zkv_bf16_bits_to_f32(uint16_t bits) {
+    return __uint_as_float(((uint32_t)bits) << 16);
+}
 
 /* Offline-calibrated SplitZip BF16 codebook (top-15 exponents -> 0..14, 15=escape). */
 struct XenoZipKvCudaBf16Codebook {
@@ -182,7 +185,7 @@ extern "C" __global__ void xeno_zipkv_attend_nibble12_kernel(
             uint8_t c = (idx & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
             uint8_t s = d_k_sm[idx];
             uint16_t bits = (uint16_t)((((uint16_t)(s & 0x80u)) << 8) | ((uint16_t)d_k_c2e[c] << 7) | (s & 0x7Fu));
-            float k_val = __bfloat162float(__ushort_as_bfloat16(bits));
+            float k_val = xeno_zkv_bf16_bits_to_f32(bits);
             partial += d_q[d] * k_val;
         }
         #pragma unroll
@@ -201,7 +204,7 @@ extern "C" __global__ void xeno_zipkv_attend_nibble12_kernel(
             uint8_t c = (idx & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
             uint8_t s = d_v_sm[idx];
             uint16_t bits = (uint16_t)((((uint16_t)(s & 0x80u)) << 8) | ((uint16_t)d_v_c2e[c] << 7) | (s & 0x7Fu));
-            float v_val = __bfloat162float(__ushort_as_bfloat16(bits));
+            float v_val = xeno_zkv_bf16_bits_to_f32(bits);
             smem_out[d] = smem_out[d] * alpha + v_val * beta;
         }
         m_run = m_new;
