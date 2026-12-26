@@ -132,11 +132,18 @@ case "${CMD}" in
       "${BUILD_DIR}/bench_fitq2_cuda" --info
       "${BUILD_DIR}/bench_fitq2_cuda" --self-test
     fi
-    ARGS=(--build-dir "${BUILD_DIR}" --synthetic-roundtrip --out "${RESULTS_DIR}/gb10_verify.json")
+    ARGS=(
+      --build-dir "${BUILD_DIR}"
+      --synthetic-roundtrip
+      --headroom-mib "${HEADROOM_MIB:-128}"
+      --max-vram-mib "${MAX_VRAM_MIB:-0}"
+      --out "${RESULTS_DIR}/gb10_verify.json"
+    )
     if [ -d "${VEC_DIR}/e2e_256x512" ]; then
       ARGS+=(--vectors-v2 "${VEC_DIR}")
     fi
     PYTHONPATH="${REPO_ROOT}/xeno_py" "${PY}" "${SCRIPT_DIR}/verify_gb10.py" "${ARGS[@]}"
+    "${PY}" "${SCRIPT_DIR}/eval_gb10_receipt.py" "${RESULTS_DIR}/gb10_verify.json"
     ;;
 
   bench)
