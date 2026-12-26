@@ -702,8 +702,8 @@ static inline int xeno_hkv_cmp_u64_asc(const void *a, const void *b) {
 }
 
 typedef struct XenoHkvTopItem {
-    float    score;
     uint64_t global_idx;
+    float    score;
     int32_t  pos;
 } XenoHkvTopItem;
 

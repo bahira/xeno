@@ -154,6 +154,48 @@ static inline double xeno_lastkv_dot_f32(const float *a, const float *b, uint32_
     return acc;
 }
 
+static inline void xeno_lastkv_scale_add_f32_to_f64(
+    double      *acc,
+    double       corr,
+    const float *v,
+    uint32_t     d_h
+) {
+    const size_t n = (size_t)d_h;
+    size_t j = 0u;
+#if XENO_LASTKV_USE_AVX2
+    const __m256d vc = _mm256_set1_pd(corr);
+    for (; j + 4u <= n; j += 4u) {
+        __m256d a = _mm256_loadu_pd(acc + j);
+        __m256d vv = _mm256_cvtps_pd(_mm_loadu_ps(v + j));
+        _mm256_storeu_pd(acc + j, _mm256_add_pd(_mm256_mul_pd(a, vc), vv));
+    }
+#endif
+    for (; j < n; ++j) {
+        acc[j] = acc[j] * corr + (double)v[j];
+    }
+}
+
+static inline void xeno_lastkv_axpy_f32_to_f64(
+    double      *acc,
+    double       w,
+    const float *v,
+    uint32_t     d_h
+) {
+    const size_t n = (size_t)d_h;
+    size_t j = 0u;
+#if XENO_LASTKV_USE_AVX2
+    const __m256d vw = _mm256_set1_pd(w);
+    for (; j + 4u <= n; j += 4u) {
+        __m256d a = _mm256_loadu_pd(acc + j);
+        __m256d vv = _mm256_cvtps_pd(_mm_loadu_ps(v + j));
+        _mm256_storeu_pd(acc + j, _mm256_add_pd(a, _mm256_mul_pd(vw, vv)));
+    }
+#endif
+    for (; j < n; ++j) {
+        acc[j] += w * (double)v[j];
+    }
+}
+
 static inline int xeno_lastkv_attend_shared_v_f32(
     const float *q,            /* [t_q * d_h] */
     uint32_t     t_q,
@@ -190,24 +232,18 @@ static inline int xeno_lastkv_attend_shared_v_f32(
         double m_old = -DBL_MAX;
         double l_old = 0.0;
         if (n_old > 0u) {
-            for (uint32_t j = 0u; j < d_h; ++j) num_old[j] = 0.0;
+            memset(num_old, 0, (size_t)d_h * sizeof(double));
             for (uint32_t t = 0u; t < n_old; ++t) {
                 double sc = xeno_lastkv_dot_f32(qr, old_k + (size_t)t * d_h, d_h) * s_d;
                 if (sc > m_old) {
                     double corr = (l_old > 0.0) ? exp(m_old - sc) : 0.0;
                     l_old = l_old * corr + 1.0;
-                    const float *vt = old_v + (size_t)t * d_h;
-                    for (uint32_t j = 0u; j < d_h; ++j) {
-                        num_old[j] = num_old[j] * corr + (double)vt[j];
-                    }
+                    xeno_lastkv_scale_add_f32_to_f64(num_old, corr, old_v + (size_t)t * d_h, d_h);
                     m_old = sc;
                 } else {
                     double w = exp(sc - m_old);
                     l_old += w;
-                    const float *vt = old_v + (size_t)t * d_h;
-                    for (uint32_t j = 0u; j < d_h; ++j) {
-                        num_old[j] += w * (double)vt[j];
-                    }
+                    xeno_lastkv_axpy_f32_to_f64(num_old, w, old_v + (size_t)t * d_h, d_h);
                 }
             }
         }
@@ -215,25 +251,19 @@ static inline int xeno_lastkv_attend_shared_v_f32(
         /* Segments 2 + 3: prev (blended) + curr (bottom-right causal) */
         double m_loc = -DBL_MAX;
         double l_loc = 0.0;
-        for (uint32_t j = 0u; j < d_h; ++j) num_loc[j] = 0.0;
+        memset(num_loc, 0, (size_t)d_h * sizeof(double));
 
         for (uint32_t t = 0u; t < n_prev; ++t) {
             double sc = xeno_lastkv_dot_f32(qr, prev_k + (size_t)t * d_h, d_h) * s_d;
             if (sc > m_loc) {
                 double corr = (l_loc > 0.0) ? exp(m_loc - sc) : 0.0;
                 l_loc = l_loc * corr + 1.0;
-                const float *vt = prev_v + (size_t)t * d_h;
-                for (uint32_t j = 0u; j < d_h; ++j) {
-                    num_loc[j] = num_loc[j] * corr + (double)vt[j];
-                }
+                xeno_lastkv_scale_add_f32_to_f64(num_loc, corr, prev_v + (size_t)t * d_h, d_h);
                 m_loc = sc;
             } else {
                 double w = exp(sc - m_loc);
                 l_loc += w;
-                const float *vt = prev_v + (size_t)t * d_h;
-                for (uint32_t j = 0u; j < d_h; ++j) {
-                    num_loc[j] += w * (double)vt[j];
-                }
+                xeno_lastkv_axpy_f32_to_f64(num_loc, w, prev_v + (size_t)t * d_h, d_h);
             }
         }
 
@@ -243,18 +273,12 @@ static inline int xeno_lastkv_attend_shared_v_f32(
             if (sc > m_loc) {
                 double corr = (l_loc > 0.0) ? exp(m_loc - sc) : 0.0;
                 l_loc = l_loc * corr + 1.0;
-                const float *vt = curr_v + (size_t)t * d_h;
-                for (uint32_t j = 0u; j < d_h; ++j) {
-                    num_loc[j] = num_loc[j] * corr + (double)vt[j];
-                }
+                xeno_lastkv_scale_add_f32_to_f64(num_loc, corr, curr_v + (size_t)t * d_h, d_h);
                 m_loc = sc;
             } else {
                 double w = exp(sc - m_loc);
                 l_loc += w;
-                const float *vt = curr_v + (size_t)t * d_h;
-                for (uint32_t j = 0u; j < d_h; ++j) {
-                    num_loc[j] += w * (double)vt[j];
-                }
+                xeno_lastkv_axpy_f32_to_f64(num_loc, w, curr_v + (size_t)t * d_h, d_h);
             }
         }
 

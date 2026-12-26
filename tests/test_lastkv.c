@@ -247,18 +247,24 @@ static void run_bench(void) {
     for (size_t i = 0; i < (size_t)n_curr * D; ++i) { curr_k[i] = curr_v[i] = rng_f32(-1.0f, 1.0f); }
     for (uint32_t j = 0; j < D; ++j) q[j] = rng_f32(-1.0f, 1.0f);
 
+    volatile float sink = 0.0f;
     double t0 = now_us();
     for (uint32_t i = 0; i < iters; ++i) {
+        sk[0] = (float)(i & 7u) * 0.01f;
         xeno_lastkv_fused_blend_f32(sk, sv, lk, lv, 0.5f, 1.1f, 0.2f, n_prev, D, okb, ovb);
+        sink += okb[i % n_prev] + ovb[i % n_prev];
     }
     double blend_us = (now_us() - t0) / (double)iters;
 
     float scale = (float)(1.0 / sqrt((double)D));
     t0 = now_us();
     for (uint32_t i = 0; i < iters; ++i) {
+        q[0] = (float)(i & 7u) * 0.01f;
         xeno_lastkv_attend_shared_v_f32(q, 1u, D, scale, old_k, old_v, n_old, 0.2f, okb, ovb, n_prev, curr_k, curr_v, n_curr, out);
+        sink += out[i % D];
     }
     double sv_us = (now_us() - t0) / (double)iters;
+    (void)sink;
 
     double max_err = check_shared_v_case("bench_verify", 1u, D, 256u, 64u, 16u, 0.2f);
     printf("BENCH_LASTKV_C99 simd=%s blend_us=%.2f shared_v_us=%.2f max_err=%.2e\n",

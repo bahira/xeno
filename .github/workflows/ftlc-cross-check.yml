@@ -1,0 +1,74 @@
+name: FTLC Cross-Check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'core/xeno_hkv_l4.h'
+      - 'core/xeno_lastkv.h'
+      - 'core/xeno_ds41_jewels.h'
+      - 'core/xeno_loop_engine.h'
+      - 'tests/test_hkv_l4.c'
+      - 'tests/test_lastkv.c'
+      - 'tests/test_ds41_jewels.c'
+      - 'tests/test_loop_engine.c'
+      - '.github/workflows/ftlc-cross-check.yml'
+  pull_request:
+    paths:
+      - 'core/xeno_hkv_l4.h'
+      - 'core/xeno_lastkv.h'
+      - 'core/xeno_ds41_jewels.h'
+      - 'core/xeno_loop_engine.h'
+      - 'tests/test_hkv_l4.c'
+      - 'tests/test_lastkv.c'
+      - 'tests/test_ds41_jewels.c'
+      - 'tests/test_loop_engine.c'
+      - '.github/workflows/ftlc-cross-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ftlc-c99-headers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download & verify FTLC 0.4.23 (x64-linux)
+        run: |
+          mkdir -p /tmp/ftlc
+          curl -fsSL -o /tmp/ftlc/ftlc-x64-linux \
+            https://github.com/rysana-os/ftlc/releases/download/0.4.23/ftlc-x64-linux
+          echo "d96ce0133e300e34057f94f55175a9a70082a6b1c10c94e02341930501706ed0  /tmp/ftlc/ftlc-x64-linux" | sha256sum -c -
+          chmod +x /tmp/ftlc/ftlc-x64-linux
+          /tmp/ftlc/ftlc-x64-linux --version
+
+      - name: Compile & run header-only C99 suites under FTLC (-O3 -Werror)
+        run: |
+          echo "### FTLC 0.4.23 Cross-Check" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Test | Compile (ms) | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| :--- | ---: | :--- |" >> "$GITHUB_STEP_SUMMARY"
+          for t in test_lastkv test_hkv_l4 test_ds41_jewels test_loop_engine; do
+            t0=$(date +%s%3N)
+            /tmp/ftlc/ftlc-x64-linux -O3 -std=c99 -DNDEBUG -Wall -Wextra -Werror \
+              -Icore "tests/${t}.c" -o "/tmp/ftlc/${t}" -lm
+            t1=$(date +%s%3N)
+            "/tmp/ftlc/${t}"
+            echo "| \`${t}\` | $((t1 - t0)) ms | PASS |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Emit FTLC --facts telemetry for test_lastkv
+        run: |
+          /tmp/ftlc/ftlc-x64-linux --facts=/tmp/ftlc/facts_lastkv.json \
+            -O3 -std=c99 -DNDEBUG -Icore tests/test_lastkv.c -o /tmp/ftlc/test_lastkv_facts -lm
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          data = json.load(open("/tmp/ftlc/facts_lastkv.json"))
+          print("\n#### FTLC `--facts` (`core/xeno_lastkv.h`)")
+          for f in data.get("functions", []):
+              if not f.get("runtime") and "lastkv" in f.get("name", ""):
+                  loops = f.get("loops", [])
+                  vec = sum(1 for lp in loops if lp.get("vectorized"))
+                  print(f"- `{f['name']}`: {f.get('code_bytes')} B, {len(f.get('inlined', []))} inlined, {vec}/{len(loops)} loops vectorized")
+          PY
