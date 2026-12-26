@@ -100,3 +100,6 @@ tools/kernels/*.dylib
 # DGX Spark FITQ 2.0 recipe generated outputs
 recipes/fitq2-dgx-spark/build/
 recipes/fitq2-dgx-spark/results/
+
+# XENO-FRONTIER training run artifacts
+runs/

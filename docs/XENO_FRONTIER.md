@@ -1,61 +1,63 @@
 # XENO-FRONTIER — Hybrid General Model Roadmap
 
-**Status:** implementation scaffold; no frontier model has been trained.
+**Status:** v0.2 pipeline implemented and smoke-verified on CPU (`SmolLM2-135M-Instruct`); no frontier model has been trained.
 
 ## Strategy
 - Hybrid origin: begin from an upstream open-weight causal LM; investigate XENO-native architecture separately.
-- General-purpose multilingual objective.
+- General-purpose bilingual/multilingual objective (`general`, `general-v0.2`).
 - Frontier ambition is a target to measure, not a capability claim.
 - Keep upstream weights/runtime as the reference until every XENO substitution passes parity and quality gates.
 
-## Architecture
-```text
-Licensed data + tokenizer audit
-          |
-Open-weight causal LM (immutable baseline)
-          |
-      LoRA / SFT
-          |
-  +-------+------------------+
-  |                          |
-XENO integrity hooks     XENO runtime
-codec / receipts         XVM / SPEAR / CUDA
-  |                          |
-  +------------+-------------+
-               |
- multilingual / reasoning / code / robustness evaluation
-```
+## Verified Backbones (HF Hub API, `gated=false`, `has_chat_template=true`)
+| Model | Pinned Revision | Architecture | Key Dimensions | License |
+|---|---|---|---|---|
+| `Qwen/Qwen3.5-35B-A3B-Base` | `0f0813072d2358973511097385626f21fcb6d422` | `Qwen3_5MoeForConditionalGeneration` (`config_source: text_config`) | 40 layers (`30 linear_attention` + `10 full_attention`), hidden `2048`, vocab `248320`, max_pos `262144` | `apache-2.0` |
+| `Qwen/Qwen2.5-0.5B-Instruct` | `7ae557604adf67be50417f59c2c2f167def9a775` | `Qwen2ForCausalLM` (`config_source: root`) | 24 layers, hidden `896`, vocab `151936`, max_pos `32768` | `apache-2.0` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `12fd25f77366fa6b3b4b768ec3050bf629380bac` | `LlamaForCausalLM` (`config_source: root`) | 30 layers, hidden `576`, vocab `49152`, max_pos `8192` | `apache-2.0` |
 
-## Backbone gate
-Initial candidate: `Qwen/Qwen3.5-35B-A3B-Base`. Its exact repository, immutable revision, license, Transformers compatibility and target-module names must be verified before use. Do not enable `trust_remote_code` implicitly. A 35B-A3B model is not a Tesla T4 training target; use a smaller compatible checkpoint for smoke tests.
+Do not enable `trust_remote_code` implicitly. `Qwen3.5-35B-A3B-Base` is not a Tesla T4 training target; use `configs/xeno_frontier_smol135m.yaml` (CPU/T4 smoke) or `configs/xeno_frontier_qwen25_05b.yaml` (T4 pilot).
 
-## Integration gates
+## Modules (`xeno_frontier/` v0.2.0)
+- `xeno_frontier/spec.py`: validated model/training contract (`general`, `general-v0.2`, nested `text_config`, `ForConditionalGeneration`, hybrid `layer_types_summary`).
+- `xeno_frontier/inspect_checkpoint.py`: stdlib `urllib` HF Hub inspector (resolves SHA, license, gated, chat template without downloading weights; `--local` uses `AutoConfig`).
+- `xeno_frontier/dataset.py`: legacy `text` validator + v0.2 `messages` schema validation, SHA-256 deduplication, deterministic split, zero-overlap gate, assistant-only `-100` masking, and `PadSFTCollator`.
+- `xeno_frontier/eval_suite.py`: deterministic grading (`exact_answer`, `must_contain_all`, `json_fields`), token-weighted perplexity, greedy task accuracy, and before/after delta comparison.
+- `xeno_frontier/receipts.py`: domain-separated Ed25519 receipt envelopes (`xeno-frontier-receipt/v1`, raw 32-byte base64 keys, zero PEM headers) with tamper/key-pin verification.
+- `xeno_frontier/train_lora.py`: CPU/CUDA LoRA runner (`transformers` v4/v5 compat), zero-overlap gate, before/after eval, packed XENO v7 lossless BF16 adapter roundtrip (`XV7A-v2-packed`), and Ed25519 receipt output.
+
+## Starter & Held-Out Datasets (MIT, original bilingual FR/EN)
+- `xeno_frontier/data/sft_starter_v02.jsonl`: 48 rows (16 `reasoning`, 16 `coding`, 16 `language`), SHA-256 `3a4f9769de1026c809eaa27809e94477728013d4f4b5fdaadde89676ea12ec45`.
+- `xeno_frontier/data/eval_bench_v02.jsonl`: 15 strictly disjoint held-out rows (5/domain) with deterministic `eval` specs, SHA-256 `0678f296304a17f844068ffe12ff23f901229423eec06025f0d617b561178037`.
+
+Dataset validation does not establish broad capability, decontamination against external benchmarks, or production readiness.
+
+## Smoke Run Verification (`SmolLM2-135M-Instruct`, CPU `float32`, 24 steps)
+Observed from `configs/xeno_frontier_smol135m.yaml` on `main@b39bf75` (`wall_time_s=112.256`, `train_runtime_s=42.96`, trainable `921,600 / 135,436,608` = `0.6805%`):
+
+| Metric | Before | After | Delta |
+|---|---:|---:|---:|
+| `eval_loss` (84 assistant tokens, 15 items) | `2.890988` | `2.286306` | `-0.604682` (`loss_improved: true`) |
+| `perplexity` | `18.011088` | `9.838527` | `-8.172561` |
+| `task_accuracy` (greedy, 15 items) | `0.466667` (`7/15`) | `0.533333` (`8/15`) | `+0.066666` (`coding 5/5`, `language 2/5`, `reasoning 0/5 -> 1/5`) |
+| Trainer `eval_loss` (steps 8 / 16 / 24) | — | `1.769` → `1.723` → `1.706` | — |
+| XENO v7 BF16 adapter (`XV7A-v2-packed`, 240 tensors) | `1,843,200` B raw | `1,312,780` B (`1,343,416` B file) | `ratio=0.712229`, `v7_bit_exact: true` |
+| Ed25519 receipt | — | `valid: true` (`ephemeral_key: true`) | `sha256: 39454d20…ae064cc` |
+
+Ephemeral Ed25519 keys guarantee envelope integrity/non-malleability; long-term provenance requires pinning an external signing key via `--signing-key-env`.
+
+## Integration Gates
 | Component | Role | Required gate |
 |---|---|---|
-| XENO lossless codec | checkpoint archive | bit-exact round trip + independent hash |
+| XENO lossless codec | checkpoint/adapter archive | bit-exact round trip + independent hash |
 | CRC32C / Freivalds / Lazarus | integrity | fault injection; no silent corruption |
 | XVM | execution | output parity + memory/latency benchmark |
 | SPEAR kernels | tensor acceleration | numerical parity + end-to-end speedup |
 | custom attention / quantization | later optimization | predeclared quality tolerance on broad evaluations |
 
-Lossless BF16 storage is not lossy quantization. Report effective bits, exceptions, error distribution and task-level quality separately.
+Lossless BF16 storage is not lossy quantization. Report effective bits, exceptions, error distribution, and task-level quality separately.
 
-## Training progression
-1. Pin and audit a compatible base checkpoint and tokenizer.
-2. Establish baseline generation and perplexity on licensed, fixed evaluation data.
-3. Add LoRA/SFT with deduplication, source/license metadata and contamination checks.
-4. Add preference optimization only after a stable SFT baseline.
-5. Consider XENO-native student distillation only after teacher quality and data rights are established.
-6. Scale pretraining only with a documented multi-GPU compute and recovery plan.
-
-## Reproducibility
-Record model/revision/hash, tokenizer revision, dataset SHA-256, code commit, seed, device, precision, tokens, wall time, peak VRAM and evaluation versions. Minimum suite: multilingual knowledge, math/reasoning, code, instruction following, long context, tool-use reliability, calibration, robustness and contamination checks. Synthetic microbenchmarks do not establish frontier language capability.
-
-## Included foundation
-- `xeno_frontier/spec.py`: dependency-light validated model/training contract.
-- `xeno_frontier/inspect_checkpoint.py`: inspect HF config without loading weights.
-- `xeno_frontier/dataset.py`: strict JSONL validation and SHA-256.
-- `configs/xeno_frontier_hybrid.yaml`: initial experiment config.
-- `tests/test_xeno_frontier_spec.py`: unit tests.
-
-Dataset validation does not establish ownership, licensing, decontamination or quality. These remain mandatory gates.
+## Next Milestones
+1. Scale licensed multilingual SFT corpus and broaden held-out evaluation suite.
+2. Run `configs/xeno_frontier_qwen25_05b.yaml` on T4/A100 with pinned external Ed25519 signing key.
+3. Add preference optimization only after a stable, evaluated SFT baseline.
+4. Evaluate `Qwen/Qwen3.5-35B-A3B-Base` on multi-GPU hardware only with documented compute/recovery plan.

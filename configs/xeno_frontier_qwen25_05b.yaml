@@ -1,0 +1,34 @@
+name: XENO-FRONTIER-QWEN25-05B
+objective: general-v0.2
+backbone:
+  model_id: Qwen/Qwen2.5-0.5B-Instruct
+  revision: 7ae557604adf67be50417f59c2c2f167def9a775
+  trust_remote_code: false
+  expected_architectures: [ForCausalLM]
+adapter:
+  method: lora
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, o_proj]
+training:
+  output_dir: runs/xeno-frontier-qwen25-05b
+  sequence_length: 1024
+  micro_batch_size: 1
+  gradient_accumulation_steps: 16
+  learning_rate: 0.00005
+  warmup_ratio: 0.05
+  max_steps: 200
+  eval_steps: 25
+  val_ratio: 0.1
+  logging_steps: 10
+  save_steps: 100
+  assistant_only_loss: true
+  seed: 42
+  bf16: true
+  gradient_checkpointing: true
+xeno_features:
+  lossless_weight_archive: true
+  integrity_receipts: true
+  custom_cuda_kernels: false
+  custom_attention: false
