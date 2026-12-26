@@ -1,0 +1,332 @@
+/*
+ * core/xeno_lastkv.h — Clean-room LastKV Primitives & Zero-Copy shared_v Merge
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Clean-room C99 implementation inspired by Zefan-Cai/LastKV (MIT):
+ *   1. Post-RoPE Q/K RMSNorm (`xeno_lastkv_rmsnorm_f32`).
+ *   2. Fused alpha-blend + per-head deep K/V scaling (`xeno_lastkv_fused_blend_f32`):
+ *        a = sigmoid(alpha_logit)
+ *        out_k = a * (k_scale * src_k) + (1 - a) * loc_k
+ *        out_v = a * (v_scale * src_v) + (1 - a) * loc_v
+ *   3. Zero-copy `shared_v` online-softmax attention merge (`xeno_lastkv_attend_shared_v_f32`):
+ *      Attends directly over raw unscaled final-layer `old_k/old_v`, multiplies ONLY the
+ *      unnormalized `old` numerator by `deep_v_scale`, and merges with `[prev, curr]`
+ *      using exact log-sum-exp online softmax + bottom-right causal masking on `curr`.
+ *   4. Exact memory accounting (`xeno_lastkv_memory_stats`) including `LastKV x HKV-L4`
+ *      cold-archive savings (`cold_l4_savings_x == n_layers`).
+ *
+ * Pure C99 (-Wall -Wextra -Werror -std=c99 -DNDEBUG -ffp-contract=off safe),
+ * portable Win32 / Linux / macOS, AVX2 + scalar fallback, zero external deps.
+ */
+
+#ifndef XENO_LASTKV_H
+#define XENO_LASTKV_H
+
+#include <float.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
+#include <immintrin.h>
+#define XENO_LASTKV_USE_AVX2 1
+#else
+#define XENO_LASTKV_USE_AVX2 0
+#endif
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. Post-RoPE Q/K RMSNorm
+ * ========================================================================== */
+
+static inline void xeno_lastkv_rmsnorm_f32(
+    const float *x,
+    const float *weight, /* NULL => unit weight */
+    uint32_t     d,
+    float        eps,
+    float       *out
+) {
+    if (!x || !out || d == 0u) return;
+    double ss = 0.0;
+    uint32_t i = 0u;
+    for (; i < d; ++i) {
+        double v = (double)x[i];
+        ss += v * v;
+    }
+    double inv_rms = 1.0 / sqrt(ss / (double)d + (double)eps);
+    for (i = 0u; i < d; ++i) {
+        double w = weight ? (double)weight[i] : 1.0;
+        out[i] = (float)((double)x[i] * inv_rms * w);
+    }
+}
+
+/* ============================================================================
+ * 2. Fused Previous-Chunk Alpha-Blend + Per-Head Deep K/V Scaling
+ *    out_k = a * (k_scale * src_k) + (1 - a) * loc_k
+ *    out_v = a * (v_scale * src_v) + (1 - a) * loc_v
+ * ========================================================================== */
+
+static inline void xeno_lastkv_fused_blend_f32(
+    const float *src_k,
+    const float *src_v,
+    const float *loc_k,
+    const float *loc_v,
+    float        alpha_logit,
+    float        k_scale,
+    float        v_scale,
+    uint32_t     n_tokens,
+    uint32_t     d_h,
+    float       *out_k,
+    float       *out_v
+) {
+    if (!src_k || !src_v || !loc_k || !loc_v || !out_k || !out_v) return;
+    const size_t n = (size_t)n_tokens * (size_t)d_h;
+    if (n == 0u) return;
+
+    double ad = 1.0 / (1.0 + exp(-(double)alpha_logit));
+    float a = (float)ad;
+    float oma = (float)(1.0 - ad);
+    float aks = (float)(ad * (double)k_scale);
+    float avs = (float)(ad * (double)v_scale);
+    (void)a;
+
+    size_t i = 0u;
+#if XENO_LASTKV_USE_AVX2
+    const __m256 v_oma = _mm256_set1_ps(oma);
+    const __m256 v_aks = _mm256_set1_ps(aks);
+    const __m256 v_avs = _mm256_set1_ps(avs);
+    for (; i + 8u <= n; i += 8u) {
+        __m256 sk = _mm256_loadu_ps(src_k + i);
+        __m256 lk = _mm256_loadu_ps(loc_k + i);
+        __m256 sv = _mm256_loadu_ps(src_v + i);
+        __m256 lv = _mm256_loadu_ps(loc_v + i);
+        __m256 ok = _mm256_add_ps(_mm256_mul_ps(v_aks, sk), _mm256_mul_ps(v_oma, lk));
+        __m256 ov = _mm256_add_ps(_mm256_mul_ps(v_avs, sv), _mm256_mul_ps(v_oma, lv));
+        _mm256_storeu_ps(out_k + i, ok);
+        _mm256_storeu_ps(out_v + i, ov);
+    }
+#endif
+    for (; i < n; ++i) {
+        out_k[i] = aks * src_k[i] + oma * loc_k[i];
+        out_v[i] = avs * src_v[i] + oma * loc_v[i];
+    }
+}
+
+/* ============================================================================
+ * 3. Zero-Copy shared_v Online-Softmax Merge (Exact Bottom-Right Causal)
+ *
+ * Computes softmax(q . [old_k, prev_k, curr_k] * attn_scale) @
+ *          [deep_v_scale * old_v, prev_v, curr_v]
+ * WITHOUT materializing a scaled copy of old_v.
+ * Bottom-right causal mask on curr: query r in [0, t_q) attends to all
+ * old/prev tokens plus curr tokens c <= (n_curr - t_q) + r.
+ * ========================================================================== */
+
+static inline double xeno_lastkv_dot_f32(const float *a, const float *b, uint32_t d) {
+    double acc = 0.0;
+    uint32_t i = 0u;
+#if XENO_LASTKV_USE_AVX2
+    __m256d acc_d = _mm256_setzero_pd();
+    for (; i + 8u <= d; i += 8u) {
+        __m256 av = _mm256_loadu_ps(a + i);
+        __m256 bv = _mm256_loadu_ps(b + i);
+        __m256d a_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(av));
+        __m256d a_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(av, 1));
+        __m256d b_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(bv));
+        __m256d b_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(bv, 1));
+        acc_d = _mm256_add_pd(acc_d, _mm256_mul_pd(a_lo, b_lo));
+        acc_d = _mm256_add_pd(acc_d, _mm256_mul_pd(a_hi, b_hi));
+    }
+    {
+        double tmp[4];
+        _mm256_storeu_pd(tmp, acc_d);
+        acc = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    }
+#endif
+    for (; i < d; ++i) {
+        acc += (double)a[i] * (double)b[i];
+    }
+    return acc;
+}
+
+static inline int xeno_lastkv_attend_shared_v_f32(
+    const float *q,            /* [t_q * d_h] */
+    uint32_t     t_q,
+    uint32_t     d_h,
+    float        attn_scale,
+    const float *old_k,        /* [n_old * d_h] or NULL if n_old == 0 */
+    const float *old_v,        /* [n_old * d_h] raw final-layer V */
+    uint32_t     n_old,
+    float        deep_v_scale, /* scalar per-(layer, kv_head) scale applied post-sum */
+    const float *prev_k,       /* [n_prev * d_h] or NULL if n_prev == 0 */
+    const float *prev_v,       /* [n_prev * d_h] */
+    uint32_t     n_prev,
+    const float *curr_k,       /* [n_curr * d_h] */
+    const float *curr_v,       /* [n_curr * d_h] */
+    uint32_t     n_curr,
+    float       *out           /* [t_q * d_h] */
+) {
+    if (!q || !out || d_h == 0u || t_q == 0u || d_h > 4096u) return -1;
+    if (n_curr < t_q) return -1;
+    if (n_old > 0u && (!old_k || !old_v)) return -1;
+    if (n_prev > 0u && (!prev_k || !prev_v)) return -1;
+    if (n_curr > 0u && (!curr_k || !curr_v)) return -1;
+
+    double num_old[4096];
+    double num_loc[4096];
+    const double s_d = (double)attn_scale;
+    const double dvs = (double)deep_v_scale;
+    const uint32_t curr_offset = n_curr - t_q;
+
+    for (uint32_t r = 0u; r < t_q; ++r) {
+        const float *qr = q + (size_t)r * d_h;
+
+        /* Segment 1: old (raw shared final-layer K/V, scale folded after reduction) */
+        double m_old = -DBL_MAX;
+        double l_old = 0.0;
+        if (n_old > 0u) {
+            for (uint32_t j = 0u; j < d_h; ++j) num_old[j] = 0.0;
+            for (uint32_t t = 0u; t < n_old; ++t) {
+                double sc = xeno_lastkv_dot_f32(qr, old_k + (size_t)t * d_h, d_h) * s_d;
+                if (sc > m_old) {
+                    double corr = (l_old > 0.0) ? exp(m_old - sc) : 0.0;
+                    l_old = l_old * corr + 1.0;
+                    const float *vt = old_v + (size_t)t * d_h;
+                    for (uint32_t j = 0u; j < d_h; ++j) {
+                        num_old[j] = num_old[j] * corr + (double)vt[j];
+                    }
+                    m_old = sc;
+                } else {
+                    double w = exp(sc - m_old);
+                    l_old += w;
+                    const float *vt = old_v + (size_t)t * d_h;
+                    for (uint32_t j = 0u; j < d_h; ++j) {
+                        num_old[j] += w * (double)vt[j];
+                    }
+                }
+            }
+        }
+
+        /* Segments 2 + 3: prev (blended) + curr (bottom-right causal) */
+        double m_loc = -DBL_MAX;
+        double l_loc = 0.0;
+        for (uint32_t j = 0u; j < d_h; ++j) num_loc[j] = 0.0;
+
+        for (uint32_t t = 0u; t < n_prev; ++t) {
+            double sc = xeno_lastkv_dot_f32(qr, prev_k + (size_t)t * d_h, d_h) * s_d;
+            if (sc > m_loc) {
+                double corr = (l_loc > 0.0) ? exp(m_loc - sc) : 0.0;
+                l_loc = l_loc * corr + 1.0;
+                const float *vt = prev_v + (size_t)t * d_h;
+                for (uint32_t j = 0u; j < d_h; ++j) {
+                    num_loc[j] = num_loc[j] * corr + (double)vt[j];
+                }
+                m_loc = sc;
+            } else {
+                double w = exp(sc - m_loc);
+                l_loc += w;
+                const float *vt = prev_v + (size_t)t * d_h;
+                for (uint32_t j = 0u; j < d_h; ++j) {
+                    num_loc[j] += w * (double)vt[j];
+                }
+            }
+        }
+
+        const uint32_t curr_limit = curr_offset + r + 1u;
+        for (uint32_t t = 0u; t < curr_limit; ++t) {
+            double sc = xeno_lastkv_dot_f32(qr, curr_k + (size_t)t * d_h, d_h) * s_d;
+            if (sc > m_loc) {
+                double corr = (l_loc > 0.0) ? exp(m_loc - sc) : 0.0;
+                l_loc = l_loc * corr + 1.0;
+                const float *vt = curr_v + (size_t)t * d_h;
+                for (uint32_t j = 0u; j < d_h; ++j) {
+                    num_loc[j] = num_loc[j] * corr + (double)vt[j];
+                }
+                m_loc = sc;
+            } else {
+                double w = exp(sc - m_loc);
+                l_loc += w;
+                const float *vt = curr_v + (size_t)t * d_h;
+                for (uint32_t j = 0u; j < d_h; ++j) {
+                    num_loc[j] += w * (double)vt[j];
+                }
+            }
+        }
+
+        /* Exact log-sum-exp merge applying deep_v_scale ONLY post-reduction */
+        double m_all = m_loc;
+        if (l_old > 0.0 && m_old > m_all) m_all = m_old;
+        double w_old = (l_old > 0.0) ? exp(m_old - m_all) : 0.0;
+        double w_loc = (l_loc > 0.0) ? exp(m_loc - m_all) : 0.0;
+        double denom = w_old * l_old + w_loc * l_loc;
+        double inv_denom = (denom > 0.0) ? (1.0 / denom) : 0.0;
+        double scale_old = w_old * dvs;
+
+        float *out_r = out + (size_t)r * d_h;
+        if (l_old > 0.0) {
+            for (uint32_t j = 0u; j < d_h; ++j) {
+                out_r[j] = (float)((scale_old * num_old[j] + w_loc * num_loc[j]) * inv_denom);
+            }
+        } else {
+            for (uint32_t j = 0u; j < d_h; ++j) {
+                out_r[j] = (float)((w_loc * num_loc[j]) * inv_denom);
+            }
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 4. Exact Memory Accounting (Standard vs LastKV vs LastKV x HKV-L4)
+ * ========================================================================== */
+
+typedef struct XenoLastKvMemoryStats {
+    uint64_t standard_full_kv_bytes;
+    uint64_t lastkv_hot_ring_bytes;
+    uint64_t lastkv_cold_deep_bytes;
+    uint64_t lastkv_total_bytes;
+    double   compression_ratio;
+    double   cold_l4_savings_x;
+} XenoLastKvMemoryStats;
+
+static inline int xeno_lastkv_memory_stats(
+    uint32_t               n_layers,
+    uint32_t               n_kv_heads,
+    uint32_t               d_h,
+    uint32_t               chunk_size,
+    uint64_t               seq_len,
+    uint32_t               elem_bytes,
+    XenoLastKvMemoryStats *out
+) {
+    if (!out || n_layers == 0u || n_kv_heads == 0u || d_h == 0u || chunk_size == 0u || elem_bytes == 0u) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    const uint64_t bytes_per_tok_layer = (uint64_t)2u * n_kv_heads * d_h * elem_bytes;
+    const uint64_t full = bytes_per_tok_layer * (uint64_t)n_layers * seq_len;
+    const uint64_t ring_toks = (seq_len < (uint64_t)2u * chunk_size) ? seq_len : ((uint64_t)2u * chunk_size);
+    const uint64_t hot_ring = bytes_per_tok_layer * (uint64_t)n_layers * ring_toks;
+    const uint64_t old_toks = (seq_len > (uint64_t)chunk_size) ? (seq_len - (uint64_t)chunk_size) : 0u;
+    const uint64_t cold_deep = bytes_per_tok_layer * old_toks;
+
+    out->standard_full_kv_bytes = full;
+    out->lastkv_hot_ring_bytes = hot_ring;
+    out->lastkv_cold_deep_bytes = cold_deep;
+    out->lastkv_total_bytes = hot_ring + cold_deep;
+    out->compression_ratio = (out->lastkv_total_bytes > 0u)
+        ? ((double)full / (double)out->lastkv_total_bytes)
+        : 1.0;
+    out->cold_l4_savings_x = (double)n_layers;
+    return 0;
+}
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* XENO_LASTKV_H */
