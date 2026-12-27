@@ -91,6 +91,26 @@ jobs:
           OMP_NUM_THREADS: 4
         run: ctest --test-dir build --output-on-failure --verbose
 
+      - name: Build & self-test Windows ProjFS provider + xeno_win_trim
+        run: |
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -Icore -Iosfs/win -c osfs/win/xeno_projfs.c -o /tmp/xeno_projfs.o
+          gcc -O2 -mavx2 -mbmi2 -mfma -Icore -c osfs/win/xeno_lazy.c -o /tmp/xeno_lazy.o
+          gcc /tmp/xeno_projfs.o /tmp/xeno_lazy.o -o /tmp/xeno_projfs.exe -lm
+          /tmp/xeno_projfs.exe self-test
+          /tmp/xeno_projfs.exe check || true
+          gcc -std=c99 -O2 -Wall -Wextra -Werror tools/win/xeno_win_trim.c -o /tmp/xeno_win_trim.exe -lpsapi
+          /tmp/xeno_win_trim.exe --self-test
+          /tmp/xeno_win_trim.exe --list
+
+      - name: Parse-check tools/win/xeno_win_boost.ps1 (PowerShell 5.1 AST)
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/win/xeno_win_boost.ps1'), [ref]$tokens, [ref]$errs)
+          if ($errs.Count -gt 0) { $errs | Format-List; exit 1 }
+          Write-Host "xeno_win_boost.ps1 AST parse OK ($($tokens.Count) tokens, 0 errors)"
+
   pytorch-training-parity:
     name: PyTorch CPU Bindings, CLI & Mini-LLaMA Parity
     runs-on: ubuntu-latest
