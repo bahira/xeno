@@ -107,7 +107,6 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          $repoPwd = (Get-Location).Path
           $scriptSrc = (Resolve-Path 'tools/win/xeno_win_boost.ps1').Path
 
           # 1. Pure ASCII + PowerShell 5.1 AST check
@@ -121,7 +120,7 @@ jobs:
           Write-Host "xeno_win_boost.ps1 AST + ASCII OK ($($tokens.Count) tokens, $($rawBytes.Count) bytes, 0 errors)"
 
           $standaloneDir = Join-Path $env:RUNNER_TEMP 'xeno_standalone'
-          $lzxDir = Join-Path $repoPwd '_ci_lzx_smoke'
+          $lzxDir = Join-Path $env:USERPROFILE '_ci_lzx_smoke'
           if (Test-Path -LiteralPath $standaloneDir) { Remove-Item -LiteralPath $standaloneDir -Recurse -Force }
           if (Test-Path -LiteralPath $lzxDir) { Remove-Item -LiteralPath $lzxDir -Recurse -Force }
           New-Item -ItemType Directory -Path $standaloneDir -Force | Out-Null
@@ -215,7 +214,10 @@ jobs:
               powershell -NoProfile -ExecutionPolicy Bypass -File $scriptSrc -Action lzx -Path $lzxDir -Apply | Out-Host
               if ($LASTEXITCODE -ne 0) { throw "lzx apply exit=$LASTEXITCODE" }
               $szComp = [XenoCiFs]::CompressedSize($sample)
-              if ($szComp -le 0 -or $szComp -ge ($logical / 2)) { throw "lzx did not compress sufficiently: $szComp vs logical=$logical" }
+              if ($szComp -le 0 -or $szComp -ge ($logical / 2)) {
+                  try { fltmc instances 2>&1 | Out-Host } catch {}
+                  throw "lzx did not compress sufficiently: $szComp vs logical=$logical"
+              }
 
               powershell -NoProfile -ExecutionPolicy Bypass -File $scriptSrc -Action lzx-undo -Path $lzxDir -Apply | Out-Host
               if ($LASTEXITCODE -ne 0) { throw "lzx-undo apply exit=$LASTEXITCODE" }

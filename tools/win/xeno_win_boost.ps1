@@ -363,6 +363,7 @@ function Invoke-Lzx {
         return
     }
 
+    $errHits = 0
     $oldEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     Push-Location -LiteralPath $full
@@ -372,12 +373,33 @@ function Invoke-Lzx {
             & compact.exe /u /s /a /i /exe '*'
             & compact.exe /u /s /a /i '*'
         } else {
-            & compact.exe /c /s /a /i /exe:lzx '*'
+            $compOut = @(& compact.exe /c /s /a /i /exe:lzx '*' 2>&1)
+            foreach ($line in $compOut) {
+                $s = "$line"
+                Write-Host $s
+                if ($s -match '\[ERR\]') { $errHits++ }
+            }
         }
         & compact.exe /q /s /a '*' | Select-Object -Last 6
     } finally {
         $ErrorActionPreference = $oldEap
         Pop-Location
+    }
+
+    if (-not $Undo -and $errHits -gt 0) {
+        $drv = $full.Substring(0, 2)
+        $fs = ''
+        try {
+            $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$drv'" -ErrorAction SilentlyContinue
+            if ($null -ne $disk -and $null -ne $disk.FileSystem) { $fs = [string]$disk.FileSystem }
+        } catch {
+            $fs = ''
+        }
+        if (-not [string]::IsNullOrWhiteSpace($fs) -and $fs -ine 'NTFS') {
+            Write-Host ("Hint: NTFS LZX requires an NTFS volume (target {0} is {1})." -f $drv, $fs) -ForegroundColor Yellow
+        } else {
+            Write-Host ("Hint: {0} file(s) returned [ERR] (locked file, or WOF filter not attached to {1}). If unlocked on NTFS, run as Admin: fltmc attach Wof {1}" -f $errHits, $drv) -ForegroundColor Yellow
+        }
     }
 }
 
