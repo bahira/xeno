@@ -10,10 +10,21 @@ Two complementary components for Windows dev machines:
 
 All mutating actions are **dry-run by default** and require `-Apply` / `--apply`.
 
-## Quickstart (PowerShell)
+## Quickstart (1-line standalone, no git clone required)
+
+```powershell
+iwr -UseBasicParsing https://raw.githubusercontent.com/bahira/xeno/main/tools/win/xeno_win_boost.ps1 -OutFile "$env:USERPROFILE\Desktop\xeno_win_boost.ps1"; powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Desktop\xeno_win_boost.ps1"
+```
+
+Running `xeno_win_boost.ps1` with no arguments opens the guided interactive menu (`-Action menu`: runs the audit first, then offers `.wslconfig` cap, safe RAM trim, NTFS `LZX` compress/undo, guided boost, and repo build/ProjFS check with explicit `y/N` confirmation before every mutation). `.wslconfig` and `-JsonOut` are written in **UTF-8 without BOM** (Windows PowerShell 5.1 `Set-Content -Encoding UTF8` emits a BOM that breaks WSL2's `[wsl2]` parser), and `lzx-undo` invokes both `compact /u ... /exe *` and `compact /u ... *` so WOF/LZX files are actually decompressed.
+
+## Quickstart (PowerShell, inside `bahira/xeno` clone)
 
 ```powershell
 git pull
+
+# 0. Interactive guided menu (default when no -Action is passed)
+powershell -ExecutionPolicy Bypass -File tools\win\xeno_win_boost.ps1
 
 # 1. Read-only system bottleneck audit (RAM, Commit, CPU clock, disks, WSL2, startup, ProjFS)
 powershell -ExecutionPolicy Bypass -File tools\win\xeno_win_boost.ps1 -Action audit

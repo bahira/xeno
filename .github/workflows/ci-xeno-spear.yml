@@ -102,14 +102,132 @@ jobs:
           /tmp/xeno_win_trim.exe --self-test
           /tmp/xeno_win_trim.exe --list
 
-      - name: Parse-check tools/win/xeno_win_boost.ps1 (PowerShell 5.1 AST)
+      - name: Test tools/win/xeno_win_boost.ps1 (PowerShell 5.1 AST + Runtime Smoke)
         shell: powershell
         run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $scriptSrc = (Resolve-Path 'tools/win/xeno_win_boost.ps1').Path
+
+          # 1. Pure ASCII + PowerShell 5.1 AST check
+          $rawBytes = [System.IO.File]::ReadAllBytes($scriptSrc)
+          $nonAscii = @($rawBytes | Where-Object { $_ -gt 127 })
+          if ($nonAscii.Count -gt 0) { throw "Non-ASCII bytes found: $($nonAscii.Count)" }
           $tokens = $null
           $errs = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tools/win/xeno_win_boost.ps1'), [ref]$tokens, [ref]$errs)
+          [void][System.Management.Automation.Language.Parser]::ParseFile($scriptSrc, [ref]$tokens, [ref]$errs)
           if ($errs.Count -gt 0) { $errs | Format-List; exit 1 }
-          Write-Host "xeno_win_boost.ps1 AST parse OK ($($tokens.Count) tokens, 0 errors)"
+          Write-Host "xeno_win_boost.ps1 AST + ASCII OK ($($tokens.Count) tokens, $($rawBytes.Count) bytes, 0 errors)"
+
+          $standaloneDir = Join-Path $env:RUNNER_TEMP 'xeno_standalone'
+          $lzxDir = Join-Path $env:USERPROFILE '_ci_lzx_smoke'
+          if (Test-Path -LiteralPath $standaloneDir) { Remove-Item -LiteralPath $standaloneDir -Recurse -Force }
+          if (Test-Path -LiteralPath $lzxDir) { Remove-Item -LiteralPath $lzxDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $standaloneDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $lzxDir -Force | Out-Null
+
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class XenoCiFs {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern uint GetCompressedFileSizeW(string lpFileName, out uint lpFileSizeHigh);
+              public static long CompressedSize(string path) {
+                  uint high;
+                  uint low = GetCompressedFileSizeW(path, out high);
+                  if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0) { return -1; }
+                  return (((long)high) << 32) | low;
+              }
+          }
+          '@
+
+          try {
+              # 2. Standalone execution outside repo
+              $standalone = Join-Path $standaloneDir 'xeno_win_boost.ps1'
+              Copy-Item -LiteralPath $scriptSrc -Destination $standalone -Force
+              Push-Location -LiteralPath $standaloneDir
+              try {
+                  "" | powershell -NoProfile -ExecutionPolicy Bypass -File $standalone | Out-Host
+                  if ($LASTEXITCODE -ne 0) { throw "Non-interactive menu exit=$LASTEXITCODE" }
+                  Write-Host "Standalone non-interactive default OK"
+
+                  $auditJson = Join-Path $standaloneDir 'audit.json'
+                  powershell -NoProfile -ExecutionPolicy Bypass -File $standalone -Action audit -JsonOut $auditJson | Out-Host
+                  if ($LASTEXITCODE -ne 0) { throw "audit exit=$LASTEXITCODE" }
+                  $jb = [System.IO.File]::ReadAllBytes($auditJson)
+                  if ($jb.Length -ge 3 -and $jb[0] -eq 0xEF -and $jb[1] -eq 0xBB -and $jb[2] -eq 0xBF) { throw "audit.json has UTF-8 BOM" }
+                  $j = (Get-Content -LiteralPath $auditJson -Raw) | ConvertFrom-Json
+                  if ([double]$j.ram_total_mb -le 0) { throw "audit.json ram_total_mb invalid: $($j.ram_total_mb)" }
+                  Write-Host "Standalone audit JSON OK (no BOM, ram_total_mb=$($j.ram_total_mb))"
+
+                  $wslTest = Join-Path $standaloneDir 'test.wslconfig'
+                  powershell -NoProfile -ExecutionPolicy Bypass -File $standalone -Action wsl-config -Path $wslTest | Out-Host
+                  if ($LASTEXITCODE -ne 0) { throw "wsl-config dry-run exit=$LASTEXITCODE" }
+                  if (Test-Path -LiteralPath $wslTest) { throw "wsl-config dry-run wrote file" }
+
+                  powershell -NoProfile -ExecutionPolicy Bypass -File $standalone -Action wsl-config -Path $wslTest -Apply -WslMemoryGB 4 | Out-Host
+                  if ($LASTEXITCODE -ne 0) { throw "wsl-config apply 4GB exit=$LASTEXITCODE" }
+                  $wb = [System.IO.File]::ReadAllBytes($wslTest)
+                  if ($wb.Length -ge 3 -and $wb[0] -eq 0xEF -and $wb[1] -eq 0xBB -and $wb[2] -eq 0xBF) { throw ".wslconfig has UTF-8 BOM" }
+                  $wt = Get-Content -LiteralPath $wslTest -Raw
+                  foreach ($needle in @('memory=4GB', 'autoMemoryReclaim=gradual', 'sparseVhd=true')) {
+                      if ($wt -notmatch [regex]::Escape($needle)) { throw ".wslconfig missing $needle" }
+                  }
+
+                  powershell -NoProfile -ExecutionPolicy Bypass -File $standalone -Action wsl-config -Path $wslTest -Apply -WslMemoryGB 6 | Out-Host
+                  if ($LASTEXITCODE -ne 0) { throw "wsl-config apply 6GB exit=$LASTEXITCODE" }
+                  $baks = @(Get-ChildItem -LiteralPath $standaloneDir -Filter 'test.wslconfig.bak.*')
+                  if ($baks.Count -lt 1) { throw ".wslconfig backup not created" }
+                  $wt2 = Get-Content -LiteralPath $wslTest -Raw
+                  if ($wt2 -notmatch 'memory=6GB') { throw ".wslconfig not updated to memory=6GB" }
+                  Write-Host "Standalone wsl-config OK (no BOM, backup=$($baks[0].Name), memory=6GB)"
+
+                  powershell -NoProfile -ExecutionPolicy Bypass -File $standalone -Action trim | Out-Host
+                  if ($LASTEXITCODE -ne 0) { throw "trim dry-run exit=$LASTEXITCODE" }
+                  Write-Host "Standalone trim dry-run OK"
+
+                  $oldEapCi = $ErrorActionPreference
+                  $ErrorActionPreference = 'Continue'
+                  try {
+                      powershell -NoProfile -ExecutionPolicy Bypass -File $standalone -Action lzx -Path $env:TEMP 2>&1 | Out-Host
+                      $lzxTempExit = $LASTEXITCODE
+                  } finally {
+                      $ErrorActionPreference = $oldEapCi
+                  }
+                  if ($lzxTempExit -eq 0) { throw "lzx guard failed to block %TEMP%" }
+                  Write-Host "LZX guard blocked %TEMP% OK (exit=$lzxTempExit)"
+              } finally {
+                  Pop-Location
+              }
+
+              # 3. Real NTFS LZX compress + undo roundtrip (non-Temp path)
+              $sample = Join-Path $lzxDir 'sample.txt'
+              $payload = ('XENO_LZX_SMOKE_TEST_PATTERN_0123456789ABCDEF_' * 24000)
+              [System.IO.File]::WriteAllText($sample, $payload, (New-Object System.Text.UTF8Encoding($false)))
+              $logical = (Get-Item -LiteralPath $sample).Length
+
+              powershell -NoProfile -ExecutionPolicy Bypass -File $scriptSrc -Action lzx -Path $lzxDir | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "lzx dry-run exit=$LASTEXITCODE" }
+              $szDry = [XenoCiFs]::CompressedSize($sample)
+              if ($szDry -ne $logical) { throw "lzx dry-run mutated file: $szDry vs $logical" }
+
+              powershell -NoProfile -ExecutionPolicy Bypass -File $scriptSrc -Action lzx -Path $lzxDir -Apply | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "lzx apply exit=$LASTEXITCODE" }
+              $szComp = [XenoCiFs]::CompressedSize($sample)
+              if ($szComp -le 0 -or $szComp -ge ($logical / 2)) {
+                  try { fltmc instances 2>&1 | Out-Host } catch {}
+                  throw "lzx did not compress sufficiently: $szComp vs logical=$logical"
+              }
+
+              powershell -NoProfile -ExecutionPolicy Bypass -File $scriptSrc -Action lzx-undo -Path $lzxDir -Apply | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "lzx-undo apply exit=$LASTEXITCODE" }
+              $szUndo = [XenoCiFs]::CompressedSize($sample)
+              if ($szUndo -ne $logical) { throw "lzx-undo did not restore size: $szUndo vs logical=$logical" }
+              Write-Host "NTFS LZX roundtrip OK (logical=$logical dry=$szDry compressed=$szComp undo=$szUndo)"
+          } finally {
+              if (Test-Path -LiteralPath $lzxDir) { Remove-Item -LiteralPath $lzxDir -Recurse -Force }
+              if (Test-Path -LiteralPath $standaloneDir) { Remove-Item -LiteralPath $standaloneDir -Recurse -Force }
+          }
 
   pytorch-training-parity:
     name: PyTorch CPU Bindings, CLI & Mini-LLaMA Parity
