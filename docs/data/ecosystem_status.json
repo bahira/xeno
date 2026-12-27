@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-12-26",
+  "generated_at": "2026-12-27",
   "hub_repo": "bahira/xeno",
   "plan_doc": "docs/PLAN_SSS_TOP25_2026-12-16.md",
   "core_repos": [
@@ -10,7 +10,7 @@
       "url": "https://github.com/bahira/xeno",
       "primary_language": "C",
       "secondary_languages": ["CUDA", "Python", "Assembly"],
-      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), FITQ 2.0, XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + DS41-Fast lossless jewels, SimpleLoop C99/Python runtime, XENO-FRONTIER (#98), GB10 sm_121 ULTRA-SPEED v2 Turbo (GO=25, 1412.9 GB/s Q4, 304.7 us b1_q4 lm_head) + CSA2 448+64 Q4-SPEAR (368 B/tok), T4 sm_75 v2 Turbo (335.45 tok/s), 5-repo synergies S1-S4 (Q2-H8-HADAMARD 10.12 dB, THERMO-ATTN-CERT, OMEGA-DYADIC, DPCM8/SAR), Q2-H8 CUDA (unverified_no_gpu), and 2x DGX Spark DeepSeek-V4.1 runbook.",
+      "role": "Core hub: bit-exact lossless BF16 compression (XENO-BF16 v7/v0.9), FITQ 2.0, XNF8 UE8M0/O_DIRECT/batch Engram gather, XPv4 mmap retrieval, DFlash2 + DS41-Fast lossless jewels, SimpleLoop C99/Python runtime, XENO-FRONTIER (#98), GB10 sm_121 ULTRA-SPEED v2 Turbo (GO=25, 1412.9 GB/s Q4, 304.7 us b1_q4 lm_head) + PyTorch E2E Qwen2.5-0.5B CUDAGraph (400.15 tok/s ultra_q4_full, 10/10 invariants, PR #114) + CSA2 448+64 Q4-SPEAR (368 B/tok), T4 sm_75 v2 Turbo (335.45 tok/s), 5-repo synergies S1-S4 (Q2-H8-HADAMARD 10.12 dB, THERMO-ATTN-CERT, OMEGA-DYADIC, DPCM8/SAR), Q2-H8 CUDA Phase 1 GB10 diagnostic receipt (PR #113, 4K×4K 1,094 GB/s, SwiGLU 0.753x NO-GO, q2_h8_cuda_sm121: unverified_no_gpu retained), and 2x DGX Spark DeepSeek-V4.1 runbook.",
       "xeno_integration_target": "Canonical runtime, C99/CUDA kernel library, CI matrix, and PyPI distribution (`xenocodec`) integrating all satellite repos.",
       "synergy_pillar": "Pillar A (Core/GPU) & Pillar E (v1.0/Adoption)",
       "status": "v1.0.0-rc"
@@ -21,7 +21,7 @@
       "url": "https://github.com/bahira/xeno-osfs",
       "primary_language": "C",
       "secondary_languages": ["Shell"],
-      "role": "XVM v3/v4/v6 + XVM-CERT (XENO Virtual Memory): transparent compressed VFS (LD_PRELOAD, PROT_NONE/SIGSEGV, Win32 IAT, 28/28 lazy, ARM64 CI), XVM v4 bytecode tensor VM, and XVM v6 (XBT1/TCQ8 zero-unpack 432.9 eff-GB/s on GB10 + SuperPage + Lean 4 Bernstein + Lazarus dual-CRC + SHA-256/Freivalds receipts). Tracks XVM v1-v6 in docs/XVM_TAXONOMY.md.",
+      "role": "XVM v3/v4/v6 + XVM-CERT (XENO Virtual Memory): transparent compressed VFS (LD_PRELOAD, PROT_NONE/SIGSEGV, Win32 IAT, 30/30 lazy (O_TMPFILE + SPEAR-SAR), ARM64 CI), XVM v4 bytecode tensor VM, and XVM v6 (GB10 sm_121 zero_copy=0 certified (PR #9): XBT1 555.1 / Q4-SPEAR 546.8 / Q2-H8 580.2 eff-GB/s + SuperPage + Lean 4 Bernstein + Lazarus dual-CRC + SHA-256/Freivalds receipts). Tracks XVM v1-v6 in docs/XVM_TAXONOMY.md.",
       "xeno_integration_target": "Upstream sync with `osfs/libxenofs.c` in `bahira/xeno`; powers fixed-RAM execution (36 MiB in 2 MiB RAM, 0 bit drift) and unified XVM v1-v6 taxonomy.",
       "synergy_pillar": "Pillar B (Ecosystem Fusion) & Pillar D (Rigor/Security)",
       "status": "active"

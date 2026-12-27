@@ -578,13 +578,13 @@ footer a { color: var(--text-muted); }
 
 <section id="stack-2026-12-26">
   <h2>GB10 <code>sm_121</code> ULTRA-SPEED v2, CSA2, Synergies S1&ndash;S4 &amp; Q2-H8 CUDA (2026-12-26)</h2>
-  <p class="sec-lead">Certified standalone GPU receipts on DGX Spark <code>GB10 sm_121</code> (<code>zero_copy = 0</code>, <code>Shmem</code> delta <code>0.00 MiB</code>) and Tesla T4 <code>sm_75</code>, plus 5-repo clean-room synergies <code>S1&ndash;S4</code> and the 2&times; DGX Spark <code>DeepSeek-V4.1-Flash</code> runbook.</p>
+  <p class="sec-lead">Certified standalone &amp; PyTorch E2E <code>Qwen2.5-0.5B</code> <code>CUDAGraph</code> GPU receipts on DGX Spark <code>GB10 sm_121</code> (<code>zero_copy = 0</code>) and Tesla T4 <code>sm_75</code>, plus 5-repo clean-room synergies <code>S1&ndash;S4</code> and the 2&times; DGX Spark <code>DeepSeek-V4.1-Flash</code> runbook.</p>
   <div class="grid-3">
     <div class="card">
-      <h3>GB10 <code>sm_121</code> ULTRA-SPEED v2 &amp; CSA2</h3>
-      <div class="pill-row"><span class="pill ok">GO=25 NO-GO=9 FAIL=0</span><span class="pill info">21/21 Invariants</span></div>
-      <p>PR #111 &amp; #112 (<code>f67ffe9</code>): 0-SMEM <code>__shfl_sync</code> LUT &amp; single-RMSNorm <code>b1_q4_us</code> <code>lm_head</code> (<code>304.669 us</code>, <code>893.66 GB/s</code>), <code>CSA2 448+64 Q4-SPEAR</code> (<code>368 B/tok</code>, <code>&minus;37.0%</code> UMA, <code>+7.2%</code> sparse). Honest <code>NO-GO</code> on lossless <code>SplitZip-FP8 E4M3</code> (<code>1.029&times;</code>).</p>
-      <p class="mono" style="color:var(--accent)">Q4: 1,412.92 GB/s &middot; Q2: 1,380.80 GB/s &middot; SwiGLU: 1,022.01 GB/s</p>
+      <h3>GB10 <code>sm_121</code> ULTRA-SPEED v2, CSA2 &amp; PyTorch E2E</h3>
+      <div class="pill-row"><span class="pill ok">GO=25 NO-GO=9 FAIL=0</span><span class="pill info">E2E 10/10 PASS</span></div>
+      <p>PR #111/#112 (<code>f67ffe9</code>): 0-SMEM <code>b1_q4_us</code> <code>lm_head</code> (<code>304.669 us</code>, <code>893.66 GB/s</code>), <code>CSA2 448+64 Q4-SPEAR</code> (<code>368 B/tok</code>, <code>&minus;37.0%</code> UMA). PR #114 (<code>7bfe16d</code>, <code>CUDAGraph</code> <code>Qwen2.5-0.5B</code>): <code>ultra_q4_full</code> <strong><code>400.15 tok/s</code></strong> (<code>4.257&times;</code>), <code>MAX-SPEED</code> <strong><code>204.55 tok/s</code></strong>, <code>Full-Stack v4</code> <strong><code>123.58 / 880.34 tok/s</code></strong> (<code>100%</code> greedy; micro <code>0.187&times;&ndash;0.744&times;</code> vs GB10 SDPA).</p>
+      <p class="mono" style="color:var(--accent)">Q4: 1,412.92 GB/s &middot; E2E: 400.15 tok/s &middot; CSA2: 368 B/tok</p>
     </div>
     <div class="card">
       <h3>T4 <code>sm_75</code> v2 Turbo &amp; Synergies S1&ndash;S4</h3>
@@ -594,9 +594,9 @@ footer a { color: var(--text-muted); }
     </div>
     <div class="card">
       <h3>Q2-H8 CUDA &amp; 2&times; DGX Spark Runbook</h3>
-      <div class="pill-row"><span class="pill warn">unverified_no_gpu</span><span class="pill ok">pytest 34/34</span></div>
-      <p><code>core/cuda/xeno_e8_cuda.cu</code> (<code>2.0 KiB</code> SMEM LUT, Block-64 warp-register <code>FWHT_64</code>) pending GB10 <code>sm_121</code> cert. Opt-in integration spec for <code>TensorFold v1.4.10</code> (<code>TP=2</code>): <a href="DGX_SPARK_2X_DSV41_AGENT_RUNBOOK.md">Agent Runbook</a> &middot; <a href="QWEN4_DEEPSEEK_V41_BOOSTS_2026-12-26.md">Boosts Plan</a>.</p>
-      <p class="mono" style="color:var(--accent-warn)">q2_h8_cuda_sm75 / sm121: pending GPU cert</p>
+      <div class="pill-row"><span class="pill warn">unverified_no_gpu</span><span class="pill ok">PR #113 diag &middot; osfs#9 PASS</span></div>
+      <p>PR #113 (<code>a39da66</code>, <code>shmem_delta_kib=0</code>) archives GB10 Phase 1 diagnostic for <code>core/cuda/xeno_e8_cuda.cu</code>: <code>4K&times;4K</code> <strong><code>1,094 GB/s</code></strong>, <code>lm_head</code> <strong><code>1,006.1 GB/s</code></strong>, <code>EQ</code> <code>cos=0.9703</code>, honest L2-warm <code>SwiGLU</code> <code>0.753&times; NO-GO</code> (tag retained). Phase 1B <a href="https://github.com/bahira/xeno-osfs/pull/9"><code>xeno-osfs#9</code></a> (<code>bab76ee</code>) certified: <code>XVM v6</code> GB10 PASS, <code>30/30</code> lazy <code>aarch64</code>. <a href="DGX_SPARK_2X_DSV41_AGENT_RUNBOOK.md">Agent Runbook</a> &middot; <a href="QWEN4_DEEPSEEK_V41_BOOSTS_2026-12-26.md">Boosts Plan</a>.</p>
+      <p class="mono" style="color:var(--accent-warn)">q2_h8_cuda_sm121: retained (SwiGLU L2-warm NO-GO)</p>
     </div>
   </div>
 </section>
