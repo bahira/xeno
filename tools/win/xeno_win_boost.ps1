@@ -1,14 +1,15 @@
 <#
 .SYNOPSIS
-    XENO Windows Boost Toolkit (audit, WSL2 cap, NTFS LZX, safe RAM trim, ProjFS build/mount).
+    XENO Windows Boost Toolkit (menu, audit, WSL2 cap, NTFS LZX, safe RAM trim, ProjFS build/mount).
 .DESCRIPTION
     Dry-run by default for every mutating action. Pass -Apply to execute changes.
+    Works standalone (without git clone) for menu, audit, wsl-config, lzx, lzx-undo, trim, and projfs-enable.
     Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('audit', 'wsl-config', 'lzx', 'lzx-undo', 'trim', 'build', 'projfs-check', 'projfs-enable', 'projfs-pack', 'projfs-mount')]
-    [string]$Action = 'audit',
+    [ValidateSet('menu', 'audit', 'wsl-config', 'lzx', 'lzx-undo', 'trim', 'build', 'projfs-check', 'projfs-enable', 'projfs-pack', 'projfs-mount')]
+    [string]$Action = 'menu',
     [string]$Path = '',
     [string]$SourceDir = '',
     [string]$MountDir = '',
@@ -26,9 +27,42 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..\..')).Path
-$BuildDir = Join-Path $RepoRoot 'build_win'
+$ScriptPath = $MyInvocation.MyCommand.Path
+$ScriptDir = if (-not [string]::IsNullOrWhiteSpace($ScriptPath)) {
+    Split-Path -Parent $ScriptPath
+} else {
+    (Get-Location).Path
+}
+
+$RepoRoot = $null
+$BuildDir = $null
+$repoCandidates = @(
+    (Join-Path $ScriptDir '..\..'),
+    $ScriptDir,
+    (Get-Location).Path
+)
+foreach ($cand in $repoCandidates) {
+    try {
+        $resolved = (Resolve-Path -LiteralPath $cand -ErrorAction Stop).Path
+        if (Test-Path -LiteralPath (Join-Path $resolved 'osfs\win\xeno_projfs.c') -PathType Leaf) {
+            $RepoRoot = $resolved
+            $BuildDir = Join-Path $RepoRoot 'build_win'
+            break
+        }
+    } catch {
+        # Ignore invalid or inaccessible probe path.
+    }
+}
+
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$Text
+    )
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetPath)
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($resolved, $Text, $enc)
+}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -71,6 +105,13 @@ function Test-LzxAllowedPath {
     return $true
 }
 
+function Confirm-Yes {
+    param([Parameter(Mandatory = $true)][string]$Prompt)
+    $ans = Read-Host "$Prompt (y/N)"
+    if ($null -eq $ans) { return $false }
+    return ($ans.Trim() -match '^(y|yes|o|oui)$')
+}
+
 function Invoke-Audit {
     Write-Host '=== XENO Windows System Bottleneck Audit ===' -ForegroundColor Cyan
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
@@ -85,15 +126,15 @@ function Invoke-Audit {
     Write-Host ("RAM:    {0} / {1} MiB used ({2}%) | Free: {3} MiB" -f $usedRamMB, $totalRamMB, $ramPct, $freeRamMB)
     Write-Host ("Commit: {0} / {1} MiB (RAM + Pagefile)" -f $commitMB, $totalVirtMB)
 
-    $procs = Get-Process | Sort-Object -Property WorkingSet64 -Descending
+    $procs = @(Get-Process | Sort-Object -Property WorkingSet64 -Descending)
     Write-Host "`n--- Top 15 Processes (WorkingSet MB) ---" -ForegroundColor Yellow
-    $top15 = $procs | Select-Object -First 15 Name, Id,
-        @{Name='WS_MB'; Expression={[math]::Round($_.WorkingSet64 / 1MB, 1)}},
-        @{Name='Priv_MB'; Expression={[math]::Round($_.PrivateMemorySize64 / 1MB, 1)}}
+    $top15 = @($procs | Select-Object -First 15 Name, Id,
+        @{Name = 'WS_MB'; Expression = { [math]::Round($_.WorkingSet64 / 1MB, 1) } },
+        @{Name = 'Priv_MB'; Expression = { [math]::Round($_.PrivateMemorySize64 / 1MB, 1) } })
     $top15 | Format-Table -AutoSize
 
     Write-Host '--- Top 10 Process Groups (Total WS MB) ---' -ForegroundColor Yellow
-    $groups = $procs | Group-Object -Property Name | ForEach-Object {
+    $groups = @($procs | Group-Object -Property Name | ForEach-Object {
         $ws = ($_.Group | Measure-Object -Property WorkingSet64 -Sum).Sum
         $pv = ($_.Group | Measure-Object -Property PrivateMemorySize64 -Sum).Sum
         [PSCustomObject]@{
@@ -102,28 +143,51 @@ function Invoke-Audit {
             WS_MB   = [math]::Round($ws / 1MB, 1)
             Priv_MB = [math]::Round($pv / 1MB, 1)
         }
-    } | Sort-Object -Property WS_MB -Descending | Select-Object -First 10
+    } | Sort-Object -Property WS_MB -Descending | Select-Object -First 10)
     $groups | Format-Table -AutoSize
 
-    $cpu = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1
-    $load = $cpu.LoadPercentage
-    $curClk = $cpu.CurrentClockSpeed
-    $maxClk = $cpu.MaxClockSpeed
-    $plan = (powercfg /getactivescheme 2>$null)
-    Write-Host ("CPU: {0} | Load: {1}% | Clock: {2} / {3} MHz" -f $cpu.Name, $load, $curClk, $maxClk)
-    if ($plan) { Write-Host ("Power Plan: {0}" -f $plan) }
+    $cpuName = 'Unknown CPU'
+    $load = 0
+    $curClk = 0
+    $maxClk = 0
+    $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cpu) {
+        if ($null -ne $cpu.Name) { $cpuName = [string]$cpu.Name }
+        if ($null -ne $cpu.LoadPercentage) { $load = [int]$cpu.LoadPercentage }
+        if ($null -ne $cpu.CurrentClockSpeed) { $curClk = [int]$cpu.CurrentClockSpeed }
+        if ($null -ne $cpu.MaxClockSpeed) { $maxClk = [int]$cpu.MaxClockSpeed }
+    }
+    $plan = ''
+    if (Get-Command powercfg.exe -ErrorAction SilentlyContinue) {
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $planOut = & powercfg.exe /getactivescheme 2>$null
+            if ($null -ne $planOut) { $plan = ($planOut -join ' ').Trim() }
+        } catch {
+            $plan = ''
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+    }
+    Write-Host ("CPU: {0} | Load: {1}% | Clock: {2} / {3} MHz" -f $cpuName, $load, $curClk, $maxClk)
+    if (-not [string]::IsNullOrWhiteSpace($plan)) { Write-Host ("Power Plan: {0}" -f $plan) }
 
-    $drives = Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+    $drives = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | ForEach-Object {
         $tot = [math]::Round($_.Size / 1GB, 1)
         $fre = [math]::Round($_.FreeSpace / 1GB, 1)
         $pct = if ($_.Size -gt 0) { [math]::Round(($_.FreeSpace / $_.Size) * 100, 1) } else { 0 }
         [PSCustomObject]@{ Drive = $_.DeviceID; FreeGB = $fre; TotalGB = $tot; FreePct = $pct; Low = ($pct -lt 15) }
-    }
+    })
     Write-Host "`n--- Fixed Drives ---" -ForegroundColor Yellow
-    $drives | Format-Table -AutoSize
+    if ($drives.Count -gt 0) { $drives | Format-Table -AutoSize }
 
     $wslProcs = @($procs | Where-Object { $_.Name -match '^Vmmem' })
-    $wslMB = if ($wslProcs.Count -gt 0) { [math]::Round((($wslProcs | Measure-Object -Property WorkingSet64 -Sum).Sum) / 1MB, 1) } else { 0 }
+    $wslMB = 0
+    if ($wslProcs.Count -gt 0) {
+        $wslSum = ($wslProcs | Measure-Object -Property WorkingSet64 -Sum).Sum
+        if ($null -ne $wslSum) { $wslMB = [math]::Round($wslSum / 1MB, 1) }
+    }
     $wslCfgPath = Join-Path $env:USERPROFILE '.wslconfig'
     $wslCfgExists = Test-Path -LiteralPath $wslCfgPath
     Write-Host ("WSL2: Vmmem={0} MiB | .wslconfig exists={1} ({2})" -f $wslMB, $wslCfgExists, $wslCfgPath)
@@ -141,11 +205,18 @@ function Invoke-Audit {
     }
     $suFolder = [Environment]::GetFolderPath('Startup')
     $suFiles = @()
-    if (Test-Path $suFolder) { $suFiles = @(Get-ChildItem -Path $suFolder -File -ErrorAction SilentlyContinue) }
+    if (-not [string]::IsNullOrWhiteSpace($suFolder) -and (Test-Path $suFolder)) {
+        $suFiles = @(Get-ChildItem -Path $suFolder -File -ErrorAction SilentlyContinue)
+    }
     Write-Host ("Startup entries: {0} registry + {1} folder item(s)" -f $startup.Count, $suFiles.Count)
 
     $projDll = Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\ProjectedFSLib.dll')
     Write-Host ("ProjFS DLL present: {0}" -f $projDll)
+    if ($null -ne $RepoRoot) {
+        Write-Host ("Mode: repo ({0})" -f $RepoRoot)
+    } else {
+        Write-Host 'Mode: standalone (clone https://github.com/bahira/xeno.git for C99/ProjFS builds)'
+    }
 
     $notes = @()
     if ($ramPct -ge 80) { $notes += "High RAM pressure ($ramPct% used): trim idle apps, cap WSL2, or use XENO-Browser for reading tabs." }
@@ -178,19 +249,29 @@ function Invoke-Audit {
             drives          = $drives
             notes           = $notes
         }
-        $report | ConvertTo-Json -Depth 5 | Set-Content -Path $JsonOut -Encoding UTF8
-        Write-Host ("Saved JSON report to {0}" -f $JsonOut)
+        $jsonText = $report | ConvertTo-Json -Depth 5
+        Write-Utf8NoBom -TargetPath $JsonOut -Text $jsonText
+        Write-Host ("Saved JSON report (UTF-8 no BOM) to {0}" -f $JsonOut)
     }
 }
 
 function Invoke-WslConfig {
+    param(
+        [bool]$DoApply = $false,
+        [bool]$DoRestartWsl = $false,
+        [string]$ConfigPath = ''
+    )
     $hostGB = Get-HostRamGB
     $memGB = if ($WslMemoryGB -gt 0) { $WslMemoryGB } else { Get-SafeWslMemoryGB -HostGB $hostGB }
-    $cfgPath = Join-Path $env:USERPROFILE '.wslconfig'
+    $cfgPath = if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
+        $ConfigPath
+    } else {
+        Join-Path $env:USERPROFILE '.wslconfig'
+    }
     $sections = [ordered]@{}
     $curSec = ''
 
-    if (Test-Path -LiteralPath $cfgPath) {
+    if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
         foreach ($line in (Get-Content -LiteralPath $cfgPath)) {
             $trim = $line.Trim()
             if ($trim -match '^\[([^\]]+)\]$') {
@@ -222,53 +303,86 @@ function Invoke-WslConfig {
 
     Write-Host ("Target file: {0} (Host RAM: {1} GB -> WSL cap: {2} GB, swap: {3} GB)" -f $cfgPath, $hostGB, $memGB, $WslSwapGB) -ForegroundColor Cyan
     Write-Host $content
-    if (-not $Apply) {
-        Write-Host '[DRY-RUN] Pass -Apply to write .wslconfig (creates timestamped backup if existing).' -ForegroundColor Yellow
+    if (-not $DoApply) {
+        Write-Host '[DRY-RUN] Pass -Apply to write .wslconfig (UTF-8 no BOM, timestamped backup if existing).' -ForegroundColor Yellow
         return
     }
-    if (Test-Path -LiteralPath $cfgPath) {
+    if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
         $ts = (Get-Date).ToString('yyyyMMdd_HHmmss')
         $bak = "$cfgPath.bak.$ts"
         Copy-Item -LiteralPath $cfgPath -Destination $bak -Force
         Write-Host ("Backup saved: {0}" -f $bak)
     }
-    Set-Content -LiteralPath $cfgPath -Value $content -Encoding UTF8
-    Write-Host "Updated $cfgPath." -ForegroundColor Green
-    if ($RestartWsl) {
-        Write-Host 'Running: wsl --shutdown'
-        & wsl.exe --shutdown
+    Write-Utf8NoBom -TargetPath $cfgPath -Text $content
+    Write-Host "Updated $cfgPath (UTF-8 no BOM)." -ForegroundColor Green
+    if ($DoRestartWsl) {
+        if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+            Write-Host 'Running: wsl.exe --shutdown'
+            $oldEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & wsl.exe --shutdown
+            } finally {
+                $ErrorActionPreference = $oldEap
+            }
+        } else {
+            Write-Host 'wsl.exe not found on this host; skipping shutdown.' -ForegroundColor Yellow
+        }
     } else {
         Write-Host 'Tip: pass -RestartWsl (or run `wsl --shutdown`) to apply the new cap immediately.'
     }
 }
 
 function Invoke-Lzx {
-    param([switch]$Undo)
-    if (-not (Test-LzxAllowedPath -TargetPath $Path)) {
-        throw "Refusing path '$Path'. Provide an existing non-root, non-system, non-Temp directory."
+    param(
+        [string]$TargetPath = '',
+        [switch]$Undo,
+        [bool]$DoApply = $false
+    )
+    if (-not (Test-LzxAllowedPath -TargetPath $TargetPath)) {
+        throw "Refusing path '$TargetPath'. Provide an existing non-root, non-system, non-Temp directory."
     }
-    $full = (Resolve-Path -LiteralPath $Path).Path
+    $full = (Resolve-Path -LiteralPath $TargetPath).Path
     $files = @(Get-ChildItem -LiteralPath $full -Recurse -File -ErrorAction SilentlyContinue)
-    $bytes = ($files | Measure-Object -Property Length -Sum).Sum
-    if ($null -eq $bytes) { $bytes = 0 }
+    $bytes = 0
+    if ($files.Count -gt 0) {
+        $m = $files | Measure-Object -Property Length -Sum
+        if ($null -ne $m.Sum) { $bytes = $m.Sum }
+    }
     $mb = [math]::Round($bytes / 1MB, 1)
-    $flag = if ($Undo) { '/u' } else { '/c' }
-    $algo = if ($Undo) { @() } else { @('/exe:lzx') }
-    $cmdText = if ($Undo) { "compact /u /s /a /i `"$full`"" } else { "compact /c /s /a /i /exe:lzx `"$full`"" }
 
     Write-Host ("Target: {0} | Files: {1} | Apparent size: {2} MiB" -f $full, $files.Count, $mb) -ForegroundColor Cyan
-    Write-Host ("Command: {0}" -f $cmdText)
-    if (-not $Apply) {
+    if ($Undo) {
+        Write-Host ("Command: compact /u /s:`"{0}`" /a /i /exe *" -f $full)
+        Write-Host ("Command: compact /u /s:`"{0}`" /a /i *" -f $full)
+    } else {
+        Write-Host ("Command: compact /c /s:`"{0}`" /a /i /exe:lzx *" -f $full)
+    }
+    if (-not $DoApply) {
         Write-Host '[DRY-RUN] Pass -Apply to run NTFS LZX compression/decompression.' -ForegroundColor Yellow
         return
     }
-    & compact.exe /q "$full" | Select-Object -Last 6
-    $argsList = @($flag, '/s', '/a', '/i') + $algo + @($full)
-    & compact.exe @argsList
-    & compact.exe /q "$full" | Select-Object -Last 6
+
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    Push-Location -LiteralPath $full
+    try {
+        & compact.exe /q /s /a '*' | Select-Object -Last 6
+        if ($Undo) {
+            & compact.exe /u /s /a /i /exe '*'
+            & compact.exe /u /s /a /i '*'
+        } else {
+            & compact.exe /c /s /a /i /exe:lzx '*'
+        }
+        & compact.exe /q /s /a '*' | Select-Object -Last 6
+    } finally {
+        $ErrorActionPreference = $oldEap
+        Pop-Location
+    }
 }
 
 function Invoke-TrimFallback {
+    param([bool]$DoApply = $false)
     $sig = @'
 using System;
 using System.Runtime.InteropServices;
@@ -279,64 +393,86 @@ public static class XenoWinMem {
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    public static bool TrimProcess(IntPtr hProcess) {
+        return SetProcessWorkingSetSizeEx(hProcess, new IntPtr(-1), new IntPtr(-1), 0);
+    }
 }
 '@
     if (-not ('XenoWinMem' -as [type])) { Add-Type -TypeDefinition $sig -Language CSharp }
-    $deny = @('System','Registry','smss','csrss','wininit','services','lsass','svchost','dwm','explorer','MsMpEng','SecurityHealthService','Memory Compression','Vmmem','VmmemWSL')
-    $allow = @('chrome','msedge','firefox','brave','Code','Cursor','Antigravity','Teams','ms-teams','Discord','Slack','Spotify','Notion','Obsidian','electron')
+    $deny = @('System', 'Registry', 'smss', 'csrss', 'wininit', 'services', 'lsass', 'svchost', 'dwm', 'explorer', 'MsMpEng', 'SecurityHealthService', 'Memory Compression', 'Vmmem', 'VmmemWSL', 'xeno_win_trim')
+    $allow = @('chrome', 'msedge', 'firefox', 'brave', 'Code', 'Cursor', 'Antigravity', 'Teams', 'ms-teams', 'Discord', 'Slack', 'Spotify', 'Notion', 'Obsidian', 'electron')
     $useList = if (-not [string]::IsNullOrWhiteSpace($Targets)) {
-        @($Targets.Split(',') | ForEach-Object { $_.Trim() -replace '\.exe$','' } | Where-Object { $_ -ne '' })
+        @($Targets.Split(',') | ForEach-Object { $_.Trim() -replace '\.exe$', '' } | Where-Object { $_ -ne '' })
     } else {
         $allow
     }
     $fgPid = [uint32]0
-    [void][XenoWinMem]::GetWindowThreadProcessId([XenoWinMem]::GetForegroundWindow(), [ref]$fgPid)
+    try {
+        [void][XenoWinMem]::GetWindowThreadProcessId([XenoWinMem]::GetForegroundWindow(), [ref]$fgPid)
+    } catch {
+        $fgPid = [uint32]0
+    }
     $selfPid = [uint32]$PID
     $minBytes = [int64]$MinMB * 1MB
     $totalBefore = [int64]0
     $totalAfter = [int64]0
     $count = 0
-    foreach ($p in (Get-Process | Sort-Object -Property WorkingSet64 -Descending)) {
+    $trimmedCount = 0
+    foreach ($p in @(Get-Process | Sort-Object -Property WorkingSet64 -Descending)) {
         if ($p.Id -eq $fgPid -or $p.Id -eq $selfPid -or $p.WorkingSet64 -lt $minBytes) { continue }
         if ($deny -contains $p.Name) { continue }
         if (-not ($useList -contains $p.Name)) { continue }
         $before = $p.WorkingSet64
         $totalBefore += $before
         $count++
-        if ($Apply) {
+        if ($DoApply) {
             try {
-                [void][XenoWinMem]::SetProcessWorkingSetSizeEx($p.Handle, [IntPtr](-1), [IntPtr](-1), 0)
-                $p.Refresh()
-                $totalAfter += $p.WorkingSet64
-                Write-Host ("  TRIM {0} (pid={1}): {2} -> {3} MiB" -f $p.Name, $p.Id, [math]::Round($before/1MB,1), [math]::Round($p.WorkingSet64/1MB,1))
+                $ok = [XenoWinMem]::TrimProcess($p.Handle)
+                if ($ok) {
+                    $p.Refresh()
+                    $after = $p.WorkingSet64
+                    $totalAfter += $after
+                    $trimmedCount++
+                    Write-Host ("  TRIM {0} (pid={1}): {2} -> {3} MiB" -f $p.Name, $p.Id, [math]::Round($before / 1MB, 1), [math]::Round($after / 1MB, 1))
+                } else {
+                    $totalAfter += $before
+                    Write-Host ("  SKIP (access denied) {0} (pid={1}): {2} MiB" -f $p.Name, $p.Id, [math]::Round($before / 1MB, 1))
+                }
             } catch {
                 $totalAfter += $before
+                Write-Host ("  SKIP (access denied) {0} (pid={1}): {2} MiB" -f $p.Name, $p.Id, [math]::Round($before / 1MB, 1))
             }
         } else {
-            Write-Host ("  CAND {0} (pid={1}): {2} MiB" -f $p.Name, $p.Id, [math]::Round($before/1MB,1))
+            Write-Host ("  CAND {0} (pid={1}): {2} MiB" -f $p.Name, $p.Id, [math]::Round($before / 1MB, 1))
         }
     }
-    if ($Apply) {
-        Write-Host ("Summary: trimmed {0} processes | WS {1} -> {2} MiB" -f $count, [math]::Round($totalBefore/1MB,1), [math]::Round($totalAfter/1MB,1))
+    if ($DoApply) {
+        Write-Host ("Summary: trimmed {0}/{1} processes | WS {2} -> {3} MiB" -f $trimmedCount, $count, [math]::Round($totalBefore / 1MB, 1), [math]::Round($totalAfter / 1MB, 1))
     } else {
-        Write-Host ("[DRY-RUN] {0} candidate processes ({1} MiB WS). Pass -Apply to trim." -f $count, [math]::Round($totalBefore/1MB,1)) -ForegroundColor Yellow
+        Write-Host ("[DRY-RUN] {0} candidate processes ({1} MiB WS). Pass -Apply to trim." -f $count, [math]::Round($totalBefore / 1MB, 1)) -ForegroundColor Yellow
     }
     Write-Host 'Note: trimmed pages move to Windows Memory Compression / Standby / Pagefile.'
 }
 
 function Invoke-Trim {
-    $exe = Join-Path $BuildDir 'xeno_win_trim.exe'
-    if (Test-Path -LiteralPath $exe) {
-        $argsList = @('--trim', '--min-mb', "$MinMB")
-        if (-not [string]::IsNullOrWhiteSpace($Targets)) { $argsList += @('--targets', $Targets) }
-        if ($Apply) { $argsList += '--apply' }
-        & $exe @argsList
-        return
+    param([bool]$DoApply = $false)
+    if ($null -ne $BuildDir) {
+        $exe = Join-Path $BuildDir 'xeno_win_trim.exe'
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            $argsList = @('--trim', '--min-mb', "$MinMB")
+            if (-not [string]::IsNullOrWhiteSpace($Targets)) { $argsList += @('--targets', $Targets) }
+            if ($DoApply) { $argsList += '--apply' }
+            & $exe @argsList
+            return
+        }
     }
-    Invoke-TrimFallback
+    Invoke-TrimFallback -DoApply $DoApply
 }
 
 function Invoke-Build {
+    if ($null -eq $RepoRoot) {
+        throw 'C99 build requires a local bahira/xeno clone (osfs\win\xeno_projfs.c not found). Run: git clone https://github.com/bahira/xeno.git'
+    }
     New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
     $gcc = Get-Command gcc -ErrorAction SilentlyContinue
     $cl = Get-Command cl -ErrorAction SilentlyContinue
@@ -362,12 +498,14 @@ function Invoke-Build {
 }
 
 function Invoke-ProjFs {
-    param([string]$Sub)
-    $exe = Join-Path $BuildDir 'xeno_projfs.exe'
+    param(
+        [Parameter(Mandatory = $true)][string]$Sub,
+        [bool]$DoApply = $false
+    )
     if ($Sub -eq 'enable') {
         $cmd = 'Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart'
         Write-Host ("Command: {0}" -f $cmd)
-        if (-not $Apply) {
+        if (-not $DoApply) {
             Write-Host '[DRY-RUN] Run in elevated PowerShell with -Apply to enable Client-ProjFS.' -ForegroundColor Yellow
             return
         }
@@ -375,7 +513,26 @@ function Invoke-ProjFs {
         Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
         return
     }
-    if (-not (Test-Path -LiteralPath $exe)) { Invoke-Build }
+
+    $exe = $null
+    $exeCandidates = @()
+    if ($null -ne $BuildDir) { $exeCandidates += (Join-Path $BuildDir 'xeno_projfs.exe') }
+    $exeCandidates += (Join-Path $ScriptDir 'xeno_projfs.exe')
+    foreach ($ec in $exeCandidates) {
+        if (Test-Path -LiteralPath $ec -PathType Leaf) {
+            $exe = $ec
+            break
+        }
+    }
+    if ($null -eq $exe) {
+        if ($null -ne $RepoRoot) {
+            Invoke-Build
+            $exe = Join-Path $BuildDir 'xeno_projfs.exe'
+        } else {
+            throw 'xeno_projfs.exe not found. Clone https://github.com/bahira/xeno.git and run -Action build.'
+        }
+    }
+
     switch ($Sub) {
         'check' { & $exe check }
         'pack' {
@@ -393,15 +550,157 @@ function Invoke-ProjFs {
     }
 }
 
+function Invoke-MenuWslStep {
+    Invoke-WslConfig -DoApply $false -DoRestartWsl $false
+    if (Confirm-Yes -Prompt 'Apply this .wslconfig (creates timestamped backup if existing)?') {
+        Invoke-WslConfig -DoApply $true -DoRestartWsl $false
+        if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+            if (Confirm-Yes -Prompt 'Run wsl --shutdown now to apply the new cap immediately?') {
+                $oldEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    & wsl.exe --shutdown
+                } finally {
+                    $ErrorActionPreference = $oldEap
+                }
+            }
+        }
+    } else {
+        Write-Host 'Skipped .wslconfig update.'
+    }
+}
+
+function Invoke-MenuTrimStep {
+    Invoke-Trim -DoApply $false
+    if (Confirm-Yes -Prompt 'Trim these idle candidate processes now?') {
+        Invoke-Trim -DoApply $true
+    } else {
+        Write-Host 'Skipped RAM trim.'
+    }
+}
+
+function Invoke-MenuLzxStep {
+    $candidates = @(
+        (Join-Path $env:USERPROFILE '.cache'),
+        (Join-Path $env:LOCALAPPDATA 'pip\cache'),
+        (Join-Path $env:LOCALAPPDATA 'uv\cache'),
+        (Join-Path $env:USERPROFILE '.cargo\registry'),
+        (Join-Path $env:USERPROFILE '.npm'),
+        (Join-Path $env:LOCALAPPDATA 'NuGet\v3-cache'),
+        (Join-Path $env:USERPROFILE '.gradle\caches')
+    )
+    $existing = @()
+    foreach ($c in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-LzxAllowedPath -TargetPath $c)) {
+            $existing += $c
+        }
+    }
+    Write-Host "`nDetected cold cache folders:" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $existing.Count; $i++) {
+        Write-Host ("  [{0}] {1}" -f ($i + 1), $existing[$i])
+    }
+    $raw = Read-Host 'Enter folder number or full directory path (blank to cancel)'
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        Write-Host 'Cancelled.'
+        return
+    }
+    $raw = $raw.Trim().Trim('"')
+    $chosen = $raw
+    $num = 0
+    if ([int]::TryParse($raw, [ref]$num) -and $num -ge 1 -and $num -le $existing.Count) {
+        $chosen = $existing[$num - 1]
+    }
+    if (-not (Test-LzxAllowedPath -TargetPath $chosen)) {
+        Write-Host ("Refusing path '{0}'. Provide an existing non-root, non-system, non-Temp directory." -f $chosen) -ForegroundColor Red
+        return
+    }
+    Invoke-Lzx -TargetPath $chosen -DoApply $false
+    if (Confirm-Yes -Prompt 'Compress this folder with NTFS LZX?') {
+        Invoke-Lzx -TargetPath $chosen -DoApply $true
+    } else {
+        Write-Host 'Skipped NTFS LZX compression.'
+    }
+}
+
+function Invoke-MenuLzxUndoStep {
+    $raw = Read-Host 'Enter full directory path to uncompress (blank to cancel)'
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        Write-Host 'Cancelled.'
+        return
+    }
+    $chosen = $raw.Trim().Trim('"')
+    if (-not (Test-LzxAllowedPath -TargetPath $chosen)) {
+        Write-Host ("Refusing path '{0}'. Provide an existing non-root, non-system, non-Temp directory." -f $chosen) -ForegroundColor Red
+        return
+    }
+    Invoke-Lzx -TargetPath $chosen -Undo -DoApply $false
+    if (Confirm-Yes -Prompt 'Undo NTFS LZX compression on this folder?') {
+        Invoke-Lzx -TargetPath $chosen -Undo -DoApply $true
+    } else {
+        Write-Host 'Skipped NTFS LZX undo.'
+    }
+}
+
+function Invoke-Menu {
+    Invoke-Audit
+    $isRedirected = $false
+    try { $isRedirected = [Console]::IsInputRedirected } catch { $isRedirected = $false }
+    if ($isRedirected -or -not [Environment]::UserInteractive) {
+        Write-Host "`nNon-interactive shell detected. Use -Action audit|wsl-config|trim|lzx|lzx-undo|build|projfs-check" -ForegroundColor Yellow
+        return
+    }
+
+    while ($true) {
+        Write-Host "`n=== XENO Windows Boost Menu ===" -ForegroundColor Cyan
+        Write-Host '  [1] Re-run system bottleneck audit (read-only)'
+        Write-Host '  [2] Cap WSL2 RAM (.wslconfig preview + confirm)'
+        Write-Host '  [3] Safe idle RAM trim (preview + confirm)'
+        Write-Host '  [4] NTFS LZX compress a cold cache/model folder (preview + confirm)'
+        Write-Host '  [5] Undo NTFS LZX compression on a folder (preview + confirm)'
+        Write-Host '  [6] Guided boost (runs [2] then [3] with confirmation)'
+        Write-Host '  [7] Build C99 binaries & check ProjFS (requires repo clone)'
+        Write-Host '  [Q] Quit'
+        $choice = Read-Host 'Select option'
+        if ($null -eq $choice) { break }
+        $choice = $choice.Trim().ToUpperInvariant()
+        try {
+            switch ($choice) {
+                '1' { Invoke-Audit }
+                '2' { Invoke-MenuWslStep }
+                '3' { Invoke-MenuTrimStep }
+                '4' { Invoke-MenuLzxStep }
+                '5' { Invoke-MenuLzxUndoStep }
+                '6' {
+                    Invoke-MenuWslStep
+                    Invoke-MenuTrimStep
+                }
+                '7' {
+                    if ($null -ne $RepoRoot) {
+                        Invoke-Build
+                        Invoke-ProjFs -Sub 'check'
+                    } else {
+                        Write-Host 'Standalone mode: run `git clone https://github.com/bahira/xeno.git` to build C99/ProjFS binaries.' -ForegroundColor Yellow
+                    }
+                }
+                'Q' { return }
+                default { Write-Host 'Unknown option. Choose 1-7 or Q.' -ForegroundColor Yellow }
+            }
+        } catch {
+            Write-Host ("Error: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+    }
+}
+
 switch ($Action) {
+    'menu'          { Invoke-Menu }
     'audit'         { Invoke-Audit }
-    'wsl-config'    { Invoke-WslConfig }
-    'lzx'           { Invoke-Lzx }
-    'lzx-undo'      { Invoke-Lzx -Undo }
-    'trim'          { Invoke-Trim }
+    'wsl-config'    { Invoke-WslConfig -DoApply $Apply.IsPresent -DoRestartWsl $RestartWsl.IsPresent -ConfigPath $Path }
+    'lzx'           { Invoke-Lzx -TargetPath $Path -DoApply $Apply.IsPresent }
+    'lzx-undo'      { Invoke-Lzx -TargetPath $Path -Undo -DoApply $Apply.IsPresent }
+    'trim'          { Invoke-Trim -DoApply $Apply.IsPresent }
     'build'         { Invoke-Build }
-    'projfs-check'  { Invoke-ProjFs -Sub 'check' }
-    'projfs-enable' { Invoke-ProjFs -Sub 'enable' }
-    'projfs-pack'   { Invoke-ProjFs -Sub 'pack' }
-    'projfs-mount'  { Invoke-ProjFs -Sub 'mount' }
+    'projfs-check'  { Invoke-ProjFs -Sub 'check' -DoApply $Apply.IsPresent }
+    'projfs-enable' { Invoke-ProjFs -Sub 'enable' -DoApply $Apply.IsPresent }
+    'projfs-pack'   { Invoke-ProjFs -Sub 'pack' -DoApply $Apply.IsPresent }
+    'projfs-mount'  { Invoke-ProjFs -Sub 'mount' -DoApply $Apply.IsPresent }
 }
