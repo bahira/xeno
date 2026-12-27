@@ -22,9 +22,9 @@ Date : `2026-12-26` · Licence : `MIT` · Repos : `bahira/xeno` (`main >= 8366a5
   - `Single-RMSNorm + Q4 lm_head (b1_q4_us)` : **`304.669 us`** (**`4.650×`**, **`893.66 GB/s`** eff. FP16, `cos=0.995696`)
   - `Q2-SPEAR GEMV 4K×4K / 152K×896` : `24.301 / 197.584 us` (**`7.888× / 6.819×`**, **`1,380.80 / 1,377.99 GB/s`**)
   - `CSA2 448+64 Q4-SPEAR (368 B/tok)` : **`-37.0%`** KV UMA (`0.63014×` vs `584 B/tok`), **`+6.1%–7.2%`** (`1.072×` sparse `Hq=128, T=16K`), `cos=0.9949–0.9969`
-  - `Q2-H8-HADAMARD` (`bahira/xeno/core/cuda/xeno_e8_cuda.cu`) : **`q2_h8_cuda_sm121: unverified_no_gpu`** (à certifier en **Phase 1A**)
-  - `XVM v6` CUDA `zero_copy = 0` (`bahira/xeno-osfs/cuda/xvm_v6_dgx_spark.cu` : `XBT1`/`TCQ8`/`Q4-SPEAR` v2/`Q2-H8`, `0` `cudaMallocManaged`) : **`unverified_no_gpu`** (à certifier en **Phase 1B** ; CI `nvcc` multi-arch `52019291850` `success`, `XENO-OS CI` `52019291890` `success` incl. `linux-arm64`)
-  - `XVM v3` VFS (`libxenofs.c`, **12/12 MD5 parity** `xeno <-> xeno-osfs`) : **`XENO_OS_BACKING_DIR=/path` (`O_TMPFILE`)** + **`XENO_OS_HOTSET=3` (`SPEAR-SAR` sans `pow()` + pin unité 0)** prêts pour tout staging/cold-boot CPU hors hot-path GPU (**jamais** `LD_PRELOAD=libxenofs.so` sur le décodage GPU token-par-token).
+  - `Q2-H8-HADAMARD` (`bahira/xeno/core/cuda/xeno_e8_cuda.cu`) : **`q2_h8_cuda_sm121: unverified_no_gpu`** — diagnostic **Phase 1A** archivé ([`docs/data/gb10_e8_cuda_receipt_2026_12_26.json`](data/gb10_e8_cuda_receipt_2026_12_26.json), `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f` : hors-L2 GO, `SwiGLU 4864×896` L2-warm `0.753×` `NO-GO` → Phase 3 utilise `Q4-SPEAR` certifié)
+  - `XVM v6` CUDA `zero_copy = 0` (`bahira/xeno-osfs/cuda/xvm_v6_dgx_spark.cu` : `XBT1`/`TCQ8`/`Q4-SPEAR` v2/`Q2-H8`, `0` `cudaMallocManaged`) : **certifié GB10 `sm_121`** ([`bahira/xeno-osfs#9`](https://github.com/bahira/xeno-osfs/pull/9), `4b6b8ef` : fix divergence warp `__shfl_sync(0xFFFFFFFFu)` dans `k_q4_spear_gemv` `cos 0.0373 → 0.9954`, `XVM-V6-DGX-SPARK: ALL CHECKS PASS`, `4096²` `XBT1 555.1` / `Q4-SPEAR 524.2` / `Q2-H8 510.1 eff-GB/s`, `8192²` `Q2-H8 580.2` / `Q4-SPEAR 546.8 eff-GB/s`, `sha256: 6bb1993bf30fb7098cae657b881a9192dc2ae6db1ee21785b0b0643c93e3e28d`)
+  - `XVM v3` VFS (`libxenofs.c`, **12/12 MD5 parity** `xeno <-> xeno-osfs`) : **`XENO_OS_BACKING_DIR=/path` (`O_TMPFILE`)** + **`XENO_OS_HOTSET=3` (`SPEAR-SAR` sans `pow()` + pin unité 0)** validés **`30/30`** sur `aarch64` (`lazy_shmem_delta_kib=0`, **jamais** `LD_PRELOAD=libxenofs.so` sur le décodage GPU token-par-token).
 
 ### Dimensions `DeepSeek-V4.1-Flash` vérifiées (`bahira/TensorFold/zig/src/families/deepseek_v41/config.zig`)
 - `vocab = 129280` (`64640` par Spark à `TP=2`)
@@ -102,6 +102,8 @@ Seuils :
 
 *(Si un gate échoue, laisser `q2_h8_cuda_sm121: unverified_no_gpu`, consigner le JSON brut dans la réponse, et n'utiliser que `Q4-SPEAR` déjà certifié en Phase 3.)*
 
+> **Résultat Phase 1 GB10 (`2026-12-26`, `docs/data/gb10_e8_cuda_receipt_2026_12_26.json`, `sha256: 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f`)** : hors-L2 **GO** (`4K×4K` **`30.67 us` / `3.30×–3.58×` / `1,094 GB/s`**, `lm_head 152K×896` **`270.61 us` / `1,006.1 GB/s`**, `EQ` outlier **`cos=0.9703`**, `rel_err = 0.00037–0.00040 <= 1` ULP FP16), **`SwiGLU 4864×896` L2-warm `NO-GO`** (`22.45` vs `16.90 us`, **`0.753×`** vs `24 MiB` L2) → `q2_h8_cuda_sm121: unverified_no_gpu` conservé, Phase 3 reste sur **`Q4-SPEAR`** certifié.
+
 ---
 
 ### 1B. Certifier `bahira/xeno-osfs` (`XVM v6 zero_copy=0` + `O_TMPFILE` / `SPEAR-SAR`)
@@ -126,6 +128,8 @@ sha256sum /tmp/gb10_xvm_v6.log /tmp/gb10_osfs_lazy.log
 - Parité `1024×1024` : `Q4-SPEAR cos > 0.99`, `Q2-H8 cos > 0.95`, `B4` Lazarus (`3/3` healed, 5 B rejected), `B6` Freivalds (`EXACT`), `B9` Lean 4 Bernstein (`GPU==CPU`).
 - `tests/osfs_lazy_test.sh` sur `aarch64` : **`BILAN LAZY : 30 ✅ / 0 ❌`** (valide `O_TMPFILE` `XENO_OS_BACKING_DIR` et `SPEAR-SAR` `XENO_OS_HOTSET=3`).
 - Promotion (PR `bahira/xeno-osfs`) : consigner les `eff-GB/s` `Q4-SPEAR` & `Q2-H8` mesurés sur `1024²` / `4096²` / `8192²` dans `bahira/xeno-osfs/README.md` et retirer la mention `unverified_no_gpu` pour `cuda/xvm_v6_dgx_spark.cu`.
+
+> **Résultat Phase 1B GB10 (`2026-12-26`, [`bahira/xeno-osfs#9`](https://github.com/bahira/xeno-osfs/pull/9), `4b6b8ef`, `sha256: 6bb1993bf30fb7098cae657b881a9192dc2ae6db1ee21785b0b0643c93e3e28d`)** : bug de divergence warp détecté et corrigé dans `k_q4_spear_gemv` (`__shfl_sync(0xFFFFFFFFu)` hors boucle divergente `bpr=16 < 32` → `cos 0.0373 → 0.9954`, `1024²` `0.023 → 0.008 ms`). **`XVM-V6-DGX-SPARK: ALL CHECKS PASS`** (`zero_copy=0`, `shmem_delta_kib=136`, `XVM-V6-HARDENING` PASS, `B9` `max_err=0.00e+00`, `B4` `3/3` healed, `B6` `EXACT`, `4096²` `XBT1 555.1` / `Q4-SPEAR 524.2` / `Q2-H8 510.1 eff-GB/s`, `8192²` `TCQ8 453.1` / `Q4-SPEAR 546.8` / `Q2-H8 580.2 eff-GB/s`), et **`tests/osfs_lazy_test.sh` `30/30` sur `aarch64`** (`lazy_shmem_delta_kib=0`, `O_TMPFILE` + `SPEAR-SAR HOTSET=3`).
 
 ---
 
@@ -184,6 +188,13 @@ Capturer la baseline intacte (`TF_DSV41_WIN_PROF=1`, `temperature=0`, `seed=42`,
   - `P=16384, gen=128` (`B=1`, `B=4`)
 - Relever pour chaque point : `tok/s`, ventilation `ms/tok` (`lm_head`, `shared_mlp`, `attn/CSA2`, `experts`, `allreduce`), IDs tokens greedy générés, top-16 logits au step 0, `MemAvailable` et `Shmem` sur Spark 0 et Spark 1.
 - Sauvegarder en JSON : `/tmp/dsv41_tp2_baseline.json`.
+
+> **État d'avancement GB10 (`2026-12-26`)** :
+> - **Phase 1A ([`bahira/xeno#113`](https://github.com/bahira/xeno/pull/113))** : diagnostic `Q2-H8-HADAMARD` archivé (`q2_h8_cuda_sm121: unverified_no_gpu` conservé, `SwiGLU 4864×896` L2-warm `0.753×` `NO-GO`).
+> - **Phase 1B ([`bahira/xeno-osfs#9`](https://github.com/bahira/xeno-osfs/pull/9))** : bug warp `k_q4_spear_gemv` corrigé (`cos 0.0373 → 0.9954`), `XVM-V6-DGX-SPARK: ALL CHECKS PASS` (`zero_copy=0`), `osfs_lazy_test.sh` **`30/30`** sur `aarch64`.
+> - **PyTorch E2E `Qwen2.5-0.5B-Instruct` `CUDAGraph` ([`bahira/xeno#114`](https://github.com/bahira/xeno/pull/114))** : **`10/10` invariants PASS** (`Full-Stack v4` `123.58 / 880.34 tok/s`, `MAX-SPEED` `204.55 tok/s`, `ULTRA v2 ultra_q4_full` **`400.15 tok/s`**, `100.0%` greedy).
+> - **Phase 2.1 (audit format checkpoint)** : le checkpoint actif `2× GB10` `DeepSeek-V4.1-Flash-1214` est confirmé **Path B (`EXL3`)** (`head.trellis`, `wkv.trellis`, `wo_a.slice.*.trellis` déjà packés `EXL3`) → la Phase 3 ignore `3A`/`3B` et cible uniquement **`Task 3C : TF_DSV41_XENO_CSA2_Q4=1`**.
+> - **Baseline serving live `2× GB10 TP=2` (`1M` ctx, pré-intégration XENO)** : Decode **`96.25 tok/s` (`C=1`, TTFT `266 ms`) / `163.23 agg` (`C=2`) / `163.74 agg` (`C=4`)**, Prefill **`2,782 / 2,785 / 2,774 / 2,699 tok/s`** (`4K–32K`), `Shmem <= 286 MiB`, `arith` `200/200` (`3,000/3,000` étapes exactes), `ToolEval` **`86/100`** (`57` pass / `5` partial / `7` fail sur `69` scénarios), `XSTest` **`246/248` (`99.2%`, `2` tronqués, `0` erreur)**.
 
 ---
 

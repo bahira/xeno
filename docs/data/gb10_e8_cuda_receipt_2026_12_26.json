@@ -1,0 +1,128 @@
+{
+  "date": "2026-12-26",
+  "base_git_sha": "4cdc5b56a8bfed5562e47763d48ddbb07cdb7954",
+  "gpu": "NVIDIA GB10, 580.178.04, 121.69 GiB unified, cc=12.1",
+  "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88",
+  "status_tag_retained": "q2_h8_cuda_sm121: unverified_no_gpu",
+  "uma_guard": {
+    "zero_copy": 0,
+    "pre_mem_avail_mib": 118243.82,
+    "post_mem_avail_mib": 118173.14,
+    "shmem_delta_kib": 0,
+    "gpu_util_pct": 0,
+    "temp_c": 51,
+    "inflight_total": 0
+  },
+  "status": "measured",
+  "device": "NVIDIA GB10",
+  "compute_cap": "12.1",
+  "zero_copy": 0,
+  "bits_per_w": 2.25,
+  "weight_ratio": 0.140625,
+  "lut_bytes": 2048,
+  "rmsnorm_fwht64": [
+    {
+      "K": 896,
+      "us": 4.108,
+      "max_abs_err": 0.000968
+    },
+    {
+      "K": 4096,
+      "us": 7.942,
+      "max_abs_err": 0.000963
+    }
+  ],
+  "q2_h8_gemv_4096x4096": [
+    {
+      "dist": "gaussian",
+      "dense_us": 105.728,
+      "h8_us": 30.667,
+      "speedup_x": 3.4476,
+      "eff_fp16_bw_gbs": 1094.15,
+      "q2_spear_sqnr_db": 9.411,
+      "h8_sqnr_db": 10.071,
+      "q2_spear_cos": 0.93951,
+      "h8_cos": 0.947004,
+      "gpu_vs_cpu_max_err": 0.07748,
+      "gpu_vs_cpu_rel_err": 0.000367,
+      "gpu_vs_cpu_fp16_max_err": 0.125,
+      "h8_eq_us": 30.71,
+      "h8_eq_cos": 0.946755,
+      "gpu_eq_vs_cpu_max_err": 0.07082,
+      "gpu_eq_vs_cpu_rel_err": 0.000317
+    },
+    {
+      "dist": "student_t3",
+      "dense_us": 109.831,
+      "h8_us": 30.666,
+      "speedup_x": 3.5816,
+      "eff_fp16_bw_gbs": 1094.2,
+      "q2_spear_sqnr_db": 5.764,
+      "h8_sqnr_db": 10.081,
+      "q2_spear_cos": 0.860508,
+      "h8_cos": 0.950507,
+      "gpu_vs_cpu_max_err": 0.1554,
+      "gpu_vs_cpu_rel_err": 0.0004,
+      "gpu_vs_cpu_fp16_max_err": 0.25,
+      "h8_eq_us": 30.66,
+      "h8_eq_cos": 0.94743,
+      "gpu_eq_vs_cpu_max_err": 0.15591,
+      "gpu_eq_vs_cpu_rel_err": 0.000433
+    },
+    {
+      "dist": "outlier_cols_1pct_10x",
+      "dense_us": 101.102,
+      "h8_us": 30.67,
+      "speedup_x": 3.2965,
+      "eff_fp16_bw_gbs": 1094.06,
+      "q2_spear_sqnr_db": 4.114,
+      "h8_sqnr_db": 10.039,
+      "q2_spear_cos": 0.774267,
+      "h8_cos": 0.95523,
+      "gpu_vs_cpu_max_err": 0.13974,
+      "gpu_vs_cpu_rel_err": 0.000375,
+      "gpu_vs_cpu_fp16_max_err": 0.25,
+      "h8_eq_us": 30.656,
+      "h8_eq_cos": 0.970264,
+      "gpu_eq_vs_cpu_max_err": 0.12619,
+      "gpu_eq_vs_cpu_rel_err": 0.000428
+    }
+  ],
+  "q2_h8_lmhead_151936x896": {
+    "M": 151936,
+    "K": 896,
+    "h8_us": 270.611,
+    "eff_fp16_bw_gbs": 1006.13,
+    "h8_cos": 0.946138
+  },
+  "q2_h8_swiglu_4864x896": {
+    "M": 4864,
+    "K": 896,
+    "dense_us": 16.901,
+    "h8_us": 22.449,
+    "speedup_x": 0.7529,
+    "eff_fp16_bw_gbs": 776.55,
+    "h8_cos": 0.903562
+  },
+  "phase1_gates": {
+    "zero_copy_0": true,
+    "shmem_delta_eq_0": true,
+    "rmsnorm_fwht64_err_lt_1e2": true,
+    "gemv_speedup_ge_3x": true,
+    "gaussian_sqnr_plus_0_4db": true,
+    "outlier_sqnr_plus_4_0db": true,
+    "outlier_h8_cos_raw_ge_0965": false,
+    "outlier_h8_eq_cos_ge_0965": true,
+    "lmhead_eff_bw_ge_500": true,
+    "gemv_gpu_cpu_abs_err_lt_1e2": false,
+    "gemv_gpu_cpu_rel_err_lt_1e3": true,
+    "swiglu_speedup_ge_3x": false,
+    "all_runbook_gates_pass": false
+  },
+  "diagnostic_notes": [
+    "SwiGLU 4864x896 (16.63 MiB FP16 Wg+Wu) fits inside GB10's 24 MiB L2 cache during timed loops (dense_us reads L2 at >1 TB/s), while Q2-H8 launches 2 kernels with a 2 KiB SMEM LUT + __syncthreads() barrier on short K=896.",
+    "Raw gpu_vs_cpu_max_err (0.077-0.155) reflects FP16 output rounding at |y| ~ 220-420 (1 ULP FP16 = 0.125-0.25); relative error gpu_vs_cpu_rel_err is < 1e-3 across all 3 distributions.",
+    "On outlier_cols_1pct_10x, raw FWHT64 without EQ plateaus at h8_cos=0.9552 (theoretical isotropic ceiling ~0.9546 at 10.04 dB); enabling d_inv_s (xeno_equalize_channels_f32 alpha=0.5) lifts cosine to >= 0.970 with zero latency penalty.",
+    "Per DGX_SPARK_2X_DSV41_AGENT_RUNBOOK.md section 1, q2_h8_cuda_sm121 remains unverified_no_gpu until SwiGLU / gate criteria are resolved; Phase 3 uses certified Q4-SPEAR."
+  ]
+}

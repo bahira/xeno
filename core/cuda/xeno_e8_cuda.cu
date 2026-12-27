@@ -12,6 +12,12 @@
  * Honest Status:
  *   - q2_h8_cuda_sm75: unverified_no_gpu
  *   - q2_h8_cuda_sm121: unverified_no_gpu
+ *   - gb10_sm121_diagnostic (NVIDIA GB10, 580.178.04, cc=12.1, shmem_delta_kib=0,
+ *     receipt docs/data/gb10_e8_cuda_receipt_2026_12_26.json,
+ *     sha256 5223e5eb159c87727a7d7751df97b7f1d1b61d1df2fb74adb1ac3a95693c403f):
+ *     GO out-of-L2 (4Kx4K 30.67 us, 3.30x-3.58x, 1094 GB/s; lm_head 152Kx896 270.61 us,
+ *     1006.1 GB/s; EQ outlier cos=0.9703; rel_err=0.00037-0.00040, <=1 ULP FP16);
+ *     honest NO-GO on L2-warm SwiGLU 4864x896 (22.45 vs 16.90 us, 0.753x vs 24 MiB L2).
  *   - CPU reference & warp-butterfly parity verified via tests/test_e8_cuda_ref.py.
  *   - zero_copy = 0: bounded cudaMalloc ONLY; NEVER cudaHostRegisterMapped.
  *   - Reproduce:
@@ -50,6 +56,7 @@ __host__ __device__ static inline float xeno_h8_sign_f32(uint32_t j, uint64_t se
     return (z & 1ULL) ? -1.0f : 1.0f;
 }
 
+#ifdef XENO_E8_CUDA_MAIN
 __host__ static inline void xeno_h8_pack_matrix_fwht64_host(
     const XenoH8Lut *lut,
     const float     *W,
@@ -78,6 +85,7 @@ __host__ static inline void xeno_h8_pack_matrix_fwht64_host(
         }
     }
 }
+#endif /* XENO_E8_CUDA_MAIN */
 
 __host__ static inline int xeno_cuda_h8_ensure_lut(void) {
     int dev = 0;
@@ -771,18 +779,96 @@ int main(void) {
         }, 10, 100, stream);
         e8_check(cudaMemcpy(hy.data(), dy, M * sizeof(__half), cudaMemcpyDeviceToHost), "d2h y");
         float gpu_cpu_max = 0.0f;
+        float gpu_cpu_f16_max = 0.0f;
+        float max_abs_y = 0.0f;
         for (int m = 0; m < M; ++m) {
             y_h8_gpu[m] = __half2float(hy[m]);
             float e = fabsf(y_h8_gpu[m] - y_h8_cpu[m]);
+            float ef16 = fabsf(y_h8_gpu[m] - __half2float(__float2half(y_h8_cpu[m])));
+            float ay = fabsf(y_h8_cpu[m]);
             if (e > gpu_cpu_max) gpu_cpu_max = e;
+            if (ef16 > gpu_cpu_f16_max) gpu_cpu_f16_max = ef16;
+            if (ay > max_abs_y) max_abs_y = ay;
         }
+        float gpu_cpu_rel = gpu_cpu_max / (max_abs_y + 1e-12f);
         double h8_cos = e8_cos_f32(y_ref.data(), y_h8_gpu.data(), M);
         double eff_gbs = ((double)nW * 2.0 / 1e9) / ((double)h8_us * 1e-6);
+
+        /* Per-channel equalization (EQ, alpha=0.5) GPU path using d_inv_s != nullptr */
+        std::vector<float> act_amax(K, 1e-6f), h_inv_s(K, 1.0f), y_h8_eq_cpu(M), y_h8_eq_gpu(M);
+        std::vector<float> hW_eq(nW), hW_h8_eq(nW);
+        std::vector<uint16_t> hcodes_eq(nW / 8u), hscales_eq(nW / 64u);
+        uint64_t eq_state = 0x517cc1b727220a95ULL + (uint64_t)di * 0x9e3779b97f4a7c15ULL;
+        auto eq_u01 = [&]() -> float {
+            eq_state += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = eq_state;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            return ((float)(z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+        };
+        for (int cs = 0; cs < 32; ++cs) {
+            for (int j = 0; j < K; j += 2) {
+                float u1 = fmaxf(eq_u01(), 1e-7f);
+                float u2 = eq_u01();
+                float r = sqrtf(-2.0f * logf(u1));
+                float a0 = fabsf(r * cosf(6.28318530718f * u2));
+                float a1 = fabsf(r * sinf(6.28318530718f * u2));
+                if (a0 > act_amax[j]) act_amax[j] = a0;
+                if (j + 1 < K && a1 > act_amax[j + 1]) act_amax[j + 1] = a1;
+            }
+        }
+        xeno_equalize_channels_f32(hW.data(), act_amax.data(), (uint32_t)M, (uint32_t)K, 0.5f, hW_eq.data(), h_inv_s.data());
+        xeno_h8_pack_matrix_fwht64_host(&lut, hW_eq.data(), (uint32_t)M, (uint32_t)K, seed, hcodes_eq.data(), hscales_eq.data());
+        for (int m = 0; m < M; ++m) {
+            float *r = hW_h8_eq.data() + (size_t)m * K;
+            xeno_h8_unpack_row(&lut, hcodes_eq.data() + (size_t)m * (K / 8), hscales_eq.data() + (size_t)m * (K / 64), (uint32_t)K, r);
+            for (int g = 0; g < K / 64; ++g) {
+                xeno_fwht_inplace_f32(r + g * 64, 64u);
+                for (int j = 0; j < 64; ++j) r[g * 64 + j] *= xeno_h8_sign_f32((uint32_t)(g * 64 + j), seed);
+            }
+            double aeq = 0.0;
+            for (int j = 0; j < K; ++j) aeq += (double)r[j] * ((double)hx_f[j] * (double)h_inv_s[j]);
+            y_h8_eq_cpu[m] = (float)aeq;
+        }
+        float *d_inv_s = nullptr;
+        uint16_t *dc_eq = nullptr;
+        __half *ds_eq = nullptr;
+        e8_check(cudaMalloc(&d_inv_s, (size_t)K * sizeof(float)), "d_inv_s");
+        e8_check(cudaMalloc(&dc_eq, (nW / 8u) * sizeof(uint16_t)), "dc_eq");
+        e8_check(cudaMalloc(&ds_eq, (nW / 64u) * sizeof(__half)), "ds_eq");
+        e8_check(cudaMemcpy(d_inv_s, h_inv_s.data(), (size_t)K * sizeof(float), cudaMemcpyHostToDevice), "h2d inv_s");
+        e8_check(cudaMemcpy(dc_eq, hcodes_eq.data(), (nW / 8u) * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d c_eq");
+        e8_check(cudaMemcpy(ds_eq, hscales_eq.data(), (nW / 64u) * sizeof(__half), cudaMemcpyHostToDevice), "h2d s_eq");
+        float h8_eq_us = e8_time_us([&]() {
+            xeno_cuda_h8_fwht64_f16(dx, d_inv_s, dxr, K, seed, stream);
+            xeno_cuda_q2_h8_gemv_f16(dxr, dc_eq, ds_eq, nullptr, dy, M, K, stream);
+        }, 10, 100, stream);
+        e8_check(cudaMemcpy(hy.data(), dy, M * sizeof(__half), cudaMemcpyDeviceToHost), "d2h y_eq");
+        float gpu_eq_cpu_max = 0.0f;
+        float max_abs_y_eq = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            y_h8_eq_gpu[m] = __half2float(hy[m]);
+            float e = fabsf(y_h8_eq_gpu[m] - y_h8_eq_cpu[m]);
+            float ay = fabsf(y_h8_eq_cpu[m]);
+            if (e > gpu_eq_cpu_max) gpu_eq_cpu_max = e;
+            if (ay > max_abs_y_eq) max_abs_y_eq = ay;
+        }
+        float gpu_eq_cpu_rel = gpu_eq_cpu_max / (max_abs_y_eq + 1e-12f);
+        double h8_eq_cos = e8_cos_f32(y_ref.data(), y_h8_eq_gpu.data(), M);
+        cudaFree(d_inv_s); cudaFree(dc_eq); cudaFree(ds_eq);
+
         printf("    {\"dist\": \"%s\", \"dense_us\": %.3f, \"h8_us\": %.3f, \"speedup_x\": %.4f, "
                "\"eff_fp16_bw_gbs\": %.2f, \"q2_spear_sqnr_db\": %.3f, \"h8_sqnr_db\": %.3f, "
-               "\"q2_spear_cos\": %.6f, \"h8_cos\": %.6f, \"gpu_vs_cpu_max_err\": %.5f}%s\n",
+               "\"q2_spear_cos\": %.6f, \"h8_cos\": %.6f, \"gpu_vs_cpu_max_err\": %.5f, "
+               "\"gpu_vs_cpu_rel_err\": %.6f, \"gpu_vs_cpu_fp16_max_err\": %.5f, "
+               "\"h8_eq_us\": %.3f, \"h8_eq_cos\": %.6f, \"gpu_eq_vs_cpu_max_err\": %.5f, "
+               "\"gpu_eq_vs_cpu_rel_err\": %.6f}%s\n",
                dnames[di], dense_us, h8_us, dense_us / (h8_us + 1e-6f), eff_gbs,
-               q2_sqnr, h8_sqnr, q2_cos, h8_cos, gpu_cpu_max, (di < 2) ? "," : "");
+               q2_sqnr, h8_sqnr, q2_cos, h8_cos, gpu_cpu_max,
+               gpu_cpu_rel, gpu_cpu_f16_max,
+               h8_eq_us, h8_eq_cos, gpu_eq_cpu_max,
+               gpu_eq_cpu_rel, (di < 2) ? "," : "");
         cudaFree(dx); cudaFree(dxr); cudaFree(dW16); cudaFree(dc); cudaFree(ds); cudaFree(dy);
     }
     printf("  ],\n");
