@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 import subprocess
 import types
 from pathlib import Path
@@ -691,12 +692,13 @@ def bench_e2e_qwen_tok_s(lib: ctypes.CDLL) -> Tuple[List[Dict], List[Dict]]:
     from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
+    model_path = os.environ.get("XENO_MODEL_PATH", model_id)
     device = torch.device("cuda")
-    tok = AutoTokenizer.from_pretrained(model_id)
+    tok = AutoTokenizer.from_pretrained(model_path)
     try:
-        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16).to(device)
+        model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.float16).to(device)
     except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.float16).to(device)
+        model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float16).to(device)
     model.eval()
 
     use_vh = (model.lm_head.bias is None) and ((model.lm_head.weight.shape[1] & 7) == 0)

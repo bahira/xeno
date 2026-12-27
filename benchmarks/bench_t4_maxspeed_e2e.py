@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import subprocess
 import sys
 import types
@@ -98,8 +99,9 @@ def main() -> None:
     lib_ms = build_and_load_maxspeed()
 
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
-    tok = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float16).to(device).eval()
+    model_path = os.environ.get("XENO_MODEL_PATH", model_id)
+    tok = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.float16).to(device).eval()
 
     prompt_text = (
         "Explain lossless KV cache compression, outward-rounded interval arithmetic, "
