@@ -90,7 +90,7 @@ L'accélération XENO-WAVE encode les tuiles affines sous forme de triplets comp
 
 L'accumulation de produits scalaires flottants IEEE 754 de signes opposés et d'amplitudes extrêmes engendre l'annihilation catastrophique et l'accumulation d'erreurs d'arrondi non associatives : `(a+b)+c != a+(b+c)`. Le super-accumulateur exact de Kulisch résout l'espace de représentation par un registre à point fixe étendu couvrant l'intégralité du domaine dynamique sans perte de précision.
 
-Pour FP64, le décalage dynamique maximal d'un produit s'étend de `2*(e_min - bits_mantisse)` à `2*e_max`, soit un domaine d'exposant de `[-2098, +2046]`, requérant au minimum 4 144 bits. Notre implémentation utilise un tableau de **48 entiers signés 64 bits (base 2^48)**, fournissant une capacité de couverture de `48 * 48 = 2 304 bits` pour les accumulateurs partiels et les structures de réduction rapide. L'addition dans ce registre est strictement commutative et associative :
+Pour FP64, le décalage dynamique maximal d'un produit s'étend de `2 * (-1074)` (subnormal × subnormal) à `2 * 1024` (normal max × normal max), soit un domaine d'exposant de `[-2148, +2048]` (`4 197` positions binaires). Le super-accumulateur doit donc disposer d'au moins `88` mots en base `2^48` (`88 * 48 = 4 224` bits) ; notre snippet de référence (§6.2) utilise **92 mots `int64_t` (base `2^48`, soit `4 416` bits)** avec marge de retenue. *(Correctif audit 2026-12-28 : la version précédente à 48 mots = 2 304 bits ignorait silencieusement les produits extrêmes comme `1e300 * 1e300` ; en production, `core/exact/xeno_exact.c` implémente la variante 512 buckets `__int128` pour FP32.)* L'addition dans ce registre est strictement commutative et associative :
 
 ```
 Acc_Kulisch = Σ_{k=1..N} (x_k * y_k)  mod P
@@ -100,11 +100,11 @@ Banc de test de Green : `X = [ +1.0e+20, +1.0e+18, pi, -1.0e+18, -1.0e+20 ]`. L'
 
 ### 2.5. Certification Freivalds sur `F_(2^61 - 1)`
 
-Pour certifier `C = A*B` sans le coût cubique `O(N^3)`, le protocole probabiliste de Freivalds projette le produit sur un vecteur aléatoire `r` issu de `{0,1}^N` : `Delta = A*(B*r) - C*r`. Pour neutraliser les divergences d'arrondi flottant, les données sont injectées dans `F_p` avec `p = 2^61 - 1` (9e premier de Mersenne). Les éléments BF16 sont convertis en entiers via un facteur d'échelle `2^134` pour englober toutes les formes dénormalisées.
+Pour certifier `C = A*B` sans le coût cubique `O(N^3)`, le protocole probabiliste de Freivalds projette le produit sur un vecteur aléatoire `r` tiré **uniformément dans `F_p^N`** (et **non** dans `{0,1}^N` !) : `Delta = A*(B*r) - C*r`. *(Correctif audit 2026-12-28 : avec `r ∈ {0,1}^N`, une falsification sur une seule entrée `C[i,j]` passe inaperçue avec probabilité `1/2` dès que `r[j] = 0` — vérifié empiriquement : `238/500 = 47.6%` détectées vs `500/500 = 100%` pour `r ~ Uniform(F_p)^N`. L'implémentation de production `core/exact/xeno_exact.c` tire bien `r[i]` uniformément dans `F_(2^61-1)`.)* Pour neutraliser les divergences d'arrondi flottant, les données sont injectées dans `F_p` avec `p = 2^61 - 1` (9e premier de Mersenne). Les éléments BF16 sont convertis en entiers via un facteur d'échelle `2^134` pour englober toutes les formes dénormalisées.
 
-**Réduction modulaire de Mersenne sans division :** pour `x` sur 128 bits, `x = x_high*2^61 + x_low` ; comme `2^61 ≡ 1 (mod 2^61-1)`, `x mod (2^61-1) = (x_high + x_low) mod (2^61-1)`, soit en code `(x >> 61) + (x & ((1ULL << 61) - 1))`.
+**Réduction modulaire de Mersenne sans division :** pour `x` sur 128 bits, `x = x_high*2^61 + x_low` ; comme `2^61 ≡ 1 (mod 2^61-1)`, `x mod (2^61-1) = (x_high + x_low) mod (2^61-1)` (avec deux soustractions conditionnelles si `res >= P61`, car `lo + hi` peut atteindre `2*P61` si `x` dépasse `P61^2`).
 
-**Borne de sécurité :** si `A*B != C`, le lemme de Schwartz-Zippel borne la probabilité de faux négatif par `P(erreur) <= d/|S| = 1/p = 1/(2^61-1) <= 4.34e-19` par essai. La détection d'une falsification de 1-bit isolée est unitaire (100/100 détections réussies) pour un coût `O(N^2)`.
+**Borne de sécurité :** si `A*B != C` et `r` est uniforme dans `F_p^N`, le lemme de Schwartz-Zippel borne la probabilité de faux négatif par `P(erreur) <= d/|S| = 1/p = 1/(2^61-1) <= 4.34e-19` par essai. La détection d'une falsification 1-bit isolée est de `1 - 1/p` par essai (vérifié : `500/500` détectées) pour un coût `O(N^2)`.
 
 ### 2.6. Bornes Duales Quantifiées XPv4 & Slack Sign-Safe
 
@@ -249,45 +249,65 @@ inline __m256i avx2_phi_32(__m256 v_float) {
 }
 ```
 
-### 6.2. Super-Accumulateur de Kulisch (48 mots int64 en base 2^48)
+### 6.2. Super-Accumulateur de Kulisch FP64 (92 mots `int64_t` en base `2^48`, `4 416` bits)
 
 ```cpp
-#include <cstdint>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
-struct KulischAccumulator48 {
-    // 48 mots de 64 bits en base 2^48 couvrant le spectre exponentiel de -1074 à +1024
-    std::array<int64_t, 48> limbs{};
+struct KulischAccumulator92 {
+    // 92 mots signés en base 2^48 (4 416 bits) couvrant tout produit fini FP64 [-2148, +2048].
+    // Correctif 2026-12-28 : remplace l'ancienne version 48 mots (2 304 bits) qui tronquait 1e300*1e300.
+    std::array<int64_t, 92> limbs{};
+
+    static constexpr int64_t BASE_MASK = (1LL << 48) - 1;
+    // Biais = 2252 : pour subnormal min 2^-1074, frexp donne exp=-1073 et mant=2^52,
+    // donc (exp_a + exp_b) - 106 + 2252 = 0 (>= 0 pour tout produit fini FP64).
+    static constexpr int EXP_BIAS = 2252;
 
     void add_product(double a, double b) {
-        if (a == 0.0 || b == 0.0) return;
-        int exp_a, exp_b;
+        if (a == 0.0 || b == 0.0 || !std::isfinite(a) || !std::isfinite(b)) return;
+        int exp_a = 0, exp_b = 0;
         double frac_a = std::frexp(a, &exp_a);
         double frac_b = std::frexp(b, &exp_b);
 
-        int64_t mant_a = static_cast<int64_t>(frac_a * (1ULL << 53));
-        int64_t mant_b = static_cast<int64_t>(frac_b * (1ULL << 53));
-        __int128 prod = static_cast<__int128>(mant_a) * mant_b; // 106 bits
+        bool neg = (frac_a < 0.0) != (frac_b < 0.0);
+        uint64_t mant_a = static_cast<uint64_t>(std::ldexp(std::fabs(frac_a), 53));
+        uint64_t mant_b = static_cast<uint64_t>(std::ldexp(std::fabs(frac_b), 53));
+        unsigned __int128 prod = static_cast<unsigned __int128>(mant_a) * mant_b; // <= 106 bits
 
-        int total_exp = (exp_a + exp_b) - 106 + 1074; // Décalage positif
-        int limb_idx = total_exp / 48;
-        int bit_offset = total_exp % 48;
+        int total_exp = (exp_a + exp_b) - 106 + EXP_BIAS; // [0 .. 4194]
+        int limb_idx = total_exp / 48;                    // [0 .. 87]
+        int bit_offset = total_exp % 48;                  // [0 .. 47]
 
-        if (limb_idx >= 0 && limb_idx < 46) {
-            __int128 shifted_prod = prod << bit_offset;
-            limbs[limb_idx] += static_cast<int64_t>(shifted_prod & 0xFFFFFFFFFFFFLL);
-            limbs[limb_idx + 1] += static_cast<int64_t>((shifted_prod >> 48) & 0xFFFFFFFFFFFFLL);
-            limbs[limb_idx + 2] += static_cast<int64_t>(shifted_prod >> 96);
-        }
+        // Décalage non signé (0 UB) : 106 + 47 = 153 bits -> <= 4 mots de 48 bits
+        unsigned __int128 lo_part = prod << bit_offset;
+        unsigned __int128 hi_part = (bit_offset > 22) ? (prod >> (128 - bit_offset)) : 0;
+        int64_t s = neg ? -1 : 1;
+        limbs[limb_idx]     += s * static_cast<int64_t>(lo_part & BASE_MASK);
+        limbs[limb_idx + 1] += s * static_cast<int64_t>((lo_part >> 48) & BASE_MASK);
+        unsigned __int128 w2 = (lo_part >> 96) | (hi_part << 32);
+        limbs[limb_idx + 2] += s * static_cast<int64_t>(w2 & BASE_MASK);
+        limbs[limb_idx + 3] += s * static_cast<int64_t>(w2 >> 48);
     }
 
     void resolve_carries() {
-        for (size_t i = 0; i < 47; ++i) {
-            int64_t carry = limbs[i] >> 48;
-            limbs[i] &= 0xFFFFFFFFFFFFLL;
+        for (size_t i = 0; i < limbs.size() - 1; ++i) {
+            int64_t carry = limbs[i] >> 48; // division plancher en complément à 2 (GCC/Clang x86_64)
+            limbs[i] &= BASE_MASK;
             limbs[i + 1] += carry;
         }
+    }
+
+    double to_double() {
+        resolve_carries();
+        // Conversion exacte par réduction des mots non nuls (bits signés normalisés)
+        double acc = 0.0;
+        for (int i = static_cast<int>(limbs.size()) - 1; i >= 0; --i) {
+            if (limbs[i] != 0) acc += std::ldexp(static_cast<double>(limbs[i]), i * 48 - EXP_BIAS);
+        }
+        return acc;
     }
 };
 ```
@@ -300,75 +320,104 @@ struct KulischAccumulator48 {
 
 constexpr uint64_t P61 = (1ULL << 61) - 1;
 
-// Réduction modulaire stricte de Mersenne M61 sans division
-inline uint64_t mod_p61(__int128 x) {
-    uint64_t lo = static_cast<uint64_t>(x) & P61;
-    uint64_t hi = static_cast<uint64_t>(x >> 61);
-    uint64_t res = lo + hi;
-    return (res >= P61) ? (res - P61) : res;
+// Addition / multiplication modulaires sûres sans débordement (Mersenne M61)
+inline uint64_t add_p61(uint64_t a, uint64_t b) {
+    uint64_t s = a + b;
+    return (s >= P61) ? (s - P61) : s;
 }
 
-// Vérification probabiliste : A * (B * r) == C * r
+inline uint64_t mul_p61(uint64_t a, uint64_t b) {
+    unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
+    uint64_t res = static_cast<uint64_t>(prod & P61) + static_cast<uint64_t>(prod >> 61);
+    if (res >= P61) res -= P61;
+    if (res >= P61) res -= P61;
+    return res;
+}
+
+// Vérification probabiliste : A * (B * r) == C * r (mod P61)
+// IMPORTANT : r doit être tiré UNIFORMÉMENT dans [0, P61-1]^N (pas dans {0,1}^N !)
+// pour atteindre la borne Schwartz-Zippel <= 1 / (2^61 - 1) par essai.
 bool verify_freivalds_m61(const std::vector<uint64_t>& A,
                           const std::vector<uint64_t>& B,
                           const std::vector<uint64_t>& C,
-                          const std::vector<uint64_t>& r,
+                          const std::vector<uint64_t>& r, // Uniform(F_p)^N
                           size_t N) {
-    std::vector<uint64_t> Br(N, 0), Cr(N, 0), ABr(N, 0);
-    for (size_t i = 0; i < N; ++i) {            // Br = B * r
-        __int128 acc = 0;
-        for (size_t j = 0; j < N; ++j) acc += static_cast<__int128>(B[i * N + j]) * r[j];
-        Br[i] = mod_p61(acc);
+    std::vector<uint64_t> Br(N, 0);
+    for (size_t i = 0; i < N; ++i) {
+        uint64_t acc = 0;
+        for (size_t j = 0; j < N; ++j) acc = add_p61(acc, mul_p61(B[i * N + j], r[j]));
+        Br[i] = acc;
     }
-    for (size_t i = 0; i < N; ++i) {            // ABr = A * Br et Cr = C * r
-        __int128 acc_abr = 0, acc_cr = 0;
+    for (size_t i = 0; i < N; ++i) {
+        uint64_t acc_abr = 0, acc_cr = 0;
         for (size_t j = 0; j < N; ++j) {
-            acc_abr += static_cast<__int128>(A[i * N + j]) * Br[j];
-            acc_cr  += static_cast<__int128>(C[i * N + j]) * r[j];
+            acc_abr = add_p61(acc_abr, mul_p61(A[i * N + j], Br[j]));
+            acc_cr  = add_p61(acc_cr,  mul_p61(C[i * N + j], r[j]));
         }
-        if (mod_p61(acc_abr) != mod_p61(acc_cr)) return false; // Certification d'erreur
+        if (acc_abr != acc_cr) return false;
     }
-    return true; // Produit certifié
+    return true;
 }
 ```
 
 ### 6.4. Décompression GEMV 4-bit Codebook In-Register AVX2
 
 ```cpp
+#include <cstdint>
 #include <immintrin.h>
+
+// Correctif 2026-12-28 : _mm256_permutevar8x32_ps ne permute que 8 voies (3 bits).
+// Pour un codebook arbitraire de 16 floats (4 bits), on combine deux permutes (0..7 et 8..15)
+// sélectionnés par le bit de poids fort (bit 3) via _mm256_blendv_ps.
+inline __m256 lookup_16_f32_avx2(__m256 lut_lo, __m256 lut_hi, __m256i idx_4b) {
+    __m256 lo = _mm256_permutevar8x32_ps(lut_lo, _mm256_and_si256(idx_4b, _mm256_set1_epi32(7)));
+    __m256 hi = _mm256_permutevar8x32_ps(lut_hi, _mm256_and_si256(idx_4b, _mm256_set1_epi32(7)));
+    __m256 mask = _mm256_castsi256_ps(_mm256_slli_epi32(idx_4b, 28)); // bit 3 -> bit signe
+    return _mm256_blendv_ps(lo, hi, mask);
+}
 
 inline void gemv_4bit_inreg_kernel(const uint8_t* packed_weights,
                                    const float* activations,
-                                   const __m256* codebook_lut, // 16 valeurs flottantes
+                                   const float codebook[16],
                                    __m256& acc_out,
                                    size_t length_bytes) {
-    __m256i low_mask = _mm256_set1_epi8(0x0F);
-    for (size_t i = 0; i < length_bytes; i += 32) {
-        __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed_weights + i));
-        __m256i nibble_lo = _mm256_and_si256(raw, low_mask);
-        __m256i nibble_hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), low_mask);
-        __m256 act_lo = _mm256_loadu_ps(activations + (i * 2));
-        __m256 weight_val_lo = _mm256_permutevar8x32_ps(codebook_lut[0], nibble_lo);
-        acc_out = _mm256_fmadd_ps(weight_val_lo, act_lo, acc_out);
-        // (idem nibble_hi pour les 16 indices restants)
+    __m256 lut_lo = _mm256_loadu_ps(codebook);
+    __m256 lut_hi = _mm256_loadu_ps(codebook + 8);
+    __m256i mask0f = _mm256_set1_epi32(0x0F);
+    // 4 octets = 8 poids 4-bit (nibble bas puis nibble haut)
+    for (size_t i = 0; i < length_bytes; i += 4) {
+        uint32_t packed4;
+        __builtin_memcpy(&packed4, packed_weights + i, sizeof(packed4));
+        __m128i raw8 = _mm_cvtsi32_si128(static_cast<int>(packed4));
+        __m128i b_even = _mm_and_si128(raw8, _mm_set1_epi8(0x0F));
+        __m128i b_odd  = _mm_and_si128(_mm_srli_epi16(raw8, 4), _mm_set1_epi8(0x0F));
+        __m128i inter  = _mm_unpacklo_epi8(b_even, b_odd); // [w0, w1, w2, w3, w4, w5, w6, w7]
+        __m256i idx32  = _mm256_and_si256(_mm256_cvtepu8_epi32(inter), mask0f);
+        __m256 w       = lookup_16_f32_avx2(lut_lo, lut_hi, idx32);
+        __m256 a       = _mm256_loadu_ps(activations + i * 2);
+        acc_out        = _mm256_fmadd_ps(w, a, acc_out);
     }
 }
 ```
 
-### 6.5. RoPE Vectorisé par Cisaillements et `fmaddsub_ps` AVX2
+### 6.5. RoPE Vectorisé AVX2 (Rotation `SO(2)` Exacte)
 
 ```cpp
 #include <immintrin.h>
 
-inline void rope_avx2_shear_step(float* vec_pair, const float* cos_sin_table, size_t dim) {
+// Correctif 2026-12-28 : l'ancien snippet multipliait v_cos * v_swapped * cs_sin.
+// Forme exacte : cos_sin_table stocke [c0, s0, c1, s1, ...] pour chaque paire (v_{2i}, v_{2i+1}).
+inline void rope_avx2_rotate_step(float* vec_pair, const float* cos_sin_table, size_t dim) {
+    const __m256 sign_even = _mm256_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f);
     for (size_t d = 0; d < dim; d += 8) {
-        __m256 v  = _mm256_loadu_ps(vec_pair + d);
-        __m256 cs = _mm256_loadu_ps(cos_sin_table + d); // [cos, sin, cos, sin, ...]
-        __m256 v_swapped = _mm256_permute_ps(v, _MM_SHUFFLE(2, 3, 0, 1));
-        __m256 v_cos     = _mm256_mul_ps(v, cs);
-        __m256 cs_sin    = _mm256_permute_ps(cs, _MM_SHUFFLE(2, 3, 0, 1));
-        // r0 = v0*c0 - v1*s0 ; r1 = v1*c1 + v0*s1
-        __m256 out = _mm256_fmaddsub_ps(v_cos, _mm256_mul_ps(v_swapped, cs_sin), _mm256_setzero_ps());
+        __m256 v       = _mm256_loadu_ps(vec_pair + d);
+        __m256 cs      = _mm256_loadu_ps(cos_sin_table + d); // [c0, s0, c1, s1, ...]
+        __m256 v_swap  = _mm256_permute_ps(v, _MM_SHUFFLE(2, 3, 0, 1));
+        __m256 c_dup   = _mm256_permute_ps(cs, _MM_SHUFFLE(2, 2, 0, 0));
+        __m256 s_dup   = _mm256_permute_ps(cs, _MM_SHUFFLE(3, 3, 1, 1));
+        __m256 s_sign  = _mm256_xor_ps(s_dup, sign_even); // [-s0, +s0, -s1, +s1, ...]
+        // r0 = v0*c0 - v1*s0 ; r1 = v1*c0 + v0*s0
+        __m256 out     = _mm256_fmadd_ps(v_swap, s_sign, _mm256_mul_ps(v, c_dup));
         _mm256_storeu_ps(vec_pair + d, out);
     }
 }

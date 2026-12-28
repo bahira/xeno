@@ -82,8 +82,26 @@ static inline uint64_t xe_mul_m61(uint64_t a, uint64_t b) {
 #endif
 }
 
+/* Portable exact floor division by 2^48 (avoids signed right-shift portability issues) */
+static inline int64_t xe_floor_div_pow48(int64_t v) {
+    if (v >= 0) return v / (1LL << 48);
+    uint64_t mag = (uint64_t)(-(v + 1)) + 1ULL;
+    uint64_t q = (mag - 1ULL) >> 48;
+    return -((int64_t)q + 1LL);
+}
+
+static inline void xe_flush_limbs_48(int64_t *limbs, size_t n_limbs) {
+    const int64_t mask = (1LL << 48) - 1LL;
+    for (size_t k = 0; k + 1u < n_limbs; k++) {
+        int64_t carry = xe_floor_div_pow48(limbs[k]);
+        limbs[k] = limbs[k] & mask;
+        limbs[k + 1u] += carry;
+    }
+}
+
 /* =========================================================================
  * 1. Kulisch 512-Bucket Zero-Cancellation Exact FP32 Dot Product
+ *    (carry-resolved across 16 base-2^48 limbs to prevent adjacent-bucket loss)
  * ========================================================================= */
 
 XENO_EXACT_EXPORT double xeno_exact_kulisch_dot_f32(
@@ -104,12 +122,50 @@ XENO_EXACT_EXPORT double xeno_exact_kulisch_dot_f32(
         if (sa ^ sb) prod = -prod;
         buckets[e_eff] += prod;
     }
-    /* High-to-low exact bucket fold */
+    /* Exact carry-resolved fold across 16 base-2^48 limbs (768 bits, bias = 298).
+     * Eliminates adjacent-exponent cancellation errors such as [2^100, 1, -(2^100-2^76), -2^76]. */
+    int64_t limbs[16];
+    memset(limbs, 0, sizeof(limbs));
+    const __uint128_t mask48 = ((__uint128_t)1 << 48) - 1u;
+    for (int e = 2; e < 512; e++) {
+        if (buckets[e] == 0) continue;
+        int neg = (buckets[e] < 0);
+        __uint128_t mag = neg ? ((__uint128_t)(-(buckets[e] + 1)) + 1u) : (__uint128_t)buckets[e];
+        int total_exp = e - 2; /* maps e=2 (shift -298) to bit 0 */
+        int li = total_exp / 48;
+        int bo = total_exp % 48;
+        int64_t s = neg ? -1LL : 1LL;
+        __uint128_t lo = mag << bo;
+        __uint128_t hi = (bo > 0) ? (mag >> (128 - bo)) : 0u;
+        limbs[li]      += s * (int64_t)(lo & mask48);
+        limbs[li + 1]  += s * (int64_t)((lo >> 48) & mask48);
+        __uint128_t w2  = (lo >> 96) | (hi << 32);
+        limbs[li + 2]  += s * (int64_t)(w2 & mask48);
+        limbs[li + 3]  += s * (int64_t)((w2 >> 48) & mask48);
+        if (li + 4 < 16) limbs[li + 4] += s * (int64_t)(hi >> 64);
+    }
+    xe_flush_limbs_48(limbs, 16u);
+    /* Convert from MSB down after full carry propagation: sign of value is sign of highest nonzero limb */
+    int top = 15;
+    while (top >= 0 && limbs[top] == 0) top--;
+    if (top < 0) return 0.0;
     double total = 0.0;
-    for (int e = 0; e < 512; e++) {
-        if (buckets[e] != 0) {
-            total += ldexp((double)buckets[e], e - 254 - 46);
+    if (limbs[top] < 0) {
+        /* Negate whole multi-limb value so residual low limbs share the same sign */
+        int64_t borrow = 0;
+        const int64_t base = (1LL << 48);
+        for (int k = 0; k <= top; k++) {
+            int64_t v = -limbs[k] - borrow;
+            if (v < 0) { v += base; borrow = 1; } else { borrow = 0; }
+            limbs[k] = v;
         }
+        for (int k = top; k >= 0; k--) {
+            if (limbs[k] != 0) total += ldexp((double)limbs[k], k * 48 - 298);
+        }
+        return -total;
+    }
+    for (int k = top; k >= 0; k--) {
+        if (limbs[k] != 0) total += ldexp((double)limbs[k], k * 48 - 298);
     }
     return total;
 #else
@@ -124,6 +180,77 @@ XENO_EXACT_EXPORT double xeno_exact_kulisch_dot_f32(
     }
     double total = 0.0;
     for (int e = 0; e < 512; e++) total += buckets[e];
+    return total;
+#endif
+}
+
+/* =========================================================================
+ * 1B. Kulisch 92-Limb Exact FP64 Dot Product (4 416 bits, base 2^48)
+ *     Covers ALL finite FP64 products from 2^-2148 (subnormal^2) to 2^2048.
+ *     Periodic carry flush every 16 384 terms prevents int64_t overflow for any N.
+ * ========================================================================= */
+
+XENO_EXACT_EXPORT double xeno_exact_kulisch_dot_f64(
+    const double *a, const double *b, size_t n
+) {
+#if defined(__SIZEOF_INT128__)
+    int64_t limbs[92];
+    memset(limbs, 0, sizeof(limbs));
+    const __uint128_t mask48 = ((__uint128_t)1 << 48) - 1u;
+    const int EXP_BIAS = 2252;
+
+    for (size_t i = 0; i < n; i++) {
+        double ai = a[i], bi = b[i];
+        if (ai == 0.0 || bi == 0.0 || !isfinite(ai) || !isfinite(bi)) continue;
+        int exp_a = 0, exp_b = 0;
+        double frac_a = frexp(ai, &exp_a);
+        double frac_b = frexp(bi, &exp_b);
+        int neg = (frac_a < 0.0) != (frac_b < 0.0);
+        uint64_t mant_a = (uint64_t)ldexp(fabs(frac_a), 53);
+        uint64_t mant_b = (uint64_t)ldexp(fabs(frac_b), 53);
+        __uint128_t prod = (__uint128_t)mant_a * (__uint128_t)mant_b; /* <= 106 bits */
+
+        int total_exp = (exp_a + exp_b) - 106 + EXP_BIAS; /* [0 .. 4194] */
+        int li = total_exp / 48;                          /* [0 .. 87] */
+        int bo = total_exp % 48;                          /* [0 .. 47] */
+        __uint128_t lo = prod << bo;
+        __uint128_t hi = (bo > 22) ? (prod >> (128 - bo)) : 0u;
+        int64_t s = neg ? -1LL : 1LL;
+        limbs[li]     += s * (int64_t)(lo & mask48);
+        limbs[li + 1] += s * (int64_t)((lo >> 48) & mask48);
+        __uint128_t w2 = (lo >> 96) | (hi << 32);
+        limbs[li + 2] += s * (int64_t)(w2 & mask48);
+        limbs[li + 3] += s * (int64_t)(w2 >> 48);
+
+        if ((i & 0x3FFFu) == 0x3FFFu) {
+            xe_flush_limbs_48(limbs, 92u);
+        }
+    }
+    xe_flush_limbs_48(limbs, 92u);
+    int top = 91;
+    while (top >= 0 && limbs[top] == 0) top--;
+    if (top < 0) return 0.0;
+    double total = 0.0;
+    if (limbs[top] < 0) {
+        int64_t borrow = 0;
+        const int64_t base = (1LL << 48);
+        for (int k = 0; k <= top; k++) {
+            int64_t v = -limbs[k] - borrow;
+            if (v < 0) { v += base; borrow = 1; } else { borrow = 0; }
+            limbs[k] = v;
+        }
+        for (int k = top; k >= 0; k--) {
+            if (limbs[k] != 0) total += ldexp((double)limbs[k], k * 48 - EXP_BIAS);
+        }
+        return -total;
+    }
+    for (int k = top; k >= 0; k--) {
+        if (limbs[k] != 0) total += ldexp((double)limbs[k], k * 48 - EXP_BIAS);
+    }
+    return total;
+#else
+    double total = 0.0;
+    for (size_t i = 0; i < n; i++) total += a[i] * b[i];
     return total;
 #endif
 }
@@ -587,4 +714,74 @@ XENO_EXACT_EXPORT int xeno_exact_freivalds_dist2_f61(
     free(r);
     free(kr);
     return ok;
+}
+
+/* =========================================================================
+ * 5D. Exact BF16 -> F_{2^61-1} Encoding (scale 2^134) & Zero-Tolerance
+ *     Freivalds Certification for BF16 Matrix-Vector Products
+ * ========================================================================= */
+
+static inline uint64_t xe_pow2_m61(int e) {
+    /* e in [0 .. 255]: exact 2^e mod (2^61 - 1). Since 2^61 == 1 (mod P),
+     * 2^e mod P == 1ULL << (e % 61)! */
+    return 1ULL << ((unsigned)e % 61u);
+}
+
+XENO_EXACT_EXPORT uint64_t xeno_exact_bf16_to_m61(uint16_t b) {
+    uint32_t s = (uint32_t)(b >> 15);
+    uint32_t exp = (uint32_t)((b >> 7) & 0xFFu);
+    uint32_t frac = (uint32_t)(b & 0x7Fu);
+    if (exp == 0xFFu) return 0ULL; /* NaN/Inf excluded from finite field embedding */
+    if (exp == 0u && frac == 0u) return 0ULL;
+    uint64_t mag = (exp == 0u) ? (uint64_t)frac : ((1ULL << 7) | (uint64_t)frac);
+    int shift = (exp == 0u) ? 1 : (int)exp; /* * 2^134: subnormal 2^-133->2^1; normal 2^(exp-134)->2^exp */
+    uint64_t val = xe_mul_m61(mag, xe_pow2_m61(shift));
+    if (s && val != 0ULL) val = XENO_MERSENNE61 - val;
+    return val;
+}
+
+XENO_EXACT_EXPORT uint64_t xeno_exact_bf16_dot_m61(
+    const uint16_t *w_bf16, const uint16_t *x_bf16, size_t n
+) {
+    if (!w_bf16 || !x_bf16) return 0ULL;
+    uint64_t acc = 0ULL;
+    for (size_t i = 0; i < n; i++) {
+        acc = xe_add_m61(acc, xe_mul_m61(xeno_exact_bf16_to_m61(w_bf16[i]),
+                                         xeno_exact_bf16_to_m61(x_bf16[i])));
+    }
+    return acc;
+}
+
+XENO_EXACT_EXPORT int xeno_exact_freivalds_bf16_matvec_f61(
+    const uint16_t *W_bf16, const uint16_t *x_bf16, const uint64_t *y_m61,
+    size_t rows, size_t cols, uint64_t seed
+) {
+    if (!W_bf16 || !x_bf16 || !y_m61 || rows == 0 || cols == 0) return 0;
+    uint64_t rng = seed ? seed : 0xBF16465245495631ULL;
+
+    uint64_t *r  = (uint64_t *)malloc(rows * sizeof(uint64_t));
+    uint64_t *rw = (uint64_t *)calloc(cols, sizeof(uint64_t));
+    if (!r || !rw) { free(r); free(rw); return 0; }
+
+    /* Uniform r in F_{2^61-1}^rows (NOT {0,1}!) -> Schwartz-Zippel <= 1 / (2^61 - 1) */
+    uint64_t lhs = 0ULL;
+    for (size_t i = 0; i < rows; i++) {
+        r[i] = xe_splitmix64(&rng) % XENO_MERSENNE61;
+        uint64_t yi = y_m61[i] % XENO_MERSENNE61;
+        lhs = xe_add_m61(lhs, xe_mul_m61(r[i], yi));
+    }
+    for (size_t i = 0; i < rows; i++) {
+        uint64_t ri = r[i];
+        const uint16_t *wr = W_bf16 + i * cols;
+        for (size_t j = 0; j < cols; j++) {
+            rw[j] = xe_add_m61(rw[j], xe_mul_m61(ri, xeno_exact_bf16_to_m61(wr[j])));
+        }
+    }
+    uint64_t rhs = 0ULL;
+    for (size_t j = 0; j < cols; j++) {
+        rhs = xe_add_m61(rhs, xe_mul_m61(rw[j], xeno_exact_bf16_to_m61(x_bf16[j])));
+    }
+    free(r);
+    free(rw);
+    return (lhs == rhs) ? 1 : 0;
 }

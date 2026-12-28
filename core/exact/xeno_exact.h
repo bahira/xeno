@@ -37,9 +37,14 @@ extern "C" {
 
 #define XENO_MERSENNE61 ((1ULL << 61) - 1ULL)
 
-/* 1. Kulisch 512-bucket zero-cancellation exact FP32 dot product */
+/* 1. Kulisch 512-bucket zero-cancellation exact FP32 dot product (carry-resolved limbs) */
 XENO_EXACT_EXPORT double xeno_exact_kulisch_dot_f32(
     const float *a, const float *b, size_t n
+);
+
+/* 1B. Kulisch 92-limb (4 416-bit, base 2^48) exact FP64 dot product covering [-2148, +2048] */
+XENO_EXACT_EXPORT double xeno_exact_kulisch_dot_f64(
+    const double *a, const double *b, size_t n
 );
 
 /* 2. Welford-Bucket 1-pass anti-cancellation mean & variance (Joyau VII) */
@@ -76,6 +81,17 @@ XENO_EXACT_EXPORT int xeno_exact_freivalds_conv1d_f61(
 XENO_EXACT_EXPORT int xeno_exact_freivalds_dist2_f61(
     const int64_t *Q, const int64_t *K, const int64_t *D,
     size_t nq, size_t nk, size_t dim, uint64_t seed
+);
+
+/* 5D. Exact BF16 -> F_{2^61-1} encoding (scale 2^134, normal & subnormal safe) +
+ *     zero-tolerance Freivalds certification for BF16 matvec (2^268 * W*x mod P61). */
+XENO_EXACT_EXPORT uint64_t xeno_exact_bf16_to_m61(uint16_t b);
+XENO_EXACT_EXPORT uint64_t xeno_exact_bf16_dot_m61(
+    const uint16_t *w_bf16, const uint16_t *x_bf16, size_t n
+);
+XENO_EXACT_EXPORT int xeno_exact_freivalds_bf16_matvec_f61(
+    const uint16_t *W_bf16, const uint16_t *x_bf16, const uint64_t *y_m61,
+    size_t rows, size_t cols, uint64_t seed
 );
 
 #ifdef __cplusplus
