@@ -119,6 +119,7 @@ def main() -> int:
     parser.add_argument("--signing-key-env", default=None)
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--skip-v7-archive", action="store_true")
+    parser.add_argument("--export-standalone-dir", default=None)
     args = parser.parse_args()
 
     try:
@@ -297,7 +298,50 @@ def main() -> int:
     elif "tokenizer" in trainer_params:
         trainer_kwargs["tokenizer"] = tok
 
-    trainer = Trainer(**trainer_kwargs)
+    trainer_cls: type[Any] = Trainer
+    if spec.training.kv_cluster_weight > 0.0:
+        from .kv_cluster_loss import KVClusterabilityLoss
+
+        head_dim = int(getattr(model.config, "head_dim", 0) or 64)
+        if not head_dim:
+            hidden_sz = int(getattr(model.config, "hidden_size", 0) or 0)
+            n_heads = int(getattr(model.config, "num_attention_heads", 0) or 0)
+            if hidden_sz and n_heads:
+                head_dim = hidden_sz // n_heads
+        kv_reg = KVClusterabilityLoss(dim=head_dim, n_clusters=16).to(device)
+        kv_weight = float(spec.training.kv_cluster_weight)
+
+        class _KVClusterTrainer(Trainer):
+            def compute_loss(self, m: Any, inputs: dict[str, Any], return_outputs: bool = False, **kwargs: Any):
+                captured: list[torch.Tensor] = []
+                hooks = []
+
+                def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                    t = out[0] if isinstance(out, tuple) else out
+                    if isinstance(t, torch.Tensor) and t.shape[-1] % head_dim == 0:
+                        captured.append(t.reshape(-1, head_dim))
+
+                for name, mod in m.named_modules():
+                    if name.endswith("k_proj") and isinstance(mod, torch.nn.Linear):
+                        hooks.append(mod.register_forward_hook(_hook))
+                try:
+                    if return_outputs:
+                        loss, outputs = super().compute_loss(m, inputs, return_outputs=True, **kwargs)
+                    else:
+                        loss = super().compute_loss(m, inputs, return_outputs=False, **kwargs)
+                finally:
+                    for h in hooks:
+                        h.remove()
+
+                if captured:
+                    reg = torch.stack([kv_reg(k) for k in captured]).mean()
+                    loss = loss + kv_weight * reg
+                    captured.clear()
+                return (loss, outputs) if return_outputs else loss
+
+        trainer_cls = _KVClusterTrainer
+
+    trainer = trainer_cls(**trainer_kwargs)
     train_output = trainer.train()
 
     final_dir = output_dir / "final-adapter"
@@ -374,6 +418,18 @@ def main() -> int:
     )
 
     priv_b64 = os.environ.get(args.signing_key_env) if args.signing_key_env else None
+    standalone_export = None
+    if args.export_standalone_dir:
+        from .export_standalone import export_tier1_standalone
+
+        standalone_export = export_tier1_standalone(
+            model,
+            tok,
+            Path(args.export_standalone_dir),
+            archive_v7=(not args.skip_v7_archive and spec.xeno_features.get("lossless_weight_archive", True)),
+            signing_key_b64=priv_b64,
+        )
+
     receipt_envelope = sign_receipt(manifest, private_key_b64=priv_b64)
     verification = verify_receipt(receipt_envelope)
     receipt_path = final_dir / "xeno_run_receipt.json"
@@ -387,6 +443,7 @@ def main() -> int:
         "comparison": comparison,
         "params": param_counts,
         "v7_archive": v7_archive,
+        "standalone_export": standalone_export,
         "receipt_path": str(receipt_path),
         "receipt_verification": verification,
         "wall_time_s": wall_time_s,
