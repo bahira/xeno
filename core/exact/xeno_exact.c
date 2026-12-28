@@ -9,8 +9,19 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#elif defined(__linux__)
+#  include <errno.h>
+#  include <sys/random.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -784,4 +795,62 @@ XENO_EXACT_EXPORT int xeno_exact_freivalds_bf16_matvec_f61(
     free(r);
     free(rw);
     return (lhs == rhs) ? 1 : 0;
+}
+
+/* =========================================================================
+ * 5E. OS CSPRNG 64-bit Challenge Seed (Zero Extra Link Libraries)
+ * ========================================================================= */
+
+XENO_EXACT_EXPORT int xeno_exact_os_csprng_u64(
+    uint64_t *out, const char **source_out
+) {
+    if (!out) return -1;
+    uint8_t buf[8];
+#if defined(_WIN32)
+    typedef long (WINAPI *xe_bcrypt_gen_random_fn)(void *, unsigned char *, unsigned long, unsigned long);
+    HMODULE h = LoadLibraryA("bcrypt.dll");
+    if (!h) return -1;
+    FARPROC sym = GetProcAddress(h, "BCryptGenRandom");
+    if (!sym) {
+        FreeLibrary(h);
+        return -1;
+    }
+    xe_bcrypt_gen_random_fn fn = NULL;
+    memcpy(&fn, &sym, sizeof(fn));
+    long status = fn(NULL, buf, 8u, 0x00000002u /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */);
+    FreeLibrary(h);
+    if (status != 0) return -1;
+    memcpy(out, buf, 8u);
+    if (source_out) *source_out = "win32_bcrypt_dynamic";
+    return 0;
+#elif defined(__APPLE__) && !defined(__STRICT_ANSI__)
+    arc4random_buf(buf, 8u);
+    memcpy(out, buf, 8u);
+    if (source_out) *source_out = "darwin_arc4random";
+    return 0;
+#else
+#if defined(__linux__)
+    size_t got = 0u;
+    while (got < 8u) {
+        ssize_t r = getrandom(buf + got, 8u - got, 0);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        return -1;
+    }
+    if (got == 8u) {
+        memcpy(out, buf, 8u);
+        if (source_out) *source_out = "linux_getrandom";
+        return 0;
+    }
+#endif
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f) return -1;
+    size_t rd = fread(buf, 1u, 8u, f);
+    fclose(f);
+    if (rd != 8u) return -1;
+    memcpy(out, buf, 8u);
+    if (source_out) *source_out = "posix_dev_urandom";
+    return 0;
+#endif
 }

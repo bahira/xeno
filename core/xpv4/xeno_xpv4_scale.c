@@ -374,6 +374,73 @@ XPV4S_API void xeno_bb_query_thermo(
     out_res->sp_total      = bb->n_sp;
 }
 
+XPV4S_API void xeno_bb_entropy_certificate(
+    const xeno_bitbucket_t *bb, xeno_bb_entropy_cert_t *out_cert)
+{
+    if (!out_cert) return;
+    memset(out_cert, 0, sizeof(*out_cert));
+    if (!bb || bb->n_chunks == 0 || bb->n_sp == 0) return;
+
+    double sum_sp = 0.0, sum_ck = 0.0;
+    for (uint64_t p = 0; p < bb->n_sp; p++) {
+        sum_sp += (double)popcnt64(bb->sps[p].or_mask ^ bb->sps[p].and_mask);
+    }
+    for (uint64_t c = 0; c < bb->n_chunks; c++) {
+        sum_ck += (double)popcnt64(bb->chunks[c].or_mask ^ bb->chunks[c].and_mask);
+    }
+    out_cert->avg_free_bits_sp    = sum_sp / (double)bb->n_sp;
+    out_cert->avg_free_bits_chunk = sum_ck / (double)bb->n_chunks;
+    out_cert->delta_h_bits        = out_cert->avg_free_bits_sp - out_cert->avg_free_bits_chunk;
+
+    /* Compare against MSD-sorted uniform-entropy floor (64 - log2(n_chunks)). */
+    double unif_floor = 64.0 - log2((double)bb->n_chunks);
+    if (unif_floor < 0.0) unif_floor = 0.0;
+    out_cert->recommend_bb = (out_cert->avg_free_bits_chunk < unif_floor - 3.0) ? 1 : 0;
+}
+
+XPV4S_API void xeno_bb_query_thermo_auto(
+    const xeno_bitbucket_t *bb, const float Q[64], double beta, double delta_cut,
+    xeno_bb_result_t *out_res, int *used_bb_out)
+{
+    if (!bb || !Q || !out_res) return;
+    xeno_bb_entropy_cert_t cert;
+    xeno_bb_entropy_certificate(bb, &cert);
+    if (cert.recommend_bb) {
+        if (used_bb_out) *used_bb_out = 1;
+        xeno_bb_query_thermo(bb, Q, beta, delta_cut, out_res);
+        return;
+    }
+
+    if (used_bb_out) *used_bb_out = 0;
+    if (beta <= 0.0) beta = 1.0;
+
+    bb_query_ctx_t ctx;
+    bb_prepare_query(Q, &ctx);
+
+    double m_best = -1e300;
+    uint64_t best_idx = 0;
+    for (uint64_t t = 0; t < bb->n; t++) {
+        double sc = beta * bb_score_lut(&ctx, bb->codes[t]);
+        if (sc > m_best) {
+            m_best = sc;
+            best_idx = t;
+        }
+    }
+    double gl = 0.0;
+    for (uint64_t t = 0; t < bb->n; t++) {
+        double sc = beta * bb_score_lut(&ctx, bb->codes[t]);
+        gl += exp(sc - m_best);
+    }
+
+    out_res->best_idx      = best_idx;
+    out_res->max_score     = m_best;
+    out_res->log_z         = (gl > 0.0) ? (m_best + log(gl)) : m_best;
+    out_res->chunks_opened = bb->n_chunks;
+    out_res->chunks_total  = bb->n_chunks;
+    out_res->sp_opened     = bb->n_sp;
+    out_res->sp_total      = bb->n_sp;
+}
+
 /* ============================================================================
  * 2. XENO-GIGA-1B (1-Byte Residual Lattice + 256-Bit Presence Mask + Histogram)
  * ============================================================================ */
@@ -549,6 +616,133 @@ XPV4S_API void xeno_giga_query_thermo(
             }
         }
         if (sz > active_exp) exp_saved += (sz - active_exp);
+    }
+
+    free(bkt_max);
+    free(bkt_cs);
+    free(bkt_bc);
+
+    out_res->best_bucket     = best_b;
+    out_res->best_code       = best_c;
+    out_res->max_score       = m_best;
+    out_res->log_z           = (gl > 0.0) ? (m_best + log(gl)) : m_best;
+    out_res->buckets_opened  = buckets_opened;
+    out_res->buckets_total   = nb;
+    out_res->exp_evals_saved = exp_saved;
+}
+
+XPV4S_API void xeno_giga_entropy_certificate(
+    const xeno_giga_ivf_t *g, xeno_giga_entropy_cert_t *out_cert)
+{
+    if (!out_cert) return;
+    memset(out_cert, 0, sizeof(*out_cert));
+    if (!g || g->n_buckets == 0) return;
+
+    double sum_log2 = 0.0, sum_dens = 0.0;
+    uint64_t non_empty = 0;
+    for (uint32_t b = 0; b < g->n_buckets; b++) {
+        uint64_t bsz = (uint64_t)(g->bkt_offsets[b + 1u] - g->bkt_offsets[b]);
+        if (bsz == 0) continue;
+        const uint64_t *mb = g->masks + (size_t)b * 4u;
+        int supp = popcnt64(mb[0]) + popcnt64(mb[1]) + popcnt64(mb[2]) + popcnt64(mb[3]);
+        if (supp < 1) supp = 1;
+        sum_log2 += log2((double)supp);
+        sum_dens += (double)bsz / (double)supp;
+        non_empty++;
+    }
+    if (non_empty == 0) return;
+    out_cert->avg_support_log2    = sum_log2 / (double)non_empty;
+    out_cert->avg_density         = sum_dens / (double)non_empty;
+    out_cert->recommend_histogram = (out_cert->avg_density >= 2.0) ? 1 : 0;
+}
+
+XPV4S_API void xeno_giga_query_thermo_auto(
+    const xeno_giga_ivf_t *g, const float *Q, double beta, double delta_cut,
+    xeno_giga_result_t *out_res, int *used_histogram_out)
+{
+    if (!g || !Q || !out_res) return;
+    xeno_giga_entropy_cert_t cert;
+    xeno_giga_entropy_certificate(g, &cert);
+    if (cert.recommend_histogram) {
+        if (used_histogram_out) *used_histogram_out = 1;
+        xeno_giga_query_thermo(g, Q, beta, delta_cut, out_res);
+        return;
+    }
+
+    if (used_histogram_out) *used_histogram_out = 0;
+    if (beta <= 0.0) beta = 1.0;
+
+    int dim = g->dim;
+    double f_dot[256];
+    for (int c = 0; c < 256; c++) {
+        const float *fc = g->codebook + (size_t)c * (size_t)dim;
+        double d = 0.0;
+        for (int j = 0; j < dim; j++) d += (double)Q[j] * (double)fc[j];
+        f_dot[c] = d;
+    }
+
+    uint32_t nb = g->n_buckets;
+    double  *bkt_max = (double  *)malloc((size_t)nb * sizeof(double));
+    double  *bkt_cs  = (double  *)malloc((size_t)nb * sizeof(double));
+    uint8_t *bkt_bc  = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    if (!bkt_max || !bkt_cs || !bkt_bc) {
+        free(bkt_max); free(bkt_cs); free(bkt_bc);
+        return;
+    }
+
+    #pragma omp parallel for schedule(static) if(nb >= 1024)
+    for (int64_t b = 0; b < (int64_t)nb; b++) {
+        const float *cb = g->centroids + (size_t)b * (size_t)dim;
+        double cs = 0.0;
+        for (int j = 0; j < dim; j++) cs += (double)Q[j] * (double)cb[j];
+        bkt_cs[b] = cs;
+
+        double best_fd = -1e300;
+        uint8_t best_c = 0;
+        const uint64_t *m = g->masks + (size_t)b * 4u;
+        for (int w = 0; w < 4; w++) {
+            uint64_t bits = m[w];
+            while (bits) {
+                int bit = ctz64(bits);
+                uint8_t c = (uint8_t)((w << 6) | bit);
+                if (f_dot[c] > best_fd) { best_fd = f_dot[c]; best_c = c; }
+                bits &= bits - 1ULL;
+            }
+        }
+        bkt_max[b] = (g->bkt_offsets[b + 1] > g->bkt_offsets[b]) ? (beta * (cs + best_fd)) : -1e300;
+        bkt_bc[b]  = best_c;
+    }
+
+    double m_best = -1e300;
+    uint64_t best_b = 0;
+    uint8_t  best_c = 0;
+    for (uint32_t b = 0; b < nb; b++) {
+        if (bkt_max[b] > m_best) {
+            m_best = bkt_max[b];
+            best_b = b;
+            best_c = bkt_bc[b];
+        }
+    }
+
+    double gl = 0.0;
+    uint64_t buckets_opened = 0;
+    uint64_t exp_saved = 0;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint32_t off = g->bkt_offsets[b];
+        uint32_t end = g->bkt_offsets[b + 1];
+        uint32_t sz  = end - off;
+        if (sz == 0) continue;
+        if (bkt_max[b] < m_best - delta_cut) {
+            exp_saved += sz;
+            continue;
+        }
+        buckets_opened++;
+        double cs = bkt_cs[b];
+        const uint8_t *bcodes = g->codes + off;
+        for (uint32_t i = 0; i < sz; i++) {
+            double sc = beta * (cs + f_dot[bcodes[i]]);
+            gl += exp(sc - m_best);
+        }
     }
 
     free(bkt_max);

@@ -1,5 +1,6 @@
 #include "xeno_exact.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -222,11 +223,101 @@ static int test_universal_freivalds_f61(void) {
     return 0;
 }
 
+static int test_kulisch_f64_cancellation(void) {
+    const double target_pos = 3.141592653589793;
+    const double a_pos[3] = { 1e30, target_pos, -1e30 };
+    const double b_one[3] = { 1.0, 1.0, 1.0 };
+    double k_pos = xeno_exact_kulisch_dot_f64(a_pos, b_one, 3u);
+    double err_pos = fabs(k_pos - target_pos);
+    if (err_pos > 1e-15) {
+        fprintf(stderr, "FAIL: Kulisch92 FP64 pos=%.17g err=%.3e\n", k_pos, err_pos);
+        return 1;
+    }
+
+    const double target_neg = -2.718281828459045;
+    const double a_neg[3] = { -1e30, target_neg, 1e30 };
+    double k_neg = xeno_exact_kulisch_dot_f64(a_neg, b_one, 3u);
+    double err_neg = fabs(k_neg - target_neg);
+    if (err_neg > 1e-15) {
+        fprintf(stderr, "FAIL: Kulisch92 FP64 neg=%.17g err=%.3e\n", k_neg, err_neg);
+        return 1;
+    }
+
+    const double sub_min = ldexp(1.0, -1074);
+    const double a_sub[1] = { sub_min };
+    const double b_sub[1] = { 1.0 };
+    double k_sub = xeno_exact_kulisch_dot_f64(a_sub, b_sub, 1u);
+    if (k_sub != sub_min) {
+        fprintf(stderr, "FAIL: Kulisch92 FP64 subnormal=%.17g expected=%.17g\n", k_sub, sub_min);
+        return 1;
+    }
+
+    printf("[PASS] Kulisch92 FP64: pos_err=%.1e neg_err=%.1e subnormal_exact=YES\n", err_pos, err_neg);
+    return 0;
+}
+
+static int test_bf16_freivalds_and_os_csprng(void) {
+    uint64_t s1 = 0, s2 = 0;
+    const char *src = NULL;
+    if (xeno_exact_os_csprng_u64(&s1, &src) != 0 || !src || s1 == 0ULL) {
+        fprintf(stderr, "FAIL: OS CSPRNG call 1 failed\n");
+        return 1;
+    }
+    if (xeno_exact_os_csprng_u64(&s2, NULL) != 0 || s2 == 0ULL || s1 == s2) {
+        fprintf(stderr, "FAIL: OS CSPRNG call 2 failed or repeated seed\n");
+        return 1;
+    }
+
+    const size_t R = 64u, C = 128u;
+    uint16_t *W = (uint16_t *)malloc(R * C * sizeof(uint16_t));
+    uint16_t *x = (uint16_t *)malloc(C * sizeof(uint16_t));
+    uint64_t *y = (uint64_t *)malloc(R * sizeof(uint64_t));
+    if (!W || !x || !y) { free(W); free(x); free(y); return 1; }
+
+    for (size_t i = 0; i < R * C; i++) {
+        float v = (float)((int64_t)(next_u64() % 20001ULL) - 10000LL) * 1e-4f;
+        W[i] = f32_to_bf16(v);
+    }
+    W[0] = 0x0000u; W[1] = 0x8000u; W[2] = 0x002Au; W[3] = 0x8015u;
+    for (size_t j = 0; j < C; j++) {
+        float v = (float)((int64_t)(next_u64() % 20001ULL) - 10000LL) * 1e-4f;
+        x[j] = f32_to_bf16(v);
+    }
+    x[0] = 0x8000u; x[2] = 0x003Fu; x[3] = 0x8011u;
+
+    for (size_t i = 0; i < R; i++) {
+        y[i] = xeno_exact_bf16_dot_m61(W + i * C, x, C);
+    }
+    if (xeno_exact_freivalds_bf16_matvec_f61(W, x, y, R, C, s1) != 1 ||
+        xeno_exact_freivalds_bf16_matvec_f61(W, x, y, R, C, s2) != 1) {
+        fprintf(stderr, "FAIL: BF16 Freivalds rejected honest matvec\n");
+        free(W); free(x); free(y);
+        return 1;
+    }
+
+    int caught = 0;
+    for (int t = 0; t < 100; t++) {
+        size_t pos = (size_t)(next_u64() % R);
+        y[pos] ^= 1ULL;
+        if (xeno_exact_freivalds_bf16_matvec_f61(W, x, y, R, C, s1 + (uint64_t)t) == 0) caught++;
+        y[pos] ^= 1ULL;
+    }
+    free(W); free(x); free(y);
+    if (caught != 100) {
+        fprintf(stderr, "FAIL: BF16 Freivalds caught %d/100 tampers\n", caught);
+        return 1;
+    }
+    printf("[PASS] BF16 Freivalds F_{2^61-1} + OS CSPRNG (%s): 100/100 cheats caught\n", src);
+    return 0;
+}
+
 int main(void) {
     if (test_kulisch_cancellation() != 0) return 1;
+    if (test_kulisch_f64_cancellation() != 0) return 1;
     if (test_welford_bucket() != 0) return 1;
     if (test_associative_bf16_and_int8_split() != 0) return 1;
     if (test_universal_freivalds_f61() != 0) return 1;
+    if (test_bf16_freivalds_and_os_csprng() != 0) return 1;
     printf("=== ALL WAVE 3A XENO-EXACT VERIFIABLE NUMERICS TESTS PASSED ===\n");
     return 0;
 }

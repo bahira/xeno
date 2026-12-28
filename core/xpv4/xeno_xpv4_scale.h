@@ -71,6 +71,27 @@ XPV4S_API void xeno_bb_chunk_bounds(
     double *out_ub_bitmask,
     double *out_ub_hamming);
 
+/* Entropy certificate comparing chunk free-bit count against MSD-sorted uniform floor. */
+typedef struct {
+    double avg_free_bits_sp;
+    double avg_free_bits_chunk;
+    double delta_h_bits;
+    int    recommend_bb;
+} xeno_bb_entropy_cert_t;
+
+XPV4S_API void xeno_bb_entropy_certificate(
+    const xeno_bitbucket_t *bb,
+    xeno_bb_entropy_cert_t *out_cert);
+
+/* Auto-dispatches to xeno_bb_query_thermo when clustered, or exact 2-pass flat scan when uniform. */
+XPV4S_API void xeno_bb_query_thermo_auto(
+    const xeno_bitbucket_t *bb,
+    const float Q[64],
+    double beta,
+    double delta_cut,
+    xeno_bb_result_t *out_res,
+    int *used_bb_out);
+
 /* --------------------------------------------------------------------------
  * 2. XENO-GIGA-1B (1-Byte Residual Lattice + 256-Bit Presence Mask + Histogram Softmax)
  * -------------------------------------------------------------------------- */
@@ -107,6 +128,26 @@ XPV4S_API void xeno_giga_query_thermo(
     double beta,
     double delta_cut,
     xeno_giga_result_t *out_res);
+
+/* Entropy certificate measuring residual code density per non-empty bucket. */
+typedef struct {
+    double avg_support_log2;
+    double avg_density;
+    int    recommend_histogram;
+} xeno_giga_entropy_cert_t;
+
+XPV4S_API void xeno_giga_entropy_certificate(
+    const xeno_giga_ivf_t *g,
+    xeno_giga_entropy_cert_t *out_cert);
+
+/* Auto-dispatches to 256-bin histogram when avg_density >= 2.0, else direct scan over surviving buckets. */
+XPV4S_API void xeno_giga_query_thermo_auto(
+    const xeno_giga_ivf_t *g,
+    const float *Q,
+    double beta,
+    double delta_cut,
+    xeno_giga_result_t *out_res,
+    int *used_histogram_out);
 
 /* --------------------------------------------------------------------------
  * 3. XENO-TRILLION-40Q (Kronecker Bounded-Cut Dual-Bound Spin Glass Solver)
