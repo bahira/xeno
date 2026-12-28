@@ -1,0 +1,39 @@
+# XENO-M1 hybrid ShortConv+Attention backbone config
+# NOTE: Recipe code is MIT; base weights LiquidAI/LFM2-350M use LFM Open License v1.0
+# (NOT MIT/Apache-2.0 — check commercial revenue clause before redistributing merged weights).
+# Architecture: 10 ShortConv (conv_L_cache=3) + 6 full_attention layers [2,5,8,10,12,14], d=1024, head_dim=64.
+name: XENO-M1-LFM2-350M
+objective: general-v0.2
+backbone:
+  model_id: LiquidAI/LFM2-350M
+  trust_remote_code: false
+  expected_architectures: [ForCausalLM]
+adapter:
+  method: lora
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  # Verified exact tensor/module names from model.safetensors (self_attn uses out_proj, not o_proj).
+  target_modules: [q_proj, k_proj, v_proj, out_proj]
+training:
+  output_dir: runs/xeno-m1-lfm2-350m
+  sequence_length: 1024
+  micro_batch_size: 1
+  gradient_accumulation_steps: 16
+  learning_rate: 0.00005
+  warmup_ratio: 0.05
+  max_steps: 200
+  eval_steps: 25
+  val_ratio: 0.1
+  logging_steps: 10
+  save_steps: 100
+  assistant_only_loss: true
+  kv_cluster_weight: 0.05
+  seed: 42
+  bf16: true
+  gradient_checkpointing: true
+xeno_features:
+  lossless_weight_archive: true
+  integrity_receipts: true
+  custom_cuda_kernels: false
+  custom_attention: false

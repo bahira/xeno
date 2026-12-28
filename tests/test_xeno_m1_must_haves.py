@@ -18,9 +18,11 @@ from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 from xeno_frontier.export_standalone import export_tier1_standalone
 from xeno_frontier.kv_cluster_loss import KVClusterabilityLoss, measure_sign_free_bits
+from xeno_frontier.omega_decode import certified_envelope_sample, certify_logits_topk
 from xeno_frontier.receipts import generate_ed25519_keypair, verify_receipt
 from xeno_frontier.skydive_bridges import (
     AudioLatentBridge,
+    VideoLatentBridge,
     VisionLatentBridge,
     fit_procrustes_warm_start,
 )
@@ -70,6 +72,27 @@ class SpecAndConfigTests(unittest.TestCase):
     def test_backwards_compat_without_kv_cluster_weight(self) -> None:
         spec = XenoFrontierSpec("demo", "general-v0.2", BackboneSpec("org/model"))
         self.assertEqual(spec.training.kv_cluster_weight, 0.0)
+
+    def test_multi_backbone_stock_configs_valid(self) -> None:
+        expected = {
+            "xeno_m1_qwen3_06b.yaml": ("Qwen/Qwen3-0.6B", ("ForCausalLM",), "o_proj"),
+            "xeno_m1_qwen35_08b.yaml": (
+                "Qwen/Qwen3.5-0.8B",
+                ("ForConditionalGeneration",),
+                "o_proj",
+            ),
+            "xeno_m1_lfm2_350m.yaml": ("LiquidAI/LFM2-350M", ("ForCausalLM",), "out_proj"),
+        }
+        for fname, (model_id, archs, out_mod) in expected.items():
+            cfg_path = REPO_ROOT / "configs" / fname
+            self.assertTrue(cfg_path.is_file(), fname)
+            spec = from_mapping(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
+            self.assertEqual(spec.backbone.model_id, model_id)
+            self.assertEqual(spec.backbone.expected_architectures, archs)
+            self.assertIn(out_mod, spec.adapter.target_modules)
+            self.assertFalse(spec.backbone.trust_remote_code)
+            self.assertFalse(spec.xeno_features["custom_attention"])
+            self.assertGreater(spec.training.kv_cluster_weight, 0.0)
 
 
 class KVClusterLossTests(unittest.TestCase):
@@ -167,6 +190,58 @@ class SkydiveBridgesTests(unittest.TestCase):
         self.assertGreater(stats_v["cosine_gain"], 0.5)
         self.assertGreater(stats_v["cosine_after"], 0.95)
         self.assertLess(stats_v["elapsed_ms"], 1000.0)
+
+    def test_video_bridge_zero_drift_and_warm_start(self) -> None:
+        torch.manual_seed(5)
+        vid_b = VideoLatentBridge(in_dim=768, hidden_size=1024, temporal_kernel=3)
+        self.assertEqual(float(vid_b.alpha.item()), 0.0)
+        text_h = torch.randn(2, 16, 1024)
+        vid_f = torch.randn(2, 8, 768)
+        self.assertEqual(float((vid_b(vid_f, text_h) - text_h).abs().max().item()), 0.0)
+        vid_b(vid_f, text_h).sum().backward()
+        self.assertGreater(float(vid_b.alpha.grad.abs().sum().item()), 0.0)
+
+        rng = np.random.default_rng(19)
+        src = rng.standard_normal((64, 768))
+        proj = rng.standard_normal((768, 1024)) / math.sqrt(768)
+        dst = src @ proj
+        W, _, stats = fit_procrustes_warm_start(src, dst)
+        self.assertEqual(W.shape, (768, 1024))
+        self.assertGreater(stats["cosine_after"], 0.95)
+
+
+class OmegaDecodeTests(unittest.TestCase):
+    def test_certify_logits_topk_exact_and_slack(self) -> None:
+        rng = np.random.default_rng(23)
+        logits = rng.standard_normal(512)
+        logits[137] += 6.0
+        cert = certify_logits_topk(logits, k=1, scale_bits=16, slack_bits=0)
+        self.assertTrue(cert["verified"])
+        self.assertEqual(cert["argmax_cert"], 137)
+        self.assertEqual(cert["evals_used"], 0)
+
+        cert5 = certify_logits_topk(logits, k=5, scale_bits=16, slack_bits=4)
+        self.assertTrue(cert5["verified"])
+        self.assertTrue(cert5["top_k_covered"])
+        self.assertIn(137, cert5["support"])
+
+    def test_certified_envelope_sample_exact_law(self) -> None:
+        import random
+
+        exact = [1, 3, 6, 10]
+        lo = [0, 2, 4, 8]
+        hi = [3, 5, 8, 12]
+        rng = random.Random(42)
+        counts = [0, 0, 0, 0]
+        n_draws = 4000
+        for _ in range(n_draws):
+            idx, seen = certified_envelope_sample(lo, hi, exact, rng=rng)
+            self.assertIn(idx, (0, 1, 2, 3))
+            self.assertGreaterEqual(seen, 0)
+            counts[idx] += 1
+        # Expected: [200, 600, 1200, 2000]
+        for c, exp in zip(counts, [200, 600, 1200, 2000]):
+            self.assertLess(abs(c - exp), 140)
 
 
 class ExportStandaloneTests(unittest.TestCase):

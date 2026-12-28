@@ -148,6 +148,70 @@ class VisionLatentBridge(nn.Module):
         return out
 
 
+class VideoLatentBridge(nn.Module):
+    """Zero-drift gated video-to-LM latent bridge (temporal Conv1D + LN + GELU).
+
+    Accepts frame/patch embeddings of shape ``[B, T, in_dim]`` and applies a
+    depth-local temporal Conv1D mixer before projecting to ``hidden_size``,
+    scaled by a learnable gate ``alpha`` initialized to exact ``0.0``
+    (guaranteed ``0.000%`` text perplexity drift at init).
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 768,
+        hidden_size: int = 1024,
+        temporal_kernel: int = 3,
+    ) -> None:
+        super().__init__()
+        if in_dim < 1 or hidden_size < 1 or temporal_kernel < 1:
+            raise ValueError("in_dim, hidden_size, and temporal_kernel must be >= 1")
+        self.in_dim = int(in_dim)
+        self.hidden_size = int(hidden_size)
+        self.temporal_kernel = int(temporal_kernel)
+        pad = temporal_kernel // 2
+        self.temporal_conv = nn.Conv1d(
+            in_dim, in_dim, kernel_size=temporal_kernel, padding=pad, groups=1
+        )
+        self.act = nn.GELU()
+        self.norm = nn.LayerNorm(in_dim)
+        self.proj = nn.Linear(in_dim, hidden_size)
+        # Learnable gate initialized to exact 0.0 -> 0.000% text drift at init.
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def encode_ungated(self, video_feats: torch.Tensor) -> torch.Tensor:
+        if video_feats.ndim != 3 or video_feats.shape[-1] != self.in_dim:
+            raise ValueError(
+                f"Expected video_feats [B, T, {self.in_dim}], got {tuple(video_feats.shape)}"
+            )
+        t_len = video_feats.shape[1]
+        h = self.temporal_conv(video_feats.transpose(1, 2))[:, :, :t_len].transpose(1, 2)
+        h = self.norm(video_feats + self.act(h))
+        return self.proj(h)
+
+    def forward(
+        self,
+        video_feats: torch.Tensor | None = None,
+        text_hidden: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if video_feats is None:
+            if text_hidden is None:
+                raise ValueError("Provide at least one of video_feats or text_hidden")
+            return text_hidden
+
+        delta = self.alpha * self.encode_ungated(video_feats)
+        if text_hidden is None:
+            return delta
+        if text_hidden.ndim != 3 or text_hidden.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"Expected text_hidden [B, S, {self.hidden_size}], got {tuple(text_hidden.shape)}"
+            )
+        out = text_hidden.clone()
+        k = min(text_hidden.shape[1], delta.shape[1])
+        out[:, :k, :] = out[:, :k, :] + delta[:, :k, :]
+        return out
+
+
 def _mean_cosine(a: np.ndarray, b: np.ndarray, eps: float = 1e-12) -> float:
     na = np.linalg.norm(a, axis=1, keepdims=True)
     nb = np.linalg.norm(b, axis=1, keepdims=True)
