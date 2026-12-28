@@ -256,4 +256,56 @@ theorem int_mul_nonzero_of_nonzero (delta r : Int) (hd : delta ≠ 0) (hr : r �
   · exact hd h1
   · exact hr h2
 
+/-! ## 7. Ghost Operator (2 − U) Prime Escape, Valuation Windows & Quotient Saturation -/
+
+theorem ghost_2_sub_U_odd (n : Nat) (hn : 1 ≤ n) :
+    (2 ^ n - 1) % 2 = 1 := by
+  cases n with
+  | zero => omega
+  | succ k =>
+    have hpos : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+    rw [Nat.pow_succ]
+    omega
+
+theorem ghost_2_sub_U_coprime_2 (n : Nat) (hn : 1 ≤ n) :
+    Nat.gcd (2 ^ n - 1) 2 = 1 := by
+  rw [Nat.gcd_comm, Nat.gcd_rec, ghost_2_sub_U_odd n hn]
+  decide
+
+theorem ghost_fermat_factor (m : Nat) :
+    2 ^ (2 * m) - 1 = (2 ^ m - 1) * (2 ^ m + 1) := by
+  have hpow : 2 ^ (2 * m) = 2 ^ m * 2 ^ m := by
+    rw [Nat.two_mul, Nat.pow_add]
+  have hpos : 1 ≤ 2 ^ m := Nat.one_le_two_pow
+  have hle : 2 ^ m ≤ 2 ^ m * 2 ^ m := Nat.le_mul_of_pos_right (2 ^ m) hpos
+  have hexp : (2 ^ m - 1) * (2 ^ m + 1) = 2 ^ m * 2 ^ m - 1 := by
+    rw [Nat.mul_add, Nat.sub_mul]
+    simp only [Nat.mul_one, Nat.one_mul]
+    omega
+  rw [hpow, hexp]
+
+theorem odd_diff_two_coprime (a : Nat) (ha : a % 2 = 1) :
+    Nat.gcd a (a + 2) = 1 := by
+  have h1 : Nat.gcd a (a + 2) = Nat.gcd a 2 := by
+    rw [Nat.add_comm a 2, Nat.gcd_add_self_right]
+  rw [h1, Nat.gcd_comm, Nat.gcd_rec, ha]
+  decide
+
+theorem ghost_fermat_step_coprime (m : Nat) (hm : 1 ≤ m) :
+    Nat.gcd (2 ^ m - 1) (2 ^ m + 1) = 1 := by
+  have hpos : 1 ≤ 2 ^ m := Nat.one_le_two_pow
+  have heq : 2 ^ m + 1 = (2 ^ m - 1) + 2 := by omega
+  rw [heq]
+  exact odd_diff_two_coprime (2 ^ m - 1) (ghost_2_sub_U_odd m hm)
+
+theorem valuation_window_reject_sound (val ub_exp cut_exp : Int)
+    (h1 : val ≤ ub_exp) (h2 : ub_exp < cut_exp) :
+    val < cut_exp := by
+  omega
+
+theorem quotient_saturation_stop (s0 s1 : Nat)
+    (h1 : s0 ≤ s1) (h2 : s1 ≤ s0) :
+    s1 = s0 := by
+  omega
+
 end XenoAlgebraicJewels
