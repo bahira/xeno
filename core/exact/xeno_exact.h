@@ -94,6 +94,11 @@ XENO_EXACT_EXPORT int xeno_exact_freivalds_bf16_matvec_f61(
     size_t rows, size_t cols, uint64_t seed
 );
 
+/* 5E. OS CSPRNG 64-bit challenge seed (Linux getrandom / macOS arc4random / Win32 BCrypt / urandom) */
+XENO_EXACT_EXPORT int xeno_exact_os_csprng_u64(
+    uint64_t *out, const char **source_out
+);
+
 #ifdef __cplusplus
 }
 #endif

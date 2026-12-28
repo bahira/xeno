@@ -436,6 +436,159 @@ static void test_kv_rank_adaptive(void) {
     free(K0); free(K1);
 }
 
+/* ============================================================================
+ * Test 5: Entropy-Certificate Auto-Tuners (BITBUCKET & GIGA-1B)
+ * ============================================================================ */
+static void test_entropy_autotuners(void) {
+    printf("[5/5] Entropy-Certificate Auto-Tuners (BITBUCKET uniform/clustered + GIGA-1B small/large)...\n");
+    uint64_t rng = 0xE4740917ULL;
+
+    /* Part A: BITBUCKET clustered vs uniform */
+    {
+        const uint64_t N = 16384u;
+        uint64_t *c_codes = (uint64_t *)malloc((size_t)N * sizeof(uint64_t));
+        uint64_t *u_codes = (uint64_t *)malloc((size_t)N * sizeof(uint64_t));
+        CHECK(c_codes && u_codes, "malloc entropy bb codes");
+        if (c_codes && u_codes) {
+            uint64_t anchors[16];
+            for (int k = 0; k < 16; k++) anchors[k] = splitmix64(&rng);
+            for (uint64_t i = 0; i < N; i++) {
+                uint64_t c = anchors[i & 15u];
+                for (int b = 0; b < 2; b++) c ^= (1ULL << (splitmix64(&rng) & 63u));
+                c_codes[i] = c;
+                u_codes[i] = splitmix64(&rng);
+            }
+            float Q[64];
+            for (int d = 0; d < 64; d++) Q[d] = sm_randn(&rng);
+            const double beta = 1.5, delta_cut = 35.0;
+
+            xeno_bitbucket_t *bb_c = xeno_bb_create(c_codes, N, 1, NULL);
+            xeno_bitbucket_t *bb_u = xeno_bb_create(u_codes, N, 1, NULL);
+            CHECK(bb_c && bb_u, "xeno_bb_create entropy");
+            if (bb_c && bb_u) {
+                xeno_bb_entropy_cert_t cert_c, cert_u;
+                xeno_bb_entropy_certificate(bb_c, &cert_c);
+                xeno_bb_entropy_certificate(bb_u, &cert_u);
+
+                xeno_bb_result_t res_c, res_u;
+                int used_c = -1, used_u = -1;
+                xeno_bb_query_thermo_auto(bb_c, Q, beta, delta_cut, &res_c, &used_c);
+                xeno_bb_query_thermo_auto(bb_u, Q, beta, delta_cut, &res_u, &used_u);
+
+                /* Brute-force oracle for clustered */
+                double bf_mc = -1e300;
+                double *sc_c = (double *)malloc((size_t)N * sizeof(double));
+                double bf_mu = -1e300;
+                double *sc_u = (double *)malloc((size_t)N * sizeof(double));
+                for (uint64_t i = 0; i < N; i++) {
+                    double dc = 0.0, du = 0.0;
+                    for (int d = 0; d < 64; d++) {
+                        dc += (double)Q[d] * (((c_codes[i] >> d) & 1ULL) ? 1.0 : -1.0);
+                        du += (double)Q[d] * (((u_codes[i] >> d) & 1ULL) ? 1.0 : -1.0);
+                    }
+                    sc_c[i] = beta * dc;
+                    sc_u[i] = beta * du;
+                    if (sc_c[i] > bf_mc) bf_mc = sc_c[i];
+                    if (sc_u[i] > bf_mu) bf_mu = sc_u[i];
+                }
+                double zc = 0.0, zu = 0.0;
+                for (uint64_t i = 0; i < N; i++) {
+                    zc += exp(sc_c[i] - bf_mc);
+                    zu += exp(sc_u[i] - bf_mu);
+                }
+                double bf_lzc = bf_mc + log(zc);
+                double bf_lzu = bf_mu + log(zu);
+                free(sc_c); free(sc_u);
+
+                printf("      BITBUCKET clustered: free_ck=%.2f rec=%d used=%d merr=%.2e zerr=%.2e\n",
+                       cert_c.avg_free_bits_chunk, cert_c.recommend_bb, used_c,
+                       fabs(res_c.max_score - bf_mc), fabs(res_c.log_z - bf_lzc));
+                printf("      BITBUCKET uniform:   free_ck=%.2f rec=%d used=%d merr=%.2e zerr=%.2e\n",
+                       cert_u.avg_free_bits_chunk, cert_u.recommend_bb, used_u,
+                       fabs(res_u.max_score - bf_mu), fabs(res_u.log_z - bf_lzu));
+
+                CHECK(cert_c.recommend_bb == 1 && used_c == 1 &&
+                      fabs(res_c.max_score - bf_mc) < 1e-5 && fabs(res_c.log_z - bf_lzc) < 1e-5,
+                      "BITBUCKET clustered auto-tuner failed");
+                CHECK(cert_u.recommend_bb == 0 && used_u == 0 &&
+                      fabs(res_u.max_score - bf_mu) < 1e-5 && fabs(res_u.log_z - bf_lzu) < 1e-5 &&
+                      res_u.chunks_opened == res_u.chunks_total,
+                      "BITBUCKET uniform auto-tuner failed");
+            }
+            xeno_bb_destroy(bb_c);
+            xeno_bb_destroy(bb_u);
+        }
+        free(c_codes); free(u_codes);
+    }
+
+    /* Part B: GIGA-1B small (BSZ=64 uniform) vs large (BSZ=1024 clustered) */
+    {
+        const int D = 32;
+        float codebook[256 * 32];
+        for (int i = 0; i < 256 * D; i++) codebook[i] = sm_randn(&rng) * 0.25f;
+        float Q[32];
+        for (int d = 0; d < D; d++) Q[d] = sm_randn(&rng);
+        const double beta = 1.2, delta_cut = 24.0;
+
+        /* Small uniform buckets (NB=64, BSZ=64 -> density < 2.0) */
+        const uint32_t nb_s = 64u, bsz_s = 64u;
+        float *cent_s = (float *)malloc((size_t)nb_s * D * sizeof(float));
+        uint32_t *sz_s = (uint32_t *)malloc((size_t)nb_s * sizeof(uint32_t));
+        uint8_t *code_s = (uint8_t *)malloc((size_t)nb_s * bsz_s);
+        for (uint32_t b = 0; b < nb_s; b++) {
+            sz_s[b] = bsz_s;
+            for (int d = 0; d < D; d++) cent_s[(size_t)b * D + d] = sm_randn(&rng);
+            for (uint32_t i = 0; i < bsz_s; i++) code_s[(size_t)b * bsz_s + i] = (uint8_t)(splitmix64(&rng) & 0xFFu);
+        }
+        xeno_giga_ivf_t *gs = xeno_giga_create(cent_s, nb_s, sz_s, code_s, codebook, D);
+
+        /* Large clustered buckets (NB=16, BSZ=1024 -> density >= 2.0) */
+        const uint32_t nb_l = 16u, bsz_l = 1024u;
+        float *cent_l = (float *)malloc((size_t)nb_l * D * sizeof(float));
+        uint32_t *sz_l = (uint32_t *)malloc((size_t)nb_l * sizeof(uint32_t));
+        uint8_t *code_l = (uint8_t *)malloc((size_t)nb_l * bsz_l);
+        for (uint32_t b = 0; b < nb_l; b++) {
+            sz_l[b] = bsz_l;
+            for (int d = 0; d < D; d++) cent_l[(size_t)b * D + d] = sm_randn(&rng);
+            for (uint32_t i = 0; i < bsz_l; i++) code_l[(size_t)b * bsz_l + i] = (uint8_t)(splitmix64(&rng) & 0x3Fu);
+        }
+        xeno_giga_ivf_t *gl = xeno_giga_create(cent_l, nb_l, sz_l, code_l, codebook, D);
+
+        CHECK(gs && gl, "xeno_giga_create entropy");
+        if (gs && gl) {
+            xeno_giga_entropy_cert_t cs, cl;
+            xeno_giga_entropy_certificate(gs, &cs);
+            xeno_giga_entropy_certificate(gl, &cl);
+
+            xeno_giga_result_t ref_s, auto_s, ref_l, auto_l;
+            int used_hs = -1, used_hl = -1;
+            xeno_giga_query_thermo(gs, Q, beta, delta_cut, &ref_s);
+            xeno_giga_query_thermo_auto(gs, Q, beta, delta_cut, &auto_s, &used_hs);
+            xeno_giga_query_thermo(gl, Q, beta, delta_cut, &ref_l);
+            xeno_giga_query_thermo_auto(gl, Q, beta, delta_cut, &auto_l, &used_hl);
+
+            printf("      GIGA-1B BSZ=64:   density=%.2f rec=%d used=%d merr=%.2e zerr=%.2e\n",
+                   cs.avg_density, cs.recommend_histogram, used_hs,
+                   fabs(auto_s.max_score - ref_s.max_score), fabs(auto_s.log_z - ref_s.log_z));
+            printf("      GIGA-1B BSZ=1024: density=%.2f rec=%d used=%d merr=%.2e zerr=%.2e\n",
+                   cl.avg_density, cl.recommend_histogram, used_hl,
+                   fabs(auto_l.max_score - ref_l.max_score), fabs(auto_l.log_z - ref_l.log_z));
+
+            CHECK(cs.recommend_histogram == 0 && used_hs == 0 &&
+                  fabs(auto_s.max_score - ref_s.max_score) < 1e-11 &&
+                  fabs(auto_s.log_z - ref_s.log_z) < 1e-11,
+                  "GIGA-1B small uniform auto-tuner failed");
+            CHECK(cl.recommend_histogram == 1 && used_hl == 1 &&
+                  fabs(auto_l.max_score - ref_l.max_score) < 1e-11 &&
+                  fabs(auto_l.log_z - ref_l.log_z) < 1e-11,
+                  "GIGA-1B large clustered auto-tuner failed");
+        }
+        xeno_giga_destroy(gs); xeno_giga_destroy(gl);
+        free(cent_s); free(sz_s); free(code_s);
+        free(cent_l); free(sz_l); free(code_l);
+    }
+}
+
 int main(int argc, char **argv) {
     int scale_mode = 0;
     for (int i = 1; i < argc; i++) {
@@ -449,6 +602,7 @@ int main(int argc, char **argv) {
     test_giga_ivf(scale_mode);
     test_kronecker_ising(scale_mode);
     test_kv_rank_adaptive();
+    test_entropy_autotuners();
 
     printf("=== DONE in %.2f s | failures=%d ===\n", xeno_now_sec() - t0, g_fails);
     return g_fails == 0 ? 0 : 1;
