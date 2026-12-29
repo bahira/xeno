@@ -56,8 +56,16 @@ Ephemeral Ed25519 keys guarantee envelope integrity/non-malleability; long-term 
 
 Lossless BF16 storage is not lossy quantization. Report effective bits, exceptions, error distribution, and task-level quality separately.
 
+## v0.3 Status (`feature/frontier-v03`, `xeno_frontier v0.3.0`)
+XENO-FRONTIER v0.3 extends the v0.2 smoke harness with:
+- Full audit of PRs `#98`/`#103`/`#105`/`#107`/`#110`: [`docs/FRONTIER_V03_AUDIT.md`](FRONTIER_V03_AUDIT.md)
+- Technical architecture (training, resume, distillation, hybrid/MoE, optimization bridge, v2 receipts): [`docs/FRONTIER_V03_ARCHITECTURE.md`](FRONTIER_V03_ARCHITECTURE.md)
+- Measured CPU benchmarks & compatibility (`SmolLM2-135M-Instruct` train/resume/distill + `Qwen2.5-0.5B-Instruct` LoRA run + XENO optimizations; GPU `unverified_no_gpu`): [`docs/FRONTIER_V03_BENCHMARKS.md`](FRONTIER_V03_BENCHMARKS.md)
+- 12-step Colab T4 (`sm_75`) notebook: [`notebooks/XENO_FRONTIER_V03_COLAB.ipynb`](../notebooks/XENO_FRONTIER_V03_COLAB.ipynb)
+- Test suite: [`tests/test_xeno_frontier_v03.py`](../tests/test_xeno_frontier_v03.py) (`93/93` passed in full ML venv; `38` ran / `0` failed / `5` skipped cleanly in lightweight CI mode)
+
 ## Next Milestones
-1. Scale licensed multilingual SFT corpus and broaden held-out evaluation suite.
-2. Run `configs/xeno_frontier_qwen25_05b.yaml` on T4/A100 with pinned external Ed25519 signing key.
-3. Add preference optimization only after a stable, evaluated SFT baseline.
+1. Execute `notebooks/XENO_FRONTIER_V03_COLAB.ipynb` on a physical NVIDIA T4 (`sm_75`) to verify FP16 training and CUDA bridge benchmarks (`unverified_no_gpu` → `verified_gpu`).
+2. Scale licensed multilingual SFT corpus and broaden held-out evaluation suite.
+3. Run pinned-key long-run training for `configs/xeno_frontier_v03_qwen25_05b.yaml`.
 4. Evaluate `Qwen/Qwen3.5-35B-A3B-Base` on multi-GPU hardware only with documented compute/recovery plan.
