@@ -30,7 +30,7 @@ def _quantize_exact_int(logits: np.ndarray, scale_bits: int = 16) -> tuple[list[
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         raise ValueError("logits must be non-empty and finite")
     scale = 1 << scale_bits
-    return [int(round(float(v) * scale)) for v in arr], scale
+    return np.rint(arr * scale).astype(np.int64).tolist(), scale
 
 
 def _fallback_certified_topk(
@@ -47,14 +47,12 @@ def _fallback_certified_topk(
     n = len(lo_int)
     if k < 1 or k > n:
         raise ValueError(f"k={k} out of range [1, {n}]")
-    # Partition indices by descending upper bound; evaluate only overlapping frontier.
     lo_cur = [int(x) for x in lo_int]
     hi_cur = [int(x) for x in hi_int]
     evals = 0
 
     while True:
-        # k-th largest lower bound guarantees any candidate strictly below it cannot be top-k.
-        kth_lb = sorted(lo_cur, reverse=True)[k - 1]
+        kth_lb = max(lo_cur) if k == 1 else sorted(lo_cur, reverse=True)[k - 1]
         active = [i for i in range(n) if hi_cur[i] >= kth_lb]
         if len(active) <= k:
             return sorted(active, key=lambda i: (-lo_cur[i], i)), evals

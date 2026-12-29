@@ -1,0 +1,219 @@
+"""Unit tests for offline top-K distillation, exact speculative decoding & grounded loop."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
+from xeno_frontier.distill_topk import (
+    TeacherTopKCache,
+    TopKDistillationLoss,
+    extract_teacher_topk,
+)
+from xeno_frontier.self_improve_loop import (
+    EpisodicChunkPatch,
+    GroundedSelfImproveLoop,
+    OmegaConfidenceRouter,
+    mcnemar_acceptance_gate,
+)
+from xeno_frontier.speculative_decode import (
+    EarlyExitSelfSpeculator,
+    PairSpeculativeDecoder,
+    speculative_verify_step,
+)
+
+
+def _mini_qwen2(layers: int = 2, hidden: int = 64, vocab: int = 128, seed: int = 0) -> Qwen2ForCausalLM:
+    torch.manual_seed(seed)
+    cfg = Qwen2Config(
+        vocab_size=vocab,
+        hidden_size=hidden,
+        intermediate_size=hidden * 2,
+        num_hidden_layers=layers,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+    )
+    return Qwen2ForCausalLM(cfg).eval()
+
+
+class DistillTopKTests(unittest.TestCase):
+    def test_cache_roundtrip_and_loss_decreases(self) -> None:
+        torch.manual_seed(7)
+        teacher = _mini_qwen2(layers=3, seed=1)
+        student = _mini_qwen2(layers=2, seed=2)
+        ids = torch.randint(0, 128, (2, 8))
+        with torch.no_grad():
+            t_logits = teacher(input_ids=ids).logits
+        t_idx, t_val = extract_teacher_topk(t_logits, k=16)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "teacher_topk.npz"
+            cache = TeacherTopKCache(ids.numpy(), t_idx, t_val, teacher_model_id="mini-3L")
+            meta = cache.save(p)
+            self.assertEqual(meta["k"], 16)
+            loaded = TeacherTopKCache.load(p, verify_digest=True)
+            self.assertTrue(np.array_equal(loaded.topk_indices, t_idx))
+            self.assertEqual(loaded.teacher_model_id, "mini-3L")
+
+        loss_fn = TopKDistillationLoss(temperature=2.0, alpha_kd=0.7)
+        student.train()
+        opt = torch.optim.Adam(student.parameters(), lr=1e-2)
+        losses = []
+        t_idx_t = torch.from_numpy(t_idx)
+        t_val_t = torch.from_numpy(t_val)
+        for _ in range(10):
+            opt.zero_grad()
+            s_logits = student(input_ids=ids).logits
+            loss = loss_fn(s_logits, t_idx_t, t_val_t, labels=ids)
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.item()))
+        self.assertLess(losses[-1], losses[0])
+
+
+class SpeculativeDecodeTests(unittest.TestCase):
+    def test_verify_step_greedy_and_rejection(self) -> None:
+        # Target prefers tokens [10, 20, 30, 40].
+        t_logits = np.full((4, 64), -5.0)
+        for r, tok in enumerate([10, 20, 30, 40]):
+            t_logits[r, tok] = 8.0
+
+        res = speculative_verify_step(0, [10, 20, 99], [0.9, 0.9, 0.9], t_logits, mode="greedy")
+        self.assertEqual(res["emitted_tokens"], [10, 20, 30])
+        self.assertEqual(res["accepted_count"], 2)
+        self.assertTrue(res["omega_cert"]["verified"])
+
+        rng = np.random.default_rng(123)
+        res_rej = speculative_verify_step(
+            0, [10, 20, 30], [0.99, 0.99, 0.99], t_logits, mode="rejection", rng=rng
+        )
+        self.assertGreaterEqual(len(res_rej["emitted_tokens"]), 1)
+
+    def test_early_exit_exact_match_mini_qwen2(self) -> None:
+        model = _mini_qwen2(layers=4, hidden=64, vocab=128, seed=9)
+        prompt = torch.tensor([[1, 5, 12, 7, 3]], dtype=torch.long)
+
+        # Standard full-depth greedy baseline.
+        seq = prompt.clone()
+        baseline = []
+        with torch.no_grad():
+            for _ in range(10):
+                tok = int(torch.argmax(model(input_ids=seq, use_cache=False).logits[0, -1]).item())
+                baseline.append(tok)
+                seq = torch.cat([seq, torch.tensor([[tok]])], dim=1)
+
+        spec = EarlyExitSelfSpeculator(model, draft_layers=2)
+        out = spec.generate_exact(prompt, max_new_tokens=10, draft_k=3, omega_certify=True)
+        self.assertEqual(out["generated_ids"], baseline)
+        self.assertEqual(out["omega_certs_verified"], out["omega_certs_total"])
+
+    def test_pair_speculative_exact_match(self) -> None:
+        draft = _mini_qwen2(layers=2, hidden=64, vocab=128, seed=3)
+        target = _mini_qwen2(layers=3, hidden=64, vocab=128, seed=4)
+        prompt = torch.tensor([[2, 4, 6, 8]], dtype=torch.long)
+        seq = prompt.clone()
+        baseline = []
+        with torch.no_grad():
+            for _ in range(8):
+                tok = int(torch.argmax(target(input_ids=seq, use_cache=False).logits[0, -1]).item())
+                baseline.append(tok)
+                seq = torch.cat([seq, torch.tensor([[tok]])], dim=1)
+        out = PairSpeculativeDecoder(draft, target).generate_exact(prompt, max_new_tokens=8, draft_k=3)
+        self.assertEqual(out["generated_ids"], baseline)
+
+
+class GroundedSelfImproveTests(unittest.TestCase):
+    def test_escalation_episodic_patch_mirror_guard_and_leak_block(self) -> None:
+        rng = np.random.default_rng(1)
+        k_weak = rng.standard_normal(32)
+        k_clean = rng.standard_normal(32)
+        eval_spec = {"type": "exact_answer", "answer": "42"}
+
+        frozen_eval = [
+            {
+                "id": "frozen1",
+                "messages": [
+                    {"role": "user", "content": "Secret eval prompt"},
+                    {"role": "assistant", "content": "42"},
+                ],
+            }
+        ]
+        loop = GroundedSelfImproveLoop(
+            OmegaConfidenceRouter(margin_threshold=0.5, conf_threshold=0.65),
+            EpisodicChunkPatch(dim=32, sim_threshold=0.88),
+            frozen_eval_records=frozen_eval,
+        )
+
+        flat_logits = np.zeros(32)
+        # 1. Weak teacher answer rejected by external grounder (anti-Mirror-Loop!).
+        r_bad = loop.step(
+            record_id="t1",
+            prompt="What is 6*7?",
+            key_vec=k_weak,
+            student_answer="41",
+            student_logits=flat_logits,
+            teacher_fn=lambda: "43",
+            eval_spec=eval_spec,
+        )
+        self.assertEqual(r_bad["source"], "teacher_rejected_ungrounded")
+        self.assertEqual(len(loop.memory), 0)
+
+        # 2. Grounded teacher answer accepted, patched live, added to replay.
+        r_ok = loop.step(
+            record_id="t1",
+            prompt="What is 6*7?",
+            key_vec=k_weak,
+            student_answer="41",
+            student_logits=flat_logits,
+            teacher_fn=lambda: "42",
+            eval_spec=eval_spec,
+        )
+        self.assertEqual(r_ok["source"], "teacher_verified_patched")
+        self.assertTrue(r_ok["patched"])
+        self.assertTrue(r_ok["replayed"])
+
+        # 3. Repeated query hits 1-chunk episodic memory immediately (0 escalation).
+        r_mem = loop.step(
+            record_id="t1b",
+            prompt="What is 6*7?",
+            key_vec=k_weak + 0.01 * rng.standard_normal(32),
+            student_answer="WRONG",
+            student_logits=flat_logits,
+            teacher_fn=lambda: (_ for _ in ()).throw(AssertionError("should not escalate")),
+            eval_spec=eval_spec,
+        )
+        self.assertEqual(r_mem["source"], "episodic_patch")
+        self.assertTrue(r_mem["passed"])
+
+        # 4. Frozen eval prompt blocked from replay buffer.
+        r_leak = loop.step(
+            record_id="leak1",
+            prompt="Secret eval prompt",
+            key_vec=k_clean,
+            student_answer="0",
+            student_logits=flat_logits,
+            teacher_fn=lambda: "42",
+            eval_spec=eval_spec,
+        )
+        self.assertFalse(r_leak["replayed"])
+        self.assertEqual(loop.stats["eval_leak_blocked"], 1)
+
+    def test_mcnemar_gate_decisions(self) -> None:
+        acc = mcnemar_acceptance_gate([False] * 12 + [True] * 8, [True] * 11 + [False] * 1 + [True] * 8)
+        self.assertEqual(acc["decision"], "ACCEPT")
+        self.assertLess(acc["p_value"], 0.05)
+
+        rej = mcnemar_acceptance_gate([True] * 12 + [False] * 8, [False] * 11 + [True] * 1 + [False] * 8)
+        self.assertEqual(rej["decision"], "REJECT")
+
+        abst = mcnemar_acceptance_gate([False, False, True, True], [True, False, True, True])
+        self.assertEqual(abst["decision"], "ABSTAIN_UNDERPOWERED")
+
+
+if __name__ == "__main__":
+    unittest.main()
