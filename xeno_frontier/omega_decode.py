@@ -30,7 +30,10 @@ def _quantize_exact_int(logits: np.ndarray, scale_bits: int = 16) -> tuple[list[
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         raise ValueError("logits must be non-empty and finite")
     scale = 1 << scale_bits
-    return np.rint(arr * scale).astype(np.int64).tolist(), scale
+    scaled = np.rint(arr * scale)
+    if float(np.max(np.abs(scaled))) >= float(1 << 62):
+        raise ValueError(f"logits overflow int64 at scale_bits={scale_bits}")
+    return scaled.astype(np.int64).tolist(), scale
 
 
 def _fallback_certified_topk(

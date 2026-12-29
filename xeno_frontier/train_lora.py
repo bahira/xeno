@@ -48,10 +48,9 @@ def _archive_lora_v7(model: Any, out_path: Path) -> dict[str, Any]:
     import numpy as np
     import torch
 
-    repo_xeno_py = Path(__file__).resolve().parent.parent / "xeno_py"
-    if str(repo_xeno_py) not in sys.path:
-        sys.path.insert(0, str(repo_xeno_py))
-    from xeno_py.v7 import compress_bf16, decompress_bf16
+    from .export_standalone import _load_v7_codec
+
+    compress_bf16, decompress_bf16 = _load_v7_codec()
 
     chunks: list[np.ndarray] = []
     index: list[dict[str, Any]] = []
@@ -302,12 +301,15 @@ def main() -> int:
     if spec.training.kv_cluster_weight > 0.0:
         from .kv_cluster_loss import KVClusterabilityLoss
 
-        head_dim = int(getattr(model.config, "head_dim", 0) or 64)
+        lm_cfg = getattr(model.config, "text_config", model.config)
+        head_dim = int(getattr(lm_cfg, "head_dim", 0) or getattr(model.config, "head_dim", 0) or 0)
         if not head_dim:
-            hidden_sz = int(getattr(model.config, "hidden_size", 0) or 0)
-            n_heads = int(getattr(model.config, "num_attention_heads", 0) or 0)
+            hidden_sz = int(getattr(lm_cfg, "hidden_size", 0) or 0)
+            n_heads = int(getattr(lm_cfg, "num_attention_heads", 0) or 0)
             if hidden_sz and n_heads:
                 head_dim = hidden_sz // n_heads
+            else:
+                head_dim = 64
         kv_reg = KVClusterabilityLoss(dim=head_dim, n_clusters=16).to(device)
         kv_weight = float(spec.training.kv_cluster_weight)
 
@@ -322,7 +324,9 @@ def main() -> int:
                         captured.append(t.reshape(-1, head_dim))
 
                 for name, mod in m.named_modules():
-                    if name.endswith("k_proj") and isinstance(mod, torch.nn.Linear):
+                    if name.endswith("k_proj") and (
+                        isinstance(mod, torch.nn.Linear) or hasattr(mod, "base_layer")
+                    ):
                         hooks.append(mod.register_forward_hook(_hook))
                 try:
                     if return_outputs:

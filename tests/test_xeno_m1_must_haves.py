@@ -9,12 +9,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import yaml
-from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+import pytest
+
+np = pytest.importorskip("numpy")
+torch = pytest.importorskip("torch")
+nn = torch.nn
+F = torch.nn.functional
+yaml = pytest.importorskip("yaml")
+transformers = pytest.importorskip("transformers")
+AutoModelForCausalLM = transformers.AutoModelForCausalLM
+Qwen2Config = transformers.Qwen2Config
+Qwen2ForCausalLM = transformers.Qwen2ForCausalLM
 
 from xeno_frontier.export_standalone import export_tier1_standalone
 from xeno_frontier.kv_cluster_loss import KVClusterabilityLoss, measure_sign_free_bits

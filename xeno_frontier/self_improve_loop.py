@@ -168,7 +168,7 @@ def mcnemar_acceptance_gate(
     elif p_val < alpha and b10 > b01:
         decision = "REJECT"
     else:
-        decision = "ABSTAIN_UNDERPOWERED" if abs(net_gain) <= 1 else "REJECT"
+        decision = "ABSTAIN_UNDERPOWERED"
 
     return {
         "decision": decision,
@@ -221,15 +221,14 @@ class GroundedSelfImproveLoop:
     ) -> dict[str, Any]:
         self.stats["queries"] += 1
 
-        # 1. Instant 1-chunk episodic patch memory (0 weight updates).
+        # 1. Instant 1-chunk episodic patch memory (0 weight updates; verify against eval_spec).
         hit = self.memory.query(key_vec)
-        if hit is not None:
-            ok = grade_response(hit["verified_answer"], eval_spec)
+        if hit is not None and grade_response(hit["verified_answer"], eval_spec):
             self.stats["memory_hits"] += 1
             return {
                 "source": "episodic_patch",
                 "answer": hit["verified_answer"],
-                "passed": bool(ok),
+                "passed": True,
                 "memory_similarity": hit["similarity"],
                 "escalated": False,
                 "patched": False,

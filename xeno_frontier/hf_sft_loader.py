@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .dataset import check_zero_overlap, load_sft_records
+from .dataset import check_zero_overlap, load_sft_records, prompt_fingerprint
 
 PRESET_DATASETS: dict[str, list[tuple[str, str, str, str, float]]] = {
     # (hf_id, split, domain, license_tag, weight)
@@ -117,9 +117,14 @@ def build_clean_sft_jsonl(
 
     frozen_records: list[dict[str, Any]] = []
     frozen_prompts: set[str] = set()
-    if frozen_eval_path is not None and Path(frozen_eval_path).is_file():
-        frozen_records, _ = load_sft_records(frozen_eval_path, deduplicate=True)
+    frozen_fps: set[str] = set()
+    if frozen_eval_path is not None:
+        fp = Path(frozen_eval_path)
+        if not fp.is_file():
+            raise FileNotFoundError(f"frozen_eval_path not found: {fp}")
+        frozen_records, _ = load_sft_records(fp, deduplicate=True)
         for rec in frozen_records:
+            frozen_fps.add(prompt_fingerprint(rec))
             u = _extract_user_text(rec["messages"])
             if u:
                 frozen_prompts.add(_norm_prompt(u))
@@ -141,7 +146,7 @@ def build_clean_sft_jsonl(
         if not p_key:
             dropped_invalid += 1
             continue
-        if p_key in frozen_prompts:
+        if p_key in frozen_prompts or prompt_fingerprint(norm) in frozen_fps:
             dropped_eval_overlap += 1
             continue
         if p_key in seen_prompts:
@@ -179,23 +184,50 @@ def export_hf_preset_jsonl(
     """Stream one of ``PRESET_DATASETS`` from Hugging Face Hub into clean JSONL."""
     if preset not in PRESET_DATASETS:
         raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(PRESET_DATASETS)}")
+    if max_samples < 1:
+        raise ValueError("max_samples must be >= 1")
     from datasets import load_dataset
 
+    frozen_prompts: set[str] = set()
+    frozen_fps: set[str] = set()
+    if frozen_eval_path is not None:
+        fp = Path(frozen_eval_path)
+        if not fp.is_file():
+            raise FileNotFoundError(f"frozen_eval_path not found: {fp}")
+        frozen_records, _ = load_sft_records(fp, deduplicate=True)
+        for rec in frozen_records:
+            frozen_fps.add(prompt_fingerprint(rec))
+            u = _extract_user_text(rec["messages"])
+            if u:
+                frozen_prompts.add(_norm_prompt(u))
+
     specs = PRESET_DATASETS[preset]
+    total_w = sum(s[4] for s in specs) or 1.0
+    quotas = [max(1, int(round(max_samples * (s[4] / total_w)))) for s in specs]
+    # Trim or pad last source so quotas sum cleanly to max_samples when max_samples >= len(specs).
+    if max_samples >= len(specs):
+        quotas[-1] = max(1, quotas[-1] + (max_samples - sum(quotas)))
+
     collected: list[dict[str, Any]] = []
-    for hf_id, split, domain, lic, weight in specs:
-        quota = max(1, int(round(max_samples * weight)))
-        # Fetch extra rows to absorb invalid/duplicate/overlap filtering.
+    seen_prompts: set[str] = set()
+    for (hf_id, split, domain, lic, _weight), quota in zip(specs, quotas):
+        if len(collected) >= max_samples:
+            break
         fetch_cap = int(quota * 1.4) + 20
+        src_kept = 0
         ds = load_dataset(hf_id, split=split, streaming=True)
         for j, raw in enumerate(ds):
-            if j >= fetch_cap:
+            if j >= fetch_cap or src_kept >= quota or len(collected) >= max_samples:
                 break
             norm = normalize_hf_chat_row(raw, idx=len(collected), domain=domain, license_tag=lic)
-            if norm is not None:
-                collected.append(norm)
-                if len(collected) >= max_samples and len(specs) == 1:
-                    break
+            if norm is None:
+                continue
+            p_key = _norm_prompt(_extract_user_text(norm["messages"]))
+            if not p_key or p_key in seen_prompts or p_key in frozen_prompts or prompt_fingerprint(norm) in frozen_fps:
+                continue
+            seen_prompts.add(p_key)
+            collected.append(norm)
+            src_kept += 1
 
     stats = build_clean_sft_jsonl(
         collected,

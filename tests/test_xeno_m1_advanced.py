@@ -5,9 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
-import torch
-from transformers import Qwen2Config, Qwen2ForCausalLM
+import pytest
+
+np = pytest.importorskip("numpy")
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+Qwen2Config = transformers.Qwen2Config
+Qwen2ForCausalLM = transformers.Qwen2ForCausalLM
 
 from xeno_frontier.distill_topk import (
     TeacherTopKCache,
@@ -60,6 +64,12 @@ class DistillTopKTests(unittest.TestCase):
             loaded = TeacherTopKCache.load(p, verify_digest=True)
             self.assertTrue(np.array_equal(loaded.topk_indices, t_idx))
             self.assertEqual(loaded.teacher_model_id, "mini-3L")
+
+            # Fail closed when sha256_digest is absent and verify_digest=True.
+            p_nodig = Path(td) / "no_digest.npz"
+            np.savez_compressed(str(p_nodig), input_ids=ids.numpy(), topk_indices=t_idx, topk_logits=t_val)
+            with self.assertRaises(ValueError):
+                TeacherTopKCache.load(p_nodig, verify_digest=True)
 
         loss_fn = TopKDistillationLoss(temperature=2.0, alpha_kd=0.7)
         student.train()
@@ -126,6 +136,8 @@ class SpeculativeDecodeTests(unittest.TestCase):
                 seq = torch.cat([seq, torch.tensor([[tok]])], dim=1)
         out = PairSpeculativeDecoder(draft, target).generate_exact(prompt, max_new_tokens=8, draft_k=3)
         self.assertEqual(out["generated_ids"], baseline)
+        self.assertEqual(out["omega_certs_verified"], out["omega_certs_total"])
+        self.assertEqual(out["omega_certs_total"], out["target_forward_passes"])
 
 
 class GroundedSelfImproveTests(unittest.TestCase):
@@ -191,6 +203,20 @@ class GroundedSelfImproveTests(unittest.TestCase):
         self.assertEqual(r_mem["source"], "episodic_patch")
         self.assertTrue(r_mem["passed"])
 
+        # 3b. Vector collision with a different eval_spec falls through instead of returning wrong answer.
+        r_col = loop.step(
+            record_id="t1c",
+            prompt="What is 6*8?",
+            key_vec=k_weak,
+            student_answer="WRONG",
+            student_logits=flat_logits,
+            teacher_fn=lambda: "48",
+            eval_spec={"type": "exact_answer", "answer": "48"},
+        )
+        self.assertEqual(r_col["source"], "teacher_verified_patched")
+        self.assertEqual(r_col["answer"], "48")
+        self.assertTrue(r_col["passed"])
+
         # 4. Frozen eval prompt blocked from replay buffer.
         r_leak = loop.step(
             record_id="leak1",
@@ -214,6 +240,17 @@ class GroundedSelfImproveTests(unittest.TestCase):
 
         abst = mcnemar_acceptance_gate([False, False, True, True], [True, False, True, True])
         self.assertEqual(abst["decision"], "ABSTAIN_UNDERPOWERED")
+
+        # Non-significant positive gain (+4, p=0.21875) must abstain, not reject.
+        ns_pos = mcnemar_acceptance_gate([False] * 5 + [True] * 1, [True] * 5 + [False] * 1)
+        self.assertEqual(ns_pos["decision"], "ABSTAIN_UNDERPOWERED")
+        self.assertGreaterEqual(ns_pos["p_value"], 0.05)
+
+    def test_omega_decode_overflow_guard(self) -> None:
+        from xeno_frontier.omega_decode import certify_logits_topk
+
+        with self.assertRaises(ValueError):
+            certify_logits_topk(np.array([0.0, 1e16]), k=1, scale_bits=16)
 
 
 class HFSFTLoaderTests(unittest.TestCase):
@@ -247,6 +284,9 @@ class HFSFTLoaderTests(unittest.TestCase):
             self.assertEqual(stats["dropped_eval_overlap"], 1)
             self.assertEqual(stats["dropped_dups"], 1)
             self.assertEqual(stats["dropped_invalid"], 1)
+
+            with self.assertRaises(FileNotFoundError):
+                build_clean_sft_jsonl(rows, out_p, frozen_eval_path=Path(td) / "missing.jsonl", max_samples=10)
 
 
 if __name__ == "__main__":

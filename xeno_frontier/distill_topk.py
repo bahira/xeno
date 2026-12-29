@@ -88,8 +88,8 @@ class TeacherTopKCache:
             input_ids=self.input_ids,
             topk_indices=self.topk_indices,
             topk_logits=self.topk_logits,
-            teacher_model_id=np.asarray([self.teacher_model_id], dtype=object),
-            sha256_digest=np.asarray([digest], dtype=object),
+            teacher_model_id=np.asarray([self.teacher_model_id], dtype=str),
+            sha256_digest=np.asarray([digest], dtype=str),
         )
         disk_bytes = out.stat().st_size
         return {
@@ -106,7 +106,7 @@ class TeacherTopKCache:
 
     @classmethod
     def load(cls, path: str | Path, *, verify_digest: bool = True) -> "TeacherTopKCache":
-        data = np.load(str(path), allow_pickle=True)
+        data = np.load(str(path), allow_pickle=False)
         teacher_id = str(data["teacher_model_id"][0]) if "teacher_model_id" in data else "unknown"
         declared = str(data["sha256_digest"][0]) if "sha256_digest" in data else None
         inst = cls(
@@ -116,7 +116,9 @@ class TeacherTopKCache:
             teacher_model_id=teacher_id,
             sha256_digest=declared,
         )
-        if verify_digest and declared is not None:
+        if verify_digest:
+            if declared is None:
+                raise ValueError("TeacherTopKCache missing sha256_digest")
             actual = inst._compute_digest()
             if actual != declared:
                 raise ValueError(f"TeacherTopKCache SHA-256 mismatch: {actual} != {declared}")

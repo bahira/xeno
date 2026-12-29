@@ -281,6 +281,8 @@ class PairSpeculativeDecoder:
         total_drafted = 0
         total_accepted = 0
         target_steps = 0
+        omega_certs_ok = 0
+        omega_certs_total = 0
 
         while len(generated) < max_new_tokens:
             k_step = min(int(draft_k), max_new_tokens - len(generated))
@@ -309,6 +311,10 @@ class PairSpeculativeDecoder:
                 mode="greedy",
                 omega_certify=omega_certify,
             )
+            if omega_certify and res["omega_cert"] is not None:
+                omega_certs_total += 1
+                if res["omega_cert"]["verified"]:
+                    omega_certs_ok += 1
             total_drafted += res["draft_len"]
             total_accepted += res["accepted_count"]
             emitted = res["emitted_tokens"][: max_new_tokens - len(generated)]
@@ -325,4 +331,6 @@ class PairSpeculativeDecoder:
             "draft_tokens_proposed": total_drafted,
             "draft_tokens_accepted": total_accepted,
             "acceptance_rate": round(total_accepted / float(max(1, total_drafted)), 4),
+            "omega_certs_verified": omega_certs_ok,
+            "omega_certs_total": omega_certs_total,
         }
