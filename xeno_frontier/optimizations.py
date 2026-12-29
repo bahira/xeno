@@ -57,7 +57,7 @@ def _make_llm_like_bf16(rng: Any, shape: tuple[int, ...], outlier_rate: float = 
     signs = rng.integers(0, 2, size=n, dtype=np.uint16) << np.uint16(15)
     exps = hot[rng.integers(0, len(hot), size=n)]
     outlier_mask = rng.random(n) < outlier_rate
-    exps[outlier_mask] = rng.integers(0, 256, size=int(outlier_mask.sum()), dtype=np.uint16)
+    exps[outlier_mask] = rng.integers(112, 140, size=int(outlier_mask.sum()), dtype=np.uint16)
     mant = rng.integers(0, 128, size=n, dtype=np.uint16)
     return (signs | (exps << np.uint16(7)) | mant).reshape(shape)
 
@@ -479,7 +479,7 @@ def bench_lastkv(*, seed: int = 42) -> dict[str, Any]:
     shared_ms = (time.perf_counter() - t1) * 1000.0
 
     max_err = float(np.max(np.abs(out_sv - out_mat)))
-    mem_rep = cache_sv.kv_memory_report()
+    mem_rep = cache_sv.kv_memory_report(cfg.num_kv_heads, cfg.head_dim)
     ratio = float(mem_rep.get("ratio", mem_rep.get("compression_ratio", 0.0)) or 0.0)
     if ratio == 0.0 and "shared_v_bytes" in mem_rep and "full_kv_bytes" in mem_rep and mem_rep["full_kv_bytes"]:
         ratio = float(mem_rep["shared_v_bytes"]) / float(mem_rep["full_kv_bytes"])

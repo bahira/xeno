@@ -223,6 +223,15 @@ class HybridBackboneWrapper:
             return torch.tensor(0.0)
         return sum(losses) / len(losses)
 
+    def eval(self) -> "HybridBackboneWrapper":
+        return self.train(False)
+
+    def train(self, mode: bool = True) -> "HybridBackboneWrapper":
+        self.model.train(mode)
+        for mod in self.moe_modules.values():
+            mod.train(mode)
+        return self
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.model(*args, **kwargs)
 
