@@ -303,6 +303,25 @@ class ExportStandaloneTests(unittest.TestCase):
             del reloaded
             gc.collect()
 
+    def test_export_streaming_bf16_save_dtype(self) -> None:
+        base = _mini_qwen2(hidden_size=128)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "bf16_export"
+            res = export_tier1_standalone(
+                base,
+                tokenizer=None,
+                out_dir=out_dir,
+                archive_v7=True,
+                save_dtype=torch.bfloat16,
+            )
+            self.assertTrue((out_dir / "model_v7.xeno").is_file())
+            self.assertEqual((out_dir / "model_v7.xeno").read_bytes()[:4], b"XV7A")
+            self.assertTrue(res["v7_archive"]["v7_bit_exact"])
+            self.assertEqual(
+                hashlib.sha256((out_dir / "model_v7.xeno").read_bytes()).hexdigest(),
+                res["v7_archive"]["archive_sha256"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

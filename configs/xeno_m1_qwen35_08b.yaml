@@ -13,7 +13,8 @@ adapter:
   rank: 16
   alpha: 32
   dropout: 0.05
-  target_modules: [q_proj, k_proj, v_proj, o_proj]
+  # Include MLP projections so hybrid models train reasoning/math circuits (not just 6 full_attn layers).
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 training:
   output_dir: runs/xeno-m1-qwen35-08b
   sequence_length: 1024
