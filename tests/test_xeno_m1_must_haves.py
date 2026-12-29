@@ -81,6 +81,11 @@ class SpecAndConfigTests(unittest.TestCase):
                 ("ForConditionalGeneration",),
                 "o_proj",
             ),
+            "xeno_m1_qwen35_2b.yaml": (
+                "Qwen/Qwen3.5-2B",
+                ("ForConditionalGeneration",),
+                "o_proj",
+            ),
             "xeno_m1_lfm2_350m.yaml": ("LiquidAI/LFM2-350M", ("ForCausalLM",), "out_proj"),
         }
         for fname, (model_id, archs, out_mod) in expected.items():

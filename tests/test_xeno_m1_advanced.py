@@ -14,6 +14,7 @@ from xeno_frontier.distill_topk import (
     TopKDistillationLoss,
     extract_teacher_topk,
 )
+from xeno_frontier.hf_sft_loader import build_clean_sft_jsonl, normalize_hf_chat_row
 from xeno_frontier.self_improve_loop import (
     EpisodicChunkPatch,
     GroundedSelfImproveLoop,
@@ -213,6 +214,39 @@ class GroundedSelfImproveTests(unittest.TestCase):
 
         abst = mcnemar_acceptance_gate([False, False, True, True], [True, False, True, True])
         self.assertEqual(abst["decision"], "ABSTAIN_UNDERPOWERED")
+
+
+class HFSFTLoaderTests(unittest.TestCase):
+    def test_normalize_and_zero_overlap_filter(self) -> None:
+        r1 = normalize_hf_chat_row(
+            {"conversations": [{"from": "human", "value": "Hi"}, {"from": "gpt", "value": "Hello"}]},
+            idx=0,
+            domain="general",
+            license_tag="apache-2.0",
+        )
+        self.assertIsNotNone(r1)
+        assert r1 is not None
+        self.assertEqual(r1["messages"][-1]["role"], "assistant")
+
+        with tempfile.TemporaryDirectory() as td:
+            frozen_p = Path(td) / "frozen.jsonl"
+            frozen_p.write_text(
+                '{"id":"f1","domain":"reasoning","license":"MIT","messages":[{"role":"system","content":"s"},{"role":"user","content":"Secret eval prompt"},{"role":"assistant","content":"42"}]}\n',
+                encoding="utf-8",
+            )
+            out_p = Path(td) / "clean.jsonl"
+            rows = [
+                {"instruction": "Secret eval prompt", "output": "42"},
+                {"instruction": "Unique prompt 1", "output": "Answer 1"},
+                {"instruction": "unique   prompt 1", "output": "Duplicate"},
+                {"instruction": "", "output": "Invalid"},
+                {"instruction": "Unique prompt 2", "output": "Answer 2"},
+            ]
+            stats = build_clean_sft_jsonl(rows, out_p, frozen_eval_path=frozen_p, max_samples=10)
+            self.assertEqual(stats["kept"], 2)
+            self.assertEqual(stats["dropped_eval_overlap"], 1)
+            self.assertEqual(stats["dropped_dups"], 1)
+            self.assertEqual(stats["dropped_invalid"], 1)
 
 
 if __name__ == "__main__":
