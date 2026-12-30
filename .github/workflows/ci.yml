@@ -64,6 +64,11 @@ jobs:
           # SplitZip BF16/FP8, AdaCode, ZipFusion slab pool & fused Nibble-12b attention
           gcc -O3 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG -Icore tests/test_zipkv.c -o /tmp/test_zipkv -lm
           /tmp/test_zipkv
+          # Pre-RoPE Gauge, Identity-A Value Centering, Block-64 FWHT, Q3-GAUSS & XGV1 (AVX2 + scalar)
+          gcc -O3 -mavx2 -mfma -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG -Icore tests/test_kv_gauge.c -o /tmp/test_kv_gauge_avx2 -lm
+          /tmp/test_kv_gauge_avx2
+          gcc -O2 -DXENO_FORCE_SCALAR=1 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG -Icore tests/test_kv_gauge.c -o /tmp/test_kv_gauge_scalar -lm
+          /tmp/test_kv_gauge_scalar
           # the certified silu inside the bench must stay inside its proved bound too
           gcc -O3 -mavx2 -mfma -Icore benchmarks/bench_silu_kernel.c -o /tmp/bench_silu -lm
           /tmp/bench_silu
@@ -136,6 +141,9 @@ jobs:
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -mavx2 -mbmi2 -mfma -fopenmp \
               tests/fuzz_xeno.c -I core -o /tmp/fuzz_xeno -lm
           /tmp/fuzz_xeno
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -mavx2 -mfma -ffp-contract=off \
+              -Wall -Wextra -Werror -std=c99 tests/test_kv_gauge.c -I core -o /tmp/test_kv_gauge_asan -lm
+          /tmp/test_kv_gauge_asan
       - name: Fuzz harness (libFuzzer, bounded 60 s)
         run: |
           clang -O1 -g -fsanitize=fuzzer,address,undefined -mavx2 -mbmi2 -mfma -DFUZZ_LIBFUZZER \
@@ -364,6 +372,7 @@ jobs:
             tests/test_gb10_receipt_gate.py \
             tests/test_xeno_frontier_spec.py tests/test_xeno_frontier_e2e.py \
             tests/test_xeno_frontier_v02.py tests/test_zipkv.py \
+            tests/test_dsv41_csa2_q2h8_ref.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'
