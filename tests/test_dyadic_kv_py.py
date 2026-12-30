@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 import random
 import subprocess
@@ -27,14 +26,17 @@ def _rand_vec(rng: random.Random, d: int, scale: float = 1.0) -> list[float]:
 
 
 def test_no_torch_imported() -> None:
-    xeno_py_dir = Path(__file__).resolve().parents[1] / "xeno_py"
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(xeno_py_dir) + (
-        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    module_path = Path(__file__).resolve().parents[1] / "xeno_py" / "xeno_py" / "dyadic_kv.py"
+    code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('dyadic_kv_isolated', {str(module_path)!r}); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "sys.modules[spec.name] = mod; "
+        "spec.loader.exec_module(mod); "
+        "assert 'torch' not in sys.modules"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", "import sys; import xeno_py.dyadic_kv; assert 'torch' not in sys.modules"],
-        env=env,
+        [sys.executable, "-c", code],
         check=True,
         capture_output=True,
         text=True,
