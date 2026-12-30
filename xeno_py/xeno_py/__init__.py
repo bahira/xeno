@@ -1,4 +1,6 @@
 # xeno_py — XENO lossless codec for numpy / safetensors / vector search.
+import importlib
+
 from .v7 import (compress_bf16, decompress_bf16, compress_bf16_v7, decompress_bf16_v7,
                  decompress_bf16_into, lib)
 from .tensors import save, load
@@ -84,23 +86,40 @@ from .zipkv import (
     zipkv_attend_bnb_nibble12,
 )
 from . import native
-# xeno_inf est le pont PyTorch (couche lineaire compressee) : il ne doit PAS
-# conditionner l'import du codec lui-meme, sinon `pip install xenocodec` sans
-# torch de ~2 Go casse `import xeno_py`. On garde des noms utilisables qui
-# levent une erreur explicite au lieu d'un ImportError a la collecte.
-try:  # pragma: no cover - depend de l'environnement
-    from .xeno_inf import XenoInfLinear, replace_linear_with_xeno, load_spear_lib
-except ImportError as _exc:  # torch (ou libxeno_spear_v3) absent
-    _TORCH_ERR = _exc
+# xeno_inf est le pont PyTorch (couche lineaire compressee) : on le charge
+# paresseusement via PEP 562 (__getattr__) afin que `import xeno_py` et
+# `import xeno_py.dyadic_kv` restent strictement sans torch, meme quand PyTorch
+# est installe dans l'environnement.
+_LAZY_TORCH_EXPORTS = ("XenoInfLinear", "replace_linear_with_xeno", "load_spear_lib")
 
-    def _needs_torch(*_a, **_k):
-        raise ImportError(
-            "xeno_py est installe sans PyTorch : cette API (XenoInfLinear, "
-            "replace_linear_with_xeno, load_spear_lib) exige `pip install torch`. "
-            f"Cause d'origine : {_TORCH_ERR}"
-        )
 
-    XenoInfLinear = replace_linear_with_xeno = load_spear_lib = _needs_torch
+def __getattr__(name: str):
+    if name == "xeno_inf":
+        mod = importlib.import_module(".xeno_inf", __name__)
+        globals()["xeno_inf"] = mod
+        return mod
+    if name in _LAZY_TORCH_EXPORTS:
+        try:  # pragma: no cover - depend de l'environnement
+            mod = importlib.import_module(".xeno_inf", __name__)
+        except ImportError as _exc:  # torch (ou libxeno_spear_v3) absent
+            _err = _exc
+
+            def _needs_torch(*_a, **_k):
+                raise ImportError(
+                    "xeno_py est installe sans PyTorch : cette API (XenoInfLinear, "
+                    "replace_linear_with_xeno, load_spear_lib) exige `pip install torch`. "
+                    f"Cause d'origine : {_err}"
+                )
+
+            return _needs_torch
+        for sym in _LAZY_TORCH_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     "compress_bf16",

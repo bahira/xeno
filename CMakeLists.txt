@@ -572,3 +572,21 @@ if(NOT MSVC)
     target_compile_options(test_ecosystem_synergies PRIVATE -ffp-contract=off)
 endif()
 add_test(NAME xeno_ecosystem_synergies COMMAND test_ecosystem_synergies)
+
+# Pre-RoPE Gauge, Identity-A Value Centering, Block-64 Partial-RoPE FWHT, Q3-GAUSS & XGV1
+add_executable(test_kv_gauge tests/test_kv_gauge.c)
+target_include_directories(test_kv_gauge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_kv_gauge PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_kv_gauge PRIVATE -ffp-contract=off)
+endif()
+add_test(NAME xeno_kv_gauge COMMAND test_kv_gauge)
+
+# Dyadic-KV: Binary-Carry Forest + Pi_B-Split Sound RoPE Bounds + Certified Cumulant Gate
+add_executable(test_dyadic_kv tests/test_dyadic_kv.c)
+target_include_directories(test_dyadic_kv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(test_dyadic_kv PRIVATE xeno_compile_opts)
+if(NOT MSVC)
+    target_compile_options(test_dyadic_kv PRIVATE -ffp-contract=off)
+endif()
+add_test(NAME xeno_dyadic_kv COMMAND test_dyadic_kv)

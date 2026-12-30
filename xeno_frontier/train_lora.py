@@ -97,10 +97,9 @@ def _archive_lora_v7(model: Any, out_path: Path) -> dict[str, Any]:
     import numpy as np
     import torch
 
-    repo_xeno_py = Path(__file__).resolve().parent.parent / "xeno_py"
-    if str(repo_xeno_py) not in sys.path:
-        sys.path.insert(0, str(repo_xeno_py))
-    from xeno_py.v7 import compress_bf16, decompress_bf16
+    from .export_standalone import _load_v7_codec
+
+    compress_bf16, decompress_bf16 = _load_v7_codec()
 
     chunks: list[np.ndarray] = []
     index: list[dict[str, Any]] = []
@@ -218,6 +217,7 @@ def run_training(
     seed: int | None = None,
     resume_from_checkpoint: str | Path | None = None,
     export_merged: bool | None = None,
+    export_standalone_dir: str | Path | None = None,
     signing_key_env: str | None = None,
     skip_eval: bool = False,
     skip_v7_archive: bool = False,
@@ -440,7 +440,55 @@ def run_training(
     elif "tokenizer" in trainer_params:
         trainer_kwargs["tokenizer"] = tok
 
-    trainer = Trainer(**trainer_kwargs)
+    trainer_cls: type[Any] = Trainer
+    if spec.training.kv_cluster_weight > 0.0:
+        from .kv_cluster_loss import KVClusterabilityLoss
+
+        lm_cfg = getattr(model.config, "text_config", model.config)
+        head_dim = int(getattr(lm_cfg, "head_dim", 0) or getattr(model.config, "head_dim", 0) or 0)
+        if not head_dim:
+            hidden_sz = int(getattr(lm_cfg, "hidden_size", 0) or 0)
+            n_heads = int(getattr(lm_cfg, "num_attention_heads", 0) or 0)
+            if hidden_sz and n_heads:
+                head_dim = hidden_sz // n_heads
+            else:
+                head_dim = 64
+        kv_reg = KVClusterabilityLoss(dim=head_dim, n_clusters=16).to(device)
+        kv_weight = float(spec.training.kv_cluster_weight)
+
+        class _KVClusterTrainer(Trainer):
+            def compute_loss(self, m: Any, inputs: dict[str, Any], return_outputs: bool = False, **kwargs: Any):
+                captured: list[torch.Tensor] = []
+                hooks = []
+
+                def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                    t = out[0] if isinstance(out, tuple) else out
+                    if isinstance(t, torch.Tensor) and t.shape[-1] % head_dim == 0:
+                        captured.append(t.reshape(-1, head_dim))
+
+                for name, mod in m.named_modules():
+                    if name.endswith("k_proj") and (
+                        isinstance(mod, torch.nn.Linear) or hasattr(mod, "base_layer")
+                    ):
+                        hooks.append(mod.register_forward_hook(_hook))
+                try:
+                    if return_outputs:
+                        loss, outputs = super().compute_loss(m, inputs, return_outputs=True, **kwargs)
+                    else:
+                        loss = super().compute_loss(m, inputs, return_outputs=False, **kwargs)
+                finally:
+                    for h in hooks:
+                        h.remove()
+
+                if captured:
+                    reg = torch.stack([kv_reg(k) for k in captured]).mean()
+                    loss = loss + kv_weight * reg
+                    captured.clear()
+                return (loss, outputs) if return_outputs else loss
+
+        trainer_cls = _KVClusterTrainer
+
+    trainer = trainer_cls(**trainer_kwargs)
     train_output = trainer.train(resume_from_checkpoint=resume_path)
 
     final_dir = out_dir / "final-adapter"
@@ -556,6 +604,18 @@ def run_training(
     )
 
     priv_b64 = os.environ.get(signing_key_env) if signing_key_env else None
+    standalone_export = None
+    if export_standalone_dir:
+        from .export_standalone import export_tier1_standalone
+
+        standalone_export = export_tier1_standalone(
+            model,
+            tok,
+            Path(export_standalone_dir),
+            archive_v7=(not skip_v7_archive and spec.xeno_features.get("lossless_weight_archive", True)),
+            signing_key_b64=priv_b64,
+        )
+
     receipt_envelope, verification = build_v03_experiment_receipt(
         model_id=spec.backbone.model_id,
         revision=spec.backbone.revision,
@@ -577,6 +637,7 @@ def run_training(
             "params": param_counts,
             "comparison": comparison,
             "v7_archive": v7_archive,
+            "standalone_export": standalone_export,
             "log_history": eval_history,
         },
         private_key_b64=priv_b64,
@@ -598,6 +659,7 @@ def run_training(
         "params": param_counts,
         "v7_archive": v7_archive,
         "export_hashes": export_hashes,
+        "standalone_export": standalone_export,
         "receipt_path": str(receipt_path),
         "receipt_verification": verification,
         "wall_time_s": wall_time_s,
@@ -621,6 +683,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--export-merged", action="store_true")
+    parser.add_argument("--export-standalone-dir", default=None)
     parser.add_argument("--run-xeno-benchmarks", action="store_true")
     parser.add_argument("--signing-key-env", default=None)
     parser.add_argument("--skip-eval", action="store_true")
@@ -647,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         resume_from_checkpoint=args.resume_from_checkpoint,
         export_merged=True if args.export_merged else None,
+        export_standalone_dir=args.export_standalone_dir,
         signing_key_env=args.signing_key_env,
         skip_eval=args.skip_eval,
         skip_v7_archive=args.skip_v7_archive,

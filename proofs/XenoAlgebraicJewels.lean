@@ -308,4 +308,61 @@ theorem quotient_saturation_stop (s0 s1 : Nat)
     s1 = s0 := by
   omega
 
+/-! ## 8. Certified Plato's Key (Procrustes + Adjoint) & Guarded J-56 -/
+
+structure PlatoKeySpace (V : Type) where
+  sub : V → V → V
+  inner : V → V → Int
+  norm : V → Int
+  applyR : V → V
+  applyRT : V → V
+  adjoint_eq : ∀ q k, inner q (applyR k) = inner (applyRT q) k
+  ortho_norm : ∀ v, norm (applyR v) = norm v
+  applyR_sub : ∀ a b, applyR (sub a b) = sub (applyR a) (applyR b)
+
+theorem plato_adjoint_inner_eq {V : Type} (P : PlatoKeySpace V)
+    (s : Int) (q k : V) :
+    s * P.inner q (P.applyR k) = s * P.inner (P.applyRT q) k := by
+  rw [P.adjoint_eq]
+
+theorem plato_ortho_ball_invariance {V : Type} (P : PlatoKeySpace V)
+    (k mu : V) (R : Int)
+    (hball : P.norm (P.sub k mu) ≤ R) :
+    P.norm (P.sub (P.applyR k) (P.applyR mu)) ≤ R := by
+  rw [← P.applyR_sub, P.ortho_norm]
+  exact hball
+
+theorem plato_scale_ball_invariance (s d R : Int)
+    (hs : 0 ≤ s) (hball : d ≤ R) :
+    s * d ≤ s * R :=
+  Int.mul_le_mul_of_nonneg_left hball hs
+
+theorem plato_disk_svd_zero_rebuild_admissible {V W : Type}
+    (S : LinearOpSpace V W)
+    (k mu k_rec mu_rec : V) (smax R : Int) (hs : 0 ≤ smax)
+    (hiso : S.normV (S.subV k mu) = S.normV (S.subV k_rec mu_rec))
+    (hball_rec : S.normV (S.subV k_rec mu_rec) ≤ R) :
+    max 0 (S.normW (S.apply mu) - smax * R) * max 0 (S.normW (S.apply mu) - smax * R) ≤
+    S.normW (S.apply k) * S.normW (S.apply k) := by
+  have hball_donor : S.normV (S.subV k mu) ≤ R := by
+    rw [hiso]
+    exact hball_rec
+  exact disk_svd_sq_lb S k mu smax R hs hball_donor
+
+def guardedJ56 (conc thr q qProj : Int) : Int :=
+  if conc ≥ thr then qProj else q
+
+theorem plato_j56_guard_preserves_clean (conc thr q qProj : Int)
+    (hclean : conc < thr) :
+    guardedJ56 conc thr q qProj = q := by
+  unfold guardedJ56
+  have hnot : ¬ (conc ≥ thr) := by omega
+  simp [hnot]
+
+theorem plato_j56_orth_proj_kills_trap (qDotU uNormSq : Int)
+    (hunit : uNormSq = 1) :
+    qDotU - qDotU * uNormSq = 0 := by
+  rw [hunit]
+  omega
+
 end XenoAlgebraicJewels

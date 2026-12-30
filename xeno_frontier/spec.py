@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+import math
 from typing import Any, Mapping
 
 ALLOWED_OBJECTIVES = frozenset({"general", "general-v0.2", "general-v0.3"})
@@ -69,6 +70,7 @@ class TrainingSpec:
     logging_steps: int = 10
     save_steps: int = 100
     assistant_only_loss: bool = True
+    kv_cluster_weight: float = 0.0
     seed: int = 42
     bf16: bool = True
     fp16: bool = False
@@ -93,6 +95,8 @@ class TrainingSpec:
             raise ValueError("invalid learning rate or warmup ratio")
         if not 0.0 <= self.val_ratio < 0.5:
             raise ValueError("training.val_ratio must be in [0.0, 0.5)")
+        if not math.isfinite(self.kv_cluster_weight) or self.kv_cluster_weight < 0.0:
+            raise ValueError("training.kv_cluster_weight must be finite and >= 0.0")
         if self.precision not in ALLOWED_PRECISIONS:
             raise ValueError(
                 f"training.precision must be one of {sorted(ALLOWED_PRECISIONS)}, got {self.precision!r}"

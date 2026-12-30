@@ -1,0 +1,40 @@
+# XENO-M1 Qwen3.5-2B hybrid config (code: MIT, base weights: Apache-2.0)
+# 18 linear_attention + 6 full_attention layers (24 total), hidden_size=2048, vocab_size=248320, 262k context.
+# Exact hidden_size (2048) AND vocab_size (248320) match with teacher Qwen/Qwen4-35B-A3B (apache-2.0, Dec 2026)!
+# _KVClusterTrainer only hooks k_proj modules present on the 6 full_attention layers.
+name: XENO-M1-QWEN35-2B
+objective: general-v0.2
+backbone:
+  model_id: Qwen/Qwen3.5-2B
+  revision: 15852e8c16360a2fea060d615a32b45270f8a8fc
+  trust_remote_code: false
+  expected_architectures: [ForConditionalGeneration]
+adapter:
+  method: lora
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  # Include MLP projections so hybrid models train reasoning/math circuits (not just 6 full_attn layers).
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+training:
+  output_dir: runs/xeno-m1-qwen35-2b
+  sequence_length: 1024
+  micro_batch_size: 1
+  gradient_accumulation_steps: 16
+  learning_rate: 0.00005
+  warmup_ratio: 0.05
+  max_steps: 200
+  eval_steps: 25
+  val_ratio: 0.1
+  logging_steps: 10
+  save_steps: 100
+  assistant_only_loss: true
+  kv_cluster_weight: 0.05
+  seed: 42
+  bf16: true
+  gradient_checkpointing: true
+xeno_features:
+  lossless_weight_archive: true
+  integrity_receipts: true
+  custom_cuda_kernels: false
+  custom_attention: false

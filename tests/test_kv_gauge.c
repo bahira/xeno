@@ -1,0 +1,335 @@
+/*
+ * tests/test_kv_gauge.c — Strict Verification & Falsification Suite for core/xeno_kv_gauge.h
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Uses explicit CHECK macro (safe under -DNDEBUG).
+ * Covers:
+ *   1. Full-RoPE (64/64) and Partial-RoPE (64/256 Qwen4, 64/512 CSA2) apply/unwind + in-place
+ *   2. Exact NoPE softmax invariance under mu_NoPE subtraction
+ *   3. Exact Identity-A deferred Value restore (GQA expansion, max err < 1e-5)
+ *   4. Block-64 Partial-RoPE FWHT orthogonality & zero RoPE-to-NoPE leakage
+ *   5. Streaming FP64 carrier mean accumulator accuracy & invalid-arg guards
+ *   6. Q3-GAUSS (exact sizeof == 26 B = 3.25 bpe) & codec ladder SQNR ordering
+ *      (Q4-SPEAR > Q3-GAUSS > Q2-H8 > Q2-SPEAR on Gaussian N(0,1))
+ *   7. Hostile-input-safe XGV1 serialization (round-trip, 1-bit flip CRC32C trap,
+ *      bad magic/version/flags, truncated/trailing bytes, oversized dims, NaN/Inf)
+ *   8. Unified xeno_kv_gauge_quant_dequant_f32 with Identity-A restore_mu=0/1
+ */
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "xeno_kv_gauge.h"
+
+static int g_checks = 0;
+static int g_fails  = 0;
+
+#define CHECK(cond) do {                                                        \
+    g_checks++;                                                                 \
+    if (!(cond)) {                                                              \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+        g_fails++;                                                              \
+    }                                                                           \
+} while (0)
+
+static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;
+static double rng_u01(void) {
+    uint64_t z = (g_rng += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+static float rng_gauss_f32(void) {
+    double u1 = rng_u01();
+    double u2 = rng_u01();
+    if (u1 < 1e-12) u1 = 1e-12;
+    return (float)(sqrt(-2.0 * log(u1)) * cos(6.2831853071795864769 * u2));
+}
+
+static double sqnr_db(const float *ref, const float *rec, size_t n) {
+    double sig = 0.0, err = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        double r = (double)ref[i];
+        double d = r - (double)rec[i];
+        sig += r * r;
+        err += d * d;
+    }
+    return 10.0 * log10(sig / (err + 1e-18));
+}
+
+static void test_rope_full_and_partial(void) {
+    const uint32_t dims[3][2] = { {64u, 64u}, {256u, 64u}, {512u, 64u} };
+    for (int c = 0; c < 3; ++c) {
+        const uint32_t hd = dims[c][0];
+        const uint32_t rd = dims[c][1];
+        const uint32_t half = rd >> 1;
+        float x[512], cos_t[64], sin_t[64], y[512], z[512];
+        for (uint32_t i = 0u; i < hd; ++i) x[i] = rng_gauss_f32() * 3.0f;
+        for (uint32_t i = 0u; i < half; ++i) {
+            float ang = rng_gauss_f32() * 10.0f;
+            cos_t[i] = cos_t[i + half] = cosf(ang);
+            sin_t[i] = sin_t[i + half] = sinf(ang);
+        }
+        CHECK(xeno_kv_rope_apply_f32(x, cos_t, sin_t, hd, rd, y) == 0);
+        CHECK(xeno_kv_rope_unwind_f32(y, cos_t, sin_t, hd, rd, z) == 0);
+
+        float max_err = 0.0f;
+        for (uint32_t i = 0u; i < hd; ++i) {
+            float e = fabsf(x[i] - z[i]);
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-5f);
+        if (rd < hd) {
+            CHECK(memcmp(x + rd, y + rd, (size_t)(hd - rd) * sizeof(float)) == 0);
+            CHECK(memcmp(x + rd, z + rd, (size_t)(hd - rd) * sizeof(float)) == 0);
+        }
+        /* In-place test */
+        memcpy(y, x, (size_t)hd * sizeof(float));
+        CHECK(xeno_kv_rope_apply_f32(y, cos_t, sin_t, hd, rd, y) == 0);
+        CHECK(xeno_kv_rope_unwind_f32(y, cos_t, sin_t, hd, rd, y) == 0);
+        for (uint32_t i = 0u; i < hd; ++i) CHECK(fabsf(x[i] - y[i]) < 1e-5f);
+    }
+    /* Invalid args */
+    float a[8] = {0};
+    CHECK(xeno_kv_rope_apply_f32(a, a, a, 8u, 10u, a) != 0);
+    CHECK(xeno_kv_rope_unwind_f32(a, a, a, 8u, 3u, a) != 0);
+}
+
+static void test_nope_softmax_invariance_and_identity_a(void) {
+    const uint32_t T = 128u, hd = 256u, rd = 64u;
+    const uint32_t n_q = 8u, n_kv = 2u;
+    float *K = (float *)malloc((size_t)T * hd * sizeof(float));
+    float *V = (float *)malloc((size_t)T * hd * sizeof(float));
+    float *q = (float *)malloc((size_t)hd * sizeof(float));
+    float *mu_k = (float *)calloc((size_t)hd, sizeof(float));
+    float *mu_v = (float *)calloc((size_t)n_kv * hd, sizeof(float));
+    CHECK(K && V && q && mu_k && mu_v);
+
+    for (uint32_t i = 0u; i < hd; ++i) q[i] = rng_gauss_f32();
+    for (uint32_t t = 0u; t < T; ++t) {
+        for (uint32_t i = 0u; i < hd; ++i) {
+            /* Heavy static bias on both NoPE and V */
+            K[(size_t)t * hd + i] = ((i >= rd) ? 7.5f : 0.0f) + rng_gauss_f32();
+            V[(size_t)t * hd + i] = 4.2f + rng_gauss_f32();
+        }
+    }
+    /* Accumulate FP64 mean on NoPE dims only (mu_k[0..rd-1] == 0) */
+    XenoKvMeanAccum acc;
+    CHECK(xeno_kv_mean_accum_init(&acc, hd) == 0);
+    for (uint32_t t = 0u; t < T; ++t) CHECK(xeno_kv_mean_accum_add(&acc, K + (size_t)t * hd) == 0);
+    CHECK(xeno_kv_mean_accum_finalize(&acc, mu_k) == 0);
+    xeno_kv_mean_accum_free(&acc);
+    for (uint32_t i = 0u; i < rd; ++i) mu_k[i] = 0.0f;
+
+    /* Compute softmax with raw K vs K - mu_NoPE */
+    double s_ref[128], s_ctr[128];
+    double m_ref = -1e30, m_ctr = -1e30;
+    const double inv_sd = 1.0 / sqrt((double)hd);
+    for (uint32_t t = 0u; t < T; ++t) {
+        float kc[256];
+        xeno_kv_sub_mean_f32(K + (size_t)t * hd, mu_k, hd, kc);
+        double d0 = 0.0, d1 = 0.0;
+        for (uint32_t i = 0u; i < hd; ++i) {
+            d0 += (double)q[i] * (double)K[(size_t)t * hd + i];
+            d1 += (double)q[i] * (double)kc[i];
+        }
+        s_ref[t] = d0 * inv_sd;
+        s_ctr[t] = d1 * inv_sd;
+        if (s_ref[t] > m_ref) m_ref = s_ref[t];
+        if (s_ctr[t] > m_ctr) m_ctr = s_ctr[t];
+    }
+    double z_ref = 0.0, z_ctr = 0.0;
+    for (uint32_t t = 0u; t < T; ++t) {
+        s_ref[t] = exp(s_ref[t] - m_ref); z_ref += s_ref[t];
+        s_ctr[t] = exp(s_ctr[t] - m_ctr); z_ctr += s_ctr[t];
+    }
+    double max_p_err = 0.0;
+    for (uint32_t t = 0u; t < T; ++t) {
+        s_ref[t] /= z_ref;
+        s_ctr[t] /= z_ctr;
+        double e = fabs(s_ref[t] - s_ctr[t]);
+        if (e > max_p_err) max_p_err = e;
+    }
+    CHECK(max_p_err < 1e-6);
+
+    /* Identity A with GQA restore */
+    for (uint32_t i = 0u; i < n_kv * hd; ++i) mu_v[i] = 4.2f + rng_gauss_f32() * 0.5f;
+    float *out_ref = (float *)calloc((size_t)n_q * hd, sizeof(float));
+    float *out_ida = (float *)calloc((size_t)n_q * hd, sizeof(float));
+    for (uint32_t h = 0u; h < n_q; ++h) {
+        const uint32_t kv = h / (n_q / n_kv);
+        const float *mv = mu_v + (size_t)kv * hd;
+        for (uint32_t t = 0u; t < T; ++t) {
+            const float *vt = V + (size_t)t * hd;
+            float vc[256];
+            xeno_kv_sub_mean_f32(vt, mv, hd, vc);
+            for (uint32_t i = 0u; i < hd; ++i) {
+                out_ref[(size_t)h * hd + i] += (float)s_ref[t] * vt[i];
+                out_ida[(size_t)h * hd + i] += (float)s_ref[t] * vc[i];
+            }
+        }
+    }
+    CHECK(xeno_kv_identity_a_restore_f32(out_ida, mu_v, n_q, n_kv, hd) == 0);
+    float max_v_err = 0.0f;
+    for (uint32_t i = 0u; i < n_q * hd; ++i) {
+        float e = fabsf(out_ref[i] - out_ida[i]);
+        if (e > max_v_err) max_v_err = e;
+    }
+    CHECK(max_v_err < 1e-5f);
+
+    free(K); free(V); free(q); free(mu_k); free(mu_v); free(out_ref); free(out_ida);
+}
+
+static void test_block_fwht_partial_rope_decoupling(void) {
+    const uint32_t hd = 256u, bs = 64u;
+    float a[256], b[256];
+    for (uint32_t i = 0u; i < hd; ++i) a[i] = (i < 64u) ? (100.0f * rng_gauss_f32()) : rng_gauss_f32();
+    memcpy(b, a, sizeof(a));
+    /* Modify block 0 (RoPE subspace) massively; blocks 1..3 (NoPE) must remain bit-identical! */
+    float a2[256];
+    memcpy(a2, a, sizeof(a));
+    for (uint32_t i = 0u; i < 64u; ++i) a2[i] = -9999.0f + (float)i;
+
+    CHECK(xeno_kv_block_rot_fwd_f32(b, 1u, hd, bs, 0xCAFEBABEULL) == 0);
+    CHECK(xeno_kv_block_rot_fwd_f32(a2, 1u, hd, bs, 0xCAFEBABEULL) == 0);
+    CHECK(memcmp(b + 64u, a2 + 64u, (size_t)(hd - 64u) * sizeof(float)) == 0);
+
+    CHECK(xeno_kv_block_rot_inv_f32(b, 1u, hd, bs, 0xCAFEBABEULL) == 0);
+    float max_err = 0.0f;
+    for (uint32_t i = 0u; i < hd; ++i) {
+        float e = fabsf(a[i] - b[i]);
+        if (e > max_err) max_err = e;
+    }
+    CHECK(max_err < 1e-3f);
+    CHECK(xeno_kv_block_rot_fwd_f32(b, 1u, hd, 48u, 0u) != 0);
+}
+
+static void test_codecs_and_gauge_roundtrip(void) {
+    CHECK(sizeof(XenoKvQ3Block) == 26u);
+    CHECK(fabs(xeno_kv_codec_bpe(XENO_KV_CODEC_Q3_GAUSS) - 3.25) < 1e-9);
+    CHECK(fabs(xeno_kv_codec_bpe(XENO_KV_CODEC_Q2_H8) - 2.25) < 1e-9);
+
+    const uint32_t N = 256u, hd = 128u;
+    float *X = (float *)malloc((size_t)N * hd * sizeof(float));
+    float *Y = (float *)malloc((size_t)N * hd * sizeof(float));
+    float *mu = (float *)malloc((size_t)hd * sizeof(float));
+    CHECK(X && Y && mu);
+    for (uint32_t i = 0u; i < hd; ++i) mu[i] = 8.0f + rng_gauss_f32() * 2.0f;
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t i = 0u; i < hd; ++i) {
+            X[(size_t)r * hd + i] = mu[i] + rng_gauss_f32();
+        }
+    }
+
+    int ids[5] = {
+        XENO_KV_CODEC_Q4_SPEAR,
+        XENO_KV_CODEC_Q3_GAUSS,
+        XENO_KV_CODEC_Q2_H8,
+        XENO_KV_CODEC_Q2_SPEAR_LSQ,
+        XENO_KV_CODEC_Q2_SPEAR,
+    };
+    double snr[5];
+    for (int k = 0; k < 5; ++k) {
+        CHECK(xeno_kv_gauge_quant_dequant_f32(X, mu, Y, N, hd, ids[k], 64u, 0x58454E4FULL, 1) == 0);
+        snr[k] = sqnr_db(X, Y, (size_t)N * hd);
+    }
+    /* Strict quality ordering at equal centering + FWHT64: Q4 > Q3 > Q2-H8 > Q2-SPEAR-LSQ >= Q2-SPEAR */
+    CHECK(snr[0] > snr[1]);
+    CHECK(snr[1] > snr[2]);
+    CHECK(snr[2] > snr[3] + 0.35);
+    CHECK(snr[3] >= snr[4] - 0.05);
+
+    /* Verify centering beats uncentered massively when strong static bias exists */
+    float *Y_nomu = (float *)malloc((size_t)N * hd * sizeof(float));
+    CHECK(xeno_kv_gauge_quant_dequant_f32(X, NULL, Y_nomu, N, hd, XENO_KV_CODEC_Q2_H8, 64u, 0x58454E4FULL, 0) == 0);
+    double snr_nomu = sqnr_db(X, Y_nomu, (size_t)N * hd);
+    CHECK(snr[2] > snr_nomu + 10.0);
+
+    /* Verify Identity-A restore_mu=0 matches manual subtract */
+    CHECK(xeno_kv_gauge_quant_dequant_f32(X, mu, Y, N, hd, XENO_KV_CODEC_Q4_SPEAR, 64u, 0u, 0) == 0);
+    CHECK(xeno_kv_gauge_quant_dequant_f32(X, mu, Y_nomu, N, hd, XENO_KV_CODEC_Q4_SPEAR, 64u, 0u, 1) == 0);
+    float max_diff = 0.0f;
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t i = 0u; i < hd; ++i) {
+            float e = fabsf((Y[(size_t)r * hd + i] + mu[i]) - Y_nomu[(size_t)r * hd + i]);
+            if (e > max_diff) max_diff = e;
+        }
+    }
+    CHECK(max_diff < 1e-5f);
+
+    printf("  codec_snr_full: Q4=%.2f Q3=%.2f Q2-H8=%.2f Q2-LSQ=%.2f Q2-RMS=%.2f (no-mu Q2-H8=%.2f) dB\n",
+           snr[0], snr[1], snr[2], snr[3], snr[4], snr_nomu);
+    free(X); free(Y); free(Y_nomu); free(mu);
+}
+
+static void test_xgv1_hostile(void) {
+    XenoXgv1Record recs[2];
+    float k0[128], v0[128], k1[128], v1[128];
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        k0[i] = rng_gauss_f32(); v0[i] = rng_gauss_f32();
+        k1[i] = rng_gauss_f32(); v1[i] = rng_gauss_f32();
+    }
+    recs[0].layer_id = 3;  recs[0].n_kv = 2u; recs[0].head_dim = 64u; recs[0].mu_k = k0; recs[0].mu_v = v0;
+    recs[1].layer_id = 39; recs[1].n_kv = 2u; recs[1].head_dim = 64u; recs[1].mu_k = k1; recs[1].mu_v = v1;
+
+    XenoXgv1Table tbl;
+    tbl.n_records = 2u;
+    tbl.flags = XENO_XGV1_FLAG_K | XENO_XGV1_FLAG_V;
+    tbl.records = recs;
+
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    CHECK(xeno_xgv1_serialize(&tbl, &buf, &len) == 0);
+    CHECK(buf && len == 24u + 2u * (12u + 2u * 512u));
+
+    XenoXgv1Table out;
+    CHECK(xeno_xgv1_deserialize(buf, len, &out) == 0);
+    CHECK(out.n_records == 2u && out.flags == tbl.flags);
+    CHECK(out.records[0].layer_id == 3 && out.records[1].layer_id == 39);
+    CHECK(memcmp(out.records[0].mu_k, k0, sizeof(k0)) == 0);
+    CHECK(memcmp(out.records[1].mu_v, v1, sizeof(v1)) == 0);
+    xeno_xgv1_free(&out);
+
+    /* 1-bit tamper anywhere in payload MUST fail CRC32C */
+    uint8_t *bad = (uint8_t *)malloc(len);
+    memcpy(bad, buf, len);
+    bad[len - 17u] ^= 0x01u;
+    CHECK(xeno_xgv1_deserialize(bad, len, &out) == -4);
+
+    /* Bad magic, version, flags, truncated, trailing byte */
+    memcpy(bad, buf, len); bad[0] ^= 0xFFu;
+    CHECK(xeno_xgv1_deserialize(bad, len, &out) == -2);
+    memcpy(bad, buf, len); bad[4] = 99u;
+    CHECK(xeno_xgv1_deserialize(bad, len, &out) == -2);
+    memcpy(bad, buf, len); bad[12] = 0x04u;
+    CHECK(xeno_xgv1_deserialize(bad, len, &out) == -2);
+    CHECK(xeno_xgv1_deserialize(buf, len - 1u, &out) == -3);
+    CHECK(xeno_xgv1_deserialize(buf, 8u, &out) == -1);
+
+    /* NaN payload with valid CRC32C MUST be rejected (-7) */
+    memcpy(bad, buf, len);
+    float nan_v = (float)(0.0 / 0.0);
+    memcpy(bad + XENO_XGV1_HDR_SZ + XENO_XGV1_REC_HDR, &nan_v, sizeof(float));
+    uint32_t new_crc = crc32c(0u, bad + XENO_XGV1_HDR_SZ, len - XENO_XGV1_HDR_SZ);
+    xeno_xgv1_wr_u32(bad + 20u, new_crc);
+    CHECK(xeno_xgv1_deserialize(bad, len, &out) == -7);
+
+    free(bad);
+    free(buf);
+}
+
+int main(void) {
+    printf("=== test_kv_gauge (AVX2=%d) ===\n", XENO_KVG_USE_AVX2);
+    test_rope_full_and_partial();
+    test_nope_softmax_invariance_and_identity_a();
+    test_block_fwht_partial_rope_decoupling();
+    test_codecs_and_gauge_roundtrip();
+    test_xgv1_hostile();
+    printf("RESULTS: checks=%d fails=%d\n", g_checks, g_fails);
+    return (g_fails == 0) ? 0 : 1;
+}
