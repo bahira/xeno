@@ -26,8 +26,11 @@ def _rand_vec(rng: random.Random, d: int, scale: float = 1.0) -> list[float]:
 
 
 def test_no_torch_imported() -> None:
-    module_path = Path(__file__).resolve().parents[1] / "xeno_py" / "xeno_py" / "dyadic_kv.py"
-    code = (
+    repo_root = Path(__file__).resolve().parents[1]
+    xeno_py_dir = repo_root / "xeno_py"
+    module_path = xeno_py_dir / "xeno_py" / "dyadic_kv.py"
+    # 1. Direct module import never pulls in torch.
+    code_direct = (
         "import importlib.util, sys; "
         f"spec = importlib.util.spec_from_file_location('dyadic_kv_isolated', {str(module_path)!r}); "
         "mod = importlib.util.module_from_spec(spec); "
@@ -35,13 +38,47 @@ def test_no_torch_imported() -> None:
         "spec.loader.exec_module(mod); "
         "assert 'torch' not in sys.modules"
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        check=True,
-        capture_output=True,
-        text=True,
+    subprocess.run([sys.executable, "-c", code_direct], check=True, capture_output=True, text=True)
+
+    # 2. Package import stays torch-free even when torch is installed on PYTHONPATH.
+    code_pkg = (
+        "import os, sys, tempfile; "
+        "tmp = tempfile.mkdtemp(); "
+        "open(os.path.join(tmp, 'torch.py'), 'w', encoding='utf-8').write('raise AssertionError(\"torch should not be imported\")\\n'); "
+        f"sys.path[:0] = [tmp, {str(xeno_py_dir)!r}]; "
+        "import xeno_py; "
+        "import xeno_py.dyadic_kv; "
+        "assert 'torch' not in sys.modules; "
+        "import shutil; shutil.rmtree(tmp, ignore_errors=True)"
     )
-    assert proc.returncode == 0
+    subprocess.run([sys.executable, "-c", code_pkg], check=True, capture_output=True, text=True)
+
+
+def test_lazy_xeno_inf_exports() -> None:
+    xeno_py_dir = Path(__file__).resolve().parents[1] / "xeno_py"
+    import xeno_py
+
+    for sym in ("XenoInfLinear", "replace_linear_with_xeno", "load_spear_lib"):
+        assert sym in xeno_py.__all__
+        assert sym in dir(xeno_py)
+    with pytest.raises(AttributeError):
+        _ = getattr(xeno_py, "_definitely_missing_attr_xyz")
+
+    # Without torch available, lazy exports resolve to callable stubs raising explicit ImportError.
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(xeno_py_dir)!r})\n"
+        "sys.modules['torch'] = None\n"
+        "from xeno_py import XenoInfLinear, replace_linear_with_xeno, load_spear_lib\n"
+        "for fn in (XenoInfLinear, replace_linear_with_xeno, load_spear_lib):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except ImportError as exc:\n"
+        "        assert 'pip install torch' in str(exc), str(exc)\n"
+        "    else:\n"
+        "        raise AssertionError('Expected ImportError')\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 def test_quantize_constant_vector_safe() -> None:
