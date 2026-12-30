@@ -1,0 +1,65 @@
+{
+  "schema": "xeno.dyadic_kv.v1",
+  "date": "2026-12-30",
+  "header": "core/xeno_dyadic_kv.h",
+  "commits": {
+    "xeno": "c4bd335",
+    "SpearVM": "67d2430",
+    "brainlab": "1e163d8",
+    "xeno-lang": "b959a80"
+  },
+  "xeno_c99_scalar": {
+    "checks": 39711,
+    "fails": 0,
+    "pre_eviction_max_err": 0.0,
+    "queries": 2400,
+    "block_checks": 28000,
+    "block_viol": 0,
+    "bucket_checks": 7800,
+    "bucket_viol": 0,
+    "carrier_tighter": 6400,
+    "carrier_total": 6400,
+    "mod_active": 2,
+    "hi_blocked": 2,
+    "unguarded_max_delta": 34360.5,
+    "max_ub": 1926.5
+  },
+  "spearvm_hkv_dyadic_synergy": {
+    "seq_len": 1024,
+    "d": 64,
+    "S": 8,
+    "B": 16,
+    "W_B": 4,
+    "k_blocks": 2,
+    "n_queries": 32,
+    "block_ub_checks": 1920,
+    "block_ub_violations": 0,
+    "streaming_rel_l2": 0.36264238396009546,
+    "pager_only_rel_l2": 0.10054804988303745,
+    "hybrid_g0_rel_l2": 0.007803065421231033,
+    "hybrid_cert_rel_l2": 0.008220269171511793,
+    "hybrid_cert_cos": 0.9999709955098373,
+    "hybrid_cert_max_delta_b": 0.28155213988851135
+  },
+  "brainlab_gate": {
+    "passed": true,
+    "certified_active": 15,
+    "certified_vetoed": 49,
+    "certified_overshoots": 0,
+    "unguarded_overshoots": 49,
+    "unguarded_max_overshoot": 5785.047071813931,
+    "pi_b_fn": 0,
+    "drop_carrier_fn": 2,
+    "endpoint_only_fn": 1,
+    "no_outward_slack_fn": 2,
+    "digest": "3c72a2c92a5dbab32ef0b390dcf8f029a5792387cb080ebc084df1f5b182f21c"
+  },
+  "xeno_lang_xl": {
+    "passed": 9,
+    "activations": 200,
+    "vetoes": 300,
+    "overshoots": 0,
+    "hi_always_overshoot": 640.0
+  },
+  "receipt_sha256": "7289b3fa4766a1b8d9716a8c1fa2488599309d858909c87c1cf0ff3620be6928"
+}
