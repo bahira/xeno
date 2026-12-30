@@ -1,0 +1,403 @@
+/*
+ * core/cuda/bench_dsv41_csa2_q2h8_cuda.cu — Standalone JSON Benchmark & FP32 Parity
+ *   Driver for CSA2 (448+64) Q2-H8-HADAMARD + Identity-A (256 B/tok).
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Honest Status:
+ *   - csa2_q2h8_cuda_sm75:  unverified_no_gpu
+ *   - csa2_q2h8_cuda_sm121: unverified_no_gpu
+ *   - zero_copy = 0: bounded cudaMalloc ONLY (< 64 MiB peak VRAM);
+ *     NEVER cudaHostRegisterMapped. Explicit cudaStream_t passed to all launchers.
+ *
+ * Build & run on NVIDIA GPU (e.g. DGX Spark GB10 sm_121):
+ *   make -C core/cuda ARCH=sm_121 libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q2h8_cuda
+ *   ./core/cuda/bench_dsv41_csa2_q2h8_cuda | tee docs/data/gb10_csa2_q2h8_receipt_2026_12_30.json
+ */
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+
+#include "../xeno_e8_codec.h"
+
+extern "C" int xeno_cuda_csa2_q2h8_prepare_q(
+    const float *d_q_nope,
+    uint64_t rot_seed,
+    uint32_t B,
+    uint32_t Hq,
+    float *d_q_rot,
+    void *stream_ptr
+);
+
+extern "C" int xeno_cuda_csa2_q2h8_append(
+    const float    *d_in_nope,
+    const uint16_t *d_in_kpe_bf16,
+    const float    *d_mu_c,
+    const uint2    *d_h8_lut,
+    uint64_t rot_seed,
+    uint32_t n_new,
+    int32_t  *d_cur_seq,
+    uint32_t t_start_val,
+    int update_cur_seq,
+    uint32_t max_seq,
+    uint16_t *d_codes,
+    __half   *d_scales,
+    uint16_t *d_kpe_cache,
+    uint32_t B,
+    void *stream_ptr
+);
+
+extern "C" int xeno_cuda_csa2_q2h8_attend_splitk_f32(
+    const float    *d_q_rot,
+    const float    *d_q_pe,
+    const uint16_t *d_codes,
+    const __half   *d_scales,
+    const uint16_t *d_kpe_bf16,
+    const uint2    *d_h8_lut,
+    const int32_t  *d_active_tokens,
+    uint32_t n_active,
+    const int32_t  *d_cur_seq,
+    uint32_t seq_len_val,
+    uint32_t max_seq,
+    uint32_t B,
+    uint32_t Hq,
+    uint32_t num_splits,
+    float scale,
+    float *d_part_o_rot,
+    float *d_part_m,
+    float *d_part_l,
+    void *stream_ptr
+);
+
+extern "C" int xeno_cuda_csa2_q2h8_merge_inv_fwht_f32(
+    const float *d_part_o_rot,
+    const float *d_part_m,
+    const float *d_part_l,
+    const float *d_mu_c,
+    uint64_t rot_seed,
+    uint32_t B,
+    uint32_t Hq,
+    uint32_t num_splits,
+    float *d_out_nope,
+    void *stream_ptr
+);
+
+#define CSA2_H8_NOPE      448u
+#define CSA2_H8_DROPE     64u
+#define CSA2_H8_D         512u
+#define CSA2_H8_BLOCKS    56u
+#define CSA2_H8_SC_HALF   8u
+#define CSA2_H8_ROW_BYTES 256u
+#define CSA2_FP8_BYTES    584u
+#define CSA2_Q4_BYTES     368u
+
+#define CSA2_H8_CHECK(expr) do { \
+    cudaError_t err__ = (expr); \
+    if (err__ != cudaSuccess) { \
+        fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err__)); \
+        exit(1); \
+    } \
+} while (0)
+
+static uint32_t h8_xs32(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static float h8_randn(uint32_t *s) {
+    float u1 = ((float)(h8_xs32(s) & 0xFFFFFFu) + 1.0f) / 16777218.0f;
+    float u2 = ((float)(h8_xs32(s) & 0xFFFFFFu)) / 16777216.0f;
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.28318530718f * u2);
+}
+
+static float h8_bf16_to_f32(uint16_t bits) {
+    uint32_t u = ((uint32_t)bits) << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static uint16_t h8_f32_to_bf16(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return (uint16_t)(u >> 16);
+}
+
+static double h8_cos_sim(const float *a, const float *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += (double)a[i] * (double)b[i];
+        na  += (double)a[i] * (double)a[i];
+        nb  += (double)b[i] * (double)b[i];
+    }
+    double denom = sqrt(na * nb);
+    return (denom > 0.0) ? (dot / denom) : 0.0;
+}
+
+static void h8_cpu_ref_attn(
+    const float *q_nope,
+    const float *q_pe,
+    const float *c_nope,
+    const uint16_t *k_pe_bf16,
+    uint32_t T,
+    uint32_t Hq,
+    float scale,
+    float *out_nope
+) {
+    std::vector<double> scores(T);
+    for (uint32_t h = 0u; h < Hq; ++h) {
+        const float *qn = q_nope + (size_t)h * CSA2_H8_NOPE;
+        const float *qp = q_pe + (size_t)h * CSA2_H8_DROPE;
+        double m = -1e300;
+        for (uint32_t t = 0u; t < T; ++t) {
+            const float *cn = c_nope + (size_t)t * CSA2_H8_NOPE;
+            const uint16_t *kp = k_pe_bf16 + (size_t)t * CSA2_H8_DROPE;
+            double acc = 0.0;
+            for (uint32_t j = 0u; j < CSA2_H8_NOPE; ++j) acc += (double)qn[j] * (double)cn[j];
+            for (uint32_t j = 0u; j < CSA2_H8_DROPE; ++j) acc += (double)qp[j] * (double)h8_bf16_to_f32(kp[j]);
+            double s = acc * (double)scale;
+            scores[t] = s;
+            if (s > m) m = s;
+        }
+        double denom = 0.0;
+        for (uint32_t t = 0u; t < T; ++t) {
+            scores[t] = exp(scores[t] - m);
+            denom += scores[t];
+        }
+        float *o = out_nope + (size_t)h * CSA2_H8_NOPE;
+        for (uint32_t j = 0u; j < CSA2_H8_NOPE; ++j) {
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < T; ++t) {
+                acc += scores[t] * (double)c_nope[(size_t)t * CSA2_H8_NOPE + j];
+            }
+            o[j] = (float)(acc / denom);
+        }
+    }
+}
+
+template <typename Fn>
+static float h8_time_ms(cudaStream_t stream, Fn fn, int warmup, int iters) {
+    cudaEvent_t st, en;
+    CSA2_H8_CHECK(cudaEventCreate(&st));
+    CSA2_H8_CHECK(cudaEventCreate(&en));
+    for (int i = 0; i < warmup; ++i) fn();
+    CSA2_H8_CHECK(cudaStreamSynchronize(stream));
+    CSA2_H8_CHECK(cudaEventRecord(st, stream));
+    for (int i = 0; i < iters; ++i) fn();
+    CSA2_H8_CHECK(cudaEventRecord(en, stream));
+    CSA2_H8_CHECK(cudaEventSynchronize(en));
+    float ms = 0.0f;
+    CSA2_H8_CHECK(cudaEventElapsedTime(&ms, st, en));
+    CSA2_H8_CHECK(cudaEventDestroy(st));
+    CSA2_H8_CHECK(cudaEventDestroy(en));
+    return ms / (float)iters;
+}
+
+int main(void) {
+    cudaDeviceProp prop;
+    CSA2_H8_CHECK(cudaGetDeviceProperties(&prop, 0));
+
+    cudaStream_t stream = nullptr;
+    CSA2_H8_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    const uint32_t B = 1u;
+    const uint32_t T_max = 16384u;
+    const uint32_t max_Hq = 128u;
+    const uint32_t max_splits = 64u;
+    const uint32_t n_act = 2048u;
+    const uint64_t rot_seed = 0x58454E4FULL;
+    const float scale = 1.0f / sqrtf((float)CSA2_H8_D);
+    uint32_t rng = 0xC5A24838u;
+
+    /* Pack XenoH8Lut into uint2[256] (little-endian p[0..3] in .x, p[4..7] in .y). */
+    XenoH8Lut host_lut;
+    xeno_h8_init_lut(&host_lut);
+    std::vector<uint2> h_lut(XENO_H8_LUT_SIZE);
+    for (uint32_t i = 0u; i < XENO_H8_LUT_SIZE; ++i) {
+        const uint8_t *p = host_lut.pat[i];
+        h_lut[i].x = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        h_lut[i].y = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+    }
+
+    /* Synthesize heavy-tailed + mean-biased CSA2 (448+64) latents. */
+    std::vector<float> h_mu_c(CSA2_H8_NOPE);
+    for (uint32_t j = 0u; j < CSA2_H8_NOPE; ++j) h_mu_c[j] = h8_randn(&rng) * 2.5f;
+
+    std::vector<float> h_c_nope((size_t)T_max * CSA2_H8_NOPE);
+    std::vector<uint16_t> h_kpe((size_t)T_max * CSA2_H8_DROPE);
+    for (uint32_t t = 0u; t < T_max; ++t) {
+        float *row = h_c_nope.data() + (size_t)t * CSA2_H8_NOPE;
+        for (uint32_t j = 0u; j < CSA2_H8_NOPE; ++j) {
+            float v = h8_randn(&rng) * 0.7f;
+            if ((h8_xs32(&rng) % 100u) == 0u) v *= 8.0f;
+            row[j] = h_mu_c[j] + v;
+        }
+        uint16_t *krow = h_kpe.data() + (size_t)t * CSA2_H8_DROPE;
+        for (uint32_t j = 0u; j < CSA2_H8_DROPE; ++j) {
+            krow[j] = h8_f32_to_bf16(h8_randn(&rng) * 0.5f);
+        }
+    }
+
+    std::vector<float> h_qn((size_t)max_Hq * CSA2_H8_NOPE);
+    std::vector<float> h_qp((size_t)max_Hq * CSA2_H8_DROPE);
+    for (auto &x : h_qn) x = h8_randn(&rng) * 0.4f;
+    for (auto &x : h_qp) x = h8_randn(&rng) * 0.4f;
+
+    std::vector<int32_t> h_act(n_act);
+    for (uint32_t i = 0u; i < n_act; ++i) h_act[i] = (int32_t)(i * 8u + (h8_xs32(&rng) & 7u));
+
+    /* Bounded cudaMalloc allocations only (zero_copy = 0). */
+    uint2 *d_lut = nullptr;
+    float *d_mu_c = nullptr, *d_in_nope = nullptr;
+    uint16_t *d_in_kpe = nullptr, *d_codes = nullptr, *d_codes_nomu = nullptr;
+    __half *d_scales = nullptr, *d_scales_nomu = nullptr;
+    uint16_t *d_kpe_cache = nullptr, *d_kpe_nomu = nullptr;
+    float *d_qn = nullptr, *d_q_rot = nullptr, *d_qp = nullptr;
+    float *d_part_o = nullptr, *d_part_m = nullptr, *d_part_l = nullptr;
+    float *d_out_mu = nullptr, *d_out_nomu = nullptr;
+    int32_t *d_act = nullptr;
+
+    CSA2_H8_CHECK(cudaMalloc(&d_lut, h_lut.size() * sizeof(uint2)));
+    CSA2_H8_CHECK(cudaMalloc(&d_mu_c, h_mu_c.size() * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_in_nope, h_c_nope.size() * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_in_kpe, h_kpe.size() * sizeof(uint16_t)));
+    CSA2_H8_CHECK(cudaMalloc(&d_codes, (size_t)T_max * CSA2_H8_BLOCKS * sizeof(uint16_t)));
+    CSA2_H8_CHECK(cudaMalloc(&d_scales, (size_t)T_max * CSA2_H8_SC_HALF * sizeof(__half)));
+    CSA2_H8_CHECK(cudaMalloc(&d_kpe_cache, (size_t)T_max * CSA2_H8_DROPE * sizeof(uint16_t)));
+    CSA2_H8_CHECK(cudaMalloc(&d_codes_nomu, 128u * CSA2_H8_BLOCKS * sizeof(uint16_t)));
+    CSA2_H8_CHECK(cudaMalloc(&d_scales_nomu, 128u * CSA2_H8_SC_HALF * sizeof(__half)));
+    CSA2_H8_CHECK(cudaMalloc(&d_kpe_nomu, 128u * CSA2_H8_DROPE * sizeof(uint16_t)));
+    CSA2_H8_CHECK(cudaMalloc(&d_qn, h_qn.size() * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_q_rot, h_qn.size() * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_qp, h_qp.size() * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_part_o, (size_t)max_Hq * max_splits * CSA2_H8_NOPE * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_part_m, (size_t)max_Hq * max_splits * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_part_l, (size_t)max_Hq * max_splits * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_out_mu, (size_t)max_Hq * CSA2_H8_NOPE * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_out_nomu, (size_t)max_Hq * CSA2_H8_NOPE * sizeof(float)));
+    CSA2_H8_CHECK(cudaMalloc(&d_act, h_act.size() * sizeof(int32_t)));
+
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_lut, h_lut.data(), h_lut.size() * sizeof(uint2), cudaMemcpyHostToDevice, stream));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_mu_c, h_mu_c.data(), h_mu_c.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_in_nope, h_c_nope.data(), h_c_nope.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_in_kpe, h_kpe.data(), h_kpe.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_qn, h_qn.data(), h_qn.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_qp, h_qp.data(), h_qp.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_act, h_act.data(), h_act.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    /* Append full T_max cache with Identity-A centering (mu_c). */
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_append(
+        d_in_nope, d_in_kpe, d_mu_c, d_lut, rot_seed, T_max,
+        nullptr, 0u, 0, T_max, d_codes, d_scales, d_kpe_cache, B, stream
+    ));
+
+    /* 1. FP32 parity check on T=128, Hq=8, splits=4: with_mu vs no_mu vs exact CPU reference. */
+    const uint32_t p_T = 128u, p_Hq = 8u, p_splits = 4u;
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_append(
+        d_in_nope, d_in_kpe, nullptr, d_lut, rot_seed, p_T,
+        nullptr, 0u, 0, p_T, d_codes_nomu, d_scales_nomu, d_kpe_nomu, B, stream
+    ));
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_prepare_q(d_qn, rot_seed, B, p_Hq, d_q_rot, stream));
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_attend_splitk_f32(
+        d_q_rot, d_qp, d_codes, d_scales, d_kpe_cache, d_lut,
+        nullptr, 0u, nullptr, p_T, T_max, B, p_Hq, p_splits, scale,
+        d_part_o, d_part_m, d_part_l, stream
+    ));
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_merge_inv_fwht_f32(
+        d_part_o, d_part_m, d_part_l, d_mu_c, rot_seed, B, p_Hq, p_splits, d_out_mu, stream
+    ));
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_attend_splitk_f32(
+        d_q_rot, d_qp, d_codes_nomu, d_scales_nomu, d_kpe_nomu, d_lut,
+        nullptr, 0u, nullptr, p_T, p_T, B, p_Hq, p_splits, scale,
+        d_part_o, d_part_m, d_part_l, stream
+    ));
+    CSA2_H8_CHECK((cudaError_t)xeno_cuda_csa2_q2h8_merge_inv_fwht_f32(
+        d_part_o, d_part_m, d_part_l, nullptr, rot_seed, B, p_Hq, p_splits, d_out_nomu, stream
+    ));
+    CSA2_H8_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<float> h_ref((size_t)p_Hq * CSA2_H8_NOPE);
+    std::vector<float> h_gpu_mu((size_t)p_Hq * CSA2_H8_NOPE);
+    std::vector<float> h_gpu_nomu((size_t)p_Hq * CSA2_H8_NOPE);
+    h8_cpu_ref_attn(h_qn.data(), h_qp.data(), h_c_nope.data(), h_kpe.data(), p_T, p_Hq, scale, h_ref.data());
+    CSA2_H8_CHECK(cudaMemcpy(h_gpu_mu.data(), d_out_mu, h_gpu_mu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CSA2_H8_CHECK(cudaMemcpy(h_gpu_nomu.data(), d_out_nomu, h_gpu_nomu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    double cos_mu = h8_cos_sim(h_ref.data(), h_gpu_mu.data(), h_ref.size());
+    double cos_nomu = h8_cos_sim(h_ref.data(), h_gpu_nomu.data(), h_ref.size());
+    int parity_pass = (cos_mu > cos_nomu && cos_mu >= 0.99) ? 1 : 0;
+
+    /* 2. Benchmark standard 4 CSA2 configs (prepare_q + attend_splitk + merge_inv_fwht). */
+    struct Cfg { uint32_t Hq, T, splits; int sparse; };
+    Cfg cfgs[] = {
+        {32u,  4096u,  32u, 0},
+        {128u, 4096u,  32u, 0},
+        {128u, 16384u, 64u, 0},
+        {128u, 16384u, 32u, 1},
+    };
+
+    printf("{\n");
+    printf("  \"status\": \"measured\",\n");
+    printf("  \"device\": \"%s\",\n", prop.name);
+    printf("  \"compute_cap\": \"%d.%d\",\n", prop.major, prop.minor);
+    printf("  \"zero_copy\": 0,\n");
+    printf("  \"layout\": \"TensorFold DeepSeek-V4.1-Flash CSA2 (NOPE=448 + RoPE=64) Q2-H8 + Identity A\",\n");
+    printf("  \"bytes_per_tok\": %u,\n", CSA2_H8_ROW_BYTES);
+    printf("  \"ratio_vs_fp8_584b\": %.5f,\n", (double)CSA2_H8_ROW_BYTES / (double)CSA2_FP8_BYTES);
+    printf("  \"ratio_vs_q4_368b\": %.5f,\n", (double)CSA2_H8_ROW_BYTES / (double)CSA2_Q4_BYTES);
+    printf("  \"parity_with_mu_attn_cos\": %.6f,\n", cos_mu);
+    printf("  \"parity_no_mu_attn_cos\": %.6f,\n", cos_nomu);
+    printf("  \"parity_pass\": %s,\n", parity_pass ? "true" : "false");
+    printf("  \"configs\": [\n");
+
+    for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+        Cfg c = cfgs[ci];
+        const int32_t *act_ptr = c.sparse ? d_act : nullptr;
+        uint32_t na = c.sparse ? n_act : 0u;
+        int iters = (c.T >= 16384u && !c.sparse) ? 10 : 25;
+
+        float ms = h8_time_ms(stream, [&]() {
+            xeno_cuda_csa2_q2h8_prepare_q(d_qn, rot_seed, B, c.Hq, d_q_rot, stream);
+            xeno_cuda_csa2_q2h8_attend_splitk_f32(
+                d_q_rot, d_qp, d_codes, d_scales, d_kpe_cache, d_lut,
+                act_ptr, na, nullptr, c.T, T_max, B, c.Hq, c.splits, scale,
+                d_part_o, d_part_m, d_part_l, stream
+            );
+            xeno_cuda_csa2_q2h8_merge_inv_fwht_f32(
+                d_part_o, d_part_m, d_part_l, d_mu_c, rot_seed, B, c.Hq, c.splits, d_out_mu, stream
+            );
+        }, 5, iters);
+
+        double eff_toks = (double)(c.sparse ? n_act : c.T);
+        double eff_gbs = (eff_toks * (double)CSA2_FP8_BYTES) / (ms * 1e6);
+        double raw_gbs = (eff_toks * (double)CSA2_H8_ROW_BYTES) / (ms * 1e6);
+
+        printf("    {\n");
+        printf("      \"Hq\": %u, \"T\": %u, \"splits\": %u, \"sparse\": %s, \"n_active\": %u,\n",
+               c.Hq, c.T, c.splits, c.sparse ? "true" : "false", c.sparse ? n_act : c.T);
+        printf("      \"q2h8_256b_us\": %.3f, \"q2h8_256b_eff_gbs\": %.3f, \"q2h8_256b_raw_gbs\": %.3f\n",
+               ms * 1000.0f, eff_gbs, raw_gbs);
+        printf("    }%s\n", (ci + 1 < sizeof(cfgs) / sizeof(cfgs[0])) ? "," : "");
+    }
+    printf("  ]\n");
+    printf("}\n");
+
+    cudaFree(d_lut); cudaFree(d_mu_c); cudaFree(d_in_nope); cudaFree(d_in_kpe);
+    cudaFree(d_codes); cudaFree(d_scales); cudaFree(d_kpe_cache);
+    cudaFree(d_codes_nomu); cudaFree(d_scales_nomu); cudaFree(d_kpe_nomu);
+    cudaFree(d_qn); cudaFree(d_q_rot); cudaFree(d_qp);
+    cudaFree(d_part_o); cudaFree(d_part_m); cudaFree(d_part_l);
+    cudaFree(d_out_mu); cudaFree(d_out_nomu); cudaFree(d_act);
+    cudaStreamDestroy(stream);
+    return parity_pass ? 0 : 1;
+}
