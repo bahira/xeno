@@ -540,6 +540,7 @@ def run_training(
         )
 
     merged_dir: Path | None = None
+    merged_model: Any = None
     if eff_export_merged and spec.adapter.method == "lora" and hasattr(model, "merge_and_unload"):
         merged_dir = out_dir / "merged-model"
         merged_dir.mkdir(parents=True, exist_ok=True)
@@ -608,8 +609,9 @@ def run_training(
     if export_standalone_dir:
         from .export_standalone import export_tier1_standalone
 
+        export_model = merged_model if merged_model is not None else model
         standalone_export = export_tier1_standalone(
-            model,
+            export_model,
             tok,
             Path(export_standalone_dir),
             archive_v7=(not skip_v7_archive and spec.xeno_features.get("lossless_weight_archive", True)),

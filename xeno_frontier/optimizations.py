@@ -62,10 +62,52 @@ def _make_llm_like_bf16(rng: Any, shape: tuple[int, ...], outlier_rate: float = 
     return (signs | (exps << np.uint16(7)) | mant).reshape(shape)
 
 
+def _f32_to_fp8_e4m3_u8(x_f32: Any) -> Any:
+    """Round FP32 tensor to OCP FP8 E4M3fn uint8 bit patterns (bias=7, clamped to [-448, 448])."""
+    import numpy as np
+
+    x = np.clip(np.asarray(x_f32, dtype=np.float32).reshape(-1), -448.0, 448.0)
+    bits = x.view(np.uint32)
+    sign = ((bits >> np.uint32(24)) & np.uint32(0x80)).astype(np.uint8)
+    abs_bits = bits & np.uint32(0x7FFFFFFF)
+    exp_f32 = ((abs_bits >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32)
+    mant_f32 = abs_bits & np.uint32(0x7FFFFF)
+
+    exp_e4 = exp_f32 - 127 + 7
+    out = np.zeros(x.shape, dtype=np.uint8)
+
+    # Normal E4M3 range: exp_e4 in [1, 15], excluding NaN pattern (exp=15, mant=7).
+    norm_mask = (exp_e4 >= 1) & (exp_e4 <= 15)
+    mant_r = (mant_f32 + np.uint32(0x00080000)) >> np.uint32(20)
+    exp_n = exp_e4.copy()
+    carry = mant_r >= 8
+    mant_r = np.where(carry, np.uint32(0), mant_r)
+    exp_n = np.where(carry, exp_n + 1, exp_n)
+    over = exp_n > 15
+    exp_n = np.where(over, 15, exp_n)
+    mant_r = np.where(over | ((exp_n == 15) & (mant_r >= 7)), np.uint32(6), mant_r)
+    norm_code = ((exp_n.astype(np.uint8) << np.uint8(3)) | mant_r.astype(np.uint8))
+    out = np.where(norm_mask, norm_code, out)
+
+    # Subnormal E4M3 range: exp_e4 in [-2, 0]
+    sub_mask = (exp_e4 >= -2) & (exp_e4 <= 0)
+    if np.any(sub_mask):
+        shift = (21 - exp_e4[sub_mask]).astype(np.uint32)
+        sig = (np.uint32(0x00800000) | mant_f32[sub_mask])
+        sub_m = np.minimum((sig >> shift).astype(np.uint8), np.uint8(7))
+        out[sub_mask] = sub_m
+
+    return (sign | out).astype(np.uint8)
+
+
 def extract_model_bf16_and_kv_sample(
     model: Any,
     tokenizer: Any,
-    prompt: str = "Lossless neural weight and KV-cache compression preserves exact bit patterns.",
+    prompt: str = (
+        "Lossless neural weight and KV-cache compression preserves exact IEEE bit patterns "
+        "across BF16 and FP8 tensors while enabling bounded-RAM serving, rapid checkpoint "
+        "restoration, and verifiable cryptographic receipts on both CPU and GPU inference paths."
+    ),
     *,
     max_weights: int = 262144,
     device: Any = None,
@@ -201,15 +243,22 @@ def bench_splitzip_bf16(data_u16: Any, *, source: str = "real_model") -> dict[st
     }
 
 
-def bench_splitzip_fp8(data_u16: Any, *, source: str = "real_model") -> dict[str, Any]:
-    """Benchmark SplitZip FP8 (E4M3 bit-pattern) lossless codec vs raw uint8 FP8 baseline."""
+def bench_splitzip_fp8(
+    data_u16: Any,
+    *,
+    fp8_u8: Any = None,
+    source: str = "real_model",
+) -> dict[str, Any]:
+    """Benchmark SplitZip FP8 (genuine OCP E4M3fn uint8) lossless codec vs raw FP8 baseline."""
     import numpy as np
 
     _ensure_xeno_py_path()
     from xeno_py.zipkv import XENO_FP8_E4M3, SplitZipFp8Codec
 
-    # Take high-byte BF16 patterns as skewed 8-bit exponent/sign distribution (bit-exact uint8 test).
-    u8 = np.ascontiguousarray((data_u16.reshape(-1) >> np.uint16(8)).astype(np.uint8))
+    if fp8_u8 is not None:
+        u8 = np.ascontiguousarray(fp8_u8.reshape(-1), dtype=np.uint8)
+    else:
+        u8 = np.ascontiguousarray(_f32_to_fp8_e4m3_u8(_bf16_u16_to_f32(data_u16)), dtype=np.uint8)
     raw_bytes = int(u8.nbytes)
     codec = SplitZipFp8Codec(u8, fmt=XENO_FP8_E4M3)
 
@@ -224,7 +273,7 @@ def bench_splitzip_fp8(data_u16: Any, *, source: str = "real_model") -> dict[str
     bit_exact = bool(np.array_equal(rt, u8))
     return {
         "optimization": "splitzip_fp8_e4m3",
-        "baseline": "raw_fp8_uint8",
+        "baseline": "raw_fp8_e4m3_uint8",
         "data_source": source,
         "status": "verified_cpu",
         "raw_bytes": raw_bytes,
@@ -400,6 +449,7 @@ def bench_deltanet(*, seed: int = 42) -> dict[str, Any]:
     from xeno_py.deltanet import (
         DeltaNetStateVault,
         deltanet_decode_step,
+        deltanet_state_edit,
         deltanet_verify_chunk,
     )
 
@@ -445,6 +495,26 @@ def bench_deltanet(*, seed: int = 42) -> dict[str, Any]:
     vault.restore_into("b1", r_mut, c_mut)
     exact_restore = bool(np.array_equal(r_mut, rec_chk) and np.array_equal(c_mut, conv_chk))
 
+    # One-shot reversible steering edit benchmark (PR #123 integration)
+    edit_bias = rng.normal(0, 0.25, (Hv, Dk, Dv)).astype(np.float32)
+    edit_gate = rng.normal(0, 0.15, (Hv, Dk)).astype(np.float32)
+    r_rev, c_rev = rec_chk.copy(), conv_chk.copy()
+    t_ed0 = time.perf_counter()
+    vault.apply_reversible_edit(
+        "steer_demo", r_rev, c_rev, bias=edit_bias, gate=edit_gate, strength=0.75, scale=0.07
+    )
+    edit_aff_ms = (time.perf_counter() - t_ed0) * 1000.0
+    vault.rollback_edit("steer_demo", r_rev, c_rev)
+    reversible_ok = bool(np.array_equal(r_rev, rec_chk) and np.array_equal(c_rev, conv_chk))
+
+    r_norm = rec_chk.copy()
+    deltanet_state_edit(
+        r_norm, bias=edit_bias, gate=edit_gate, strength=0.75, scale=0.07, preserve_row_norm=True
+    )
+    n0 = np.linalg.norm(rec_chk.astype(np.float64), axis=-1)
+    n1 = np.linalg.norm(r_norm.astype(np.float64), axis=-1)
+    norm_rel_err = float(np.max(np.abs(n1 - n0) / np.maximum(n0, 1e-12)))
+
     return {
         "optimization": "deltanet_chunk_and_state_vault",
         "baseline": "sequential_fp32_deltanet_state",
@@ -455,6 +525,9 @@ def bench_deltanet(*, seed: int = 42) -> dict[str, Any]:
         "chunk_vs_seq_max_abs_err": round(max_err, 8),
         "vault_compression_ratio": round(float(vault.compression_ratio), 6),
         "vault_bit_exact_restore": exact_restore,
+        "state_edit_affine_ms": round(edit_aff_ms, 3),
+        "state_edit_norm_max_rel_err": round(norm_rel_err, 8),
+        "reversible_edit_rollback_exact": reversible_ok,
     }
 
 
@@ -502,7 +575,14 @@ def bench_hkv_l4(*, seed: int = 42) -> dict[str, Any]:
     import numpy as np
 
     _ensure_xeno_py_path()
-    from xeno_py.hkv_tier import DirectIOL4Archive, HorizonTieredKVCache, ZeroStateL1ExitGate, quantize_rows_i8
+    try:
+        from xeno_py.hkv_tier import DirectIOL4Archive, HorizonTieredKVCache, ZeroStateL1ExitGate, quantize_rows_i8
+    except ImportError as exc:
+        return {
+            "optimization": "hkv_l4_tiered_kv",
+            "status": "unsupported_platform",
+            "reason": str(exc),
+        }
 
     rng = np.random.default_rng(seed)
     n, d, n_clusters = 512, 32, 32
@@ -531,10 +611,18 @@ def bench_hkv_l4(*, seed: int = 42) -> dict[str, Any]:
             t0 = time.perf_counter()
             got_p, _got_s, _gk, _gv, st = l4.query_exact_topk(q, k=8, use_decode_cache=False)
             l4_ms = (time.perf_counter() - t0) * 1000.0
-
-            ref_scores = l4.pos[: l4.n_tok] if hasattr(l4, "pos") else None
-            _ = ref_scores
             comp_ratio = float(l4.compression_ratio()) if callable(getattr(l4, "compression_ratio", None)) else float(getattr(l4, "compression_ratio", 0.0))
+
+        # Independent brute-force exact top-k recall cross-check over all n quantized keys
+        with DirectIOL4Archive(d, Path(td) / "exact_l4", block_size=16, mode="int8") as exact_l4:
+            all_pos = np.arange(n, dtype=np.int32)
+            exact_l4.append(keys, vals, all_pos)
+            ex_p, _ex_s, _ek, _ev, ex_st = exact_l4.query_exact_topk(q, k=8, use_decode_cache=False)
+            ref_scores = k_hat.astype(np.float64) @ q.astype(np.float64)
+            ref_top = all_pos[np.argsort(-ref_scores, kind="stable")[:8]]
+            overlap = len(set(ex_p.tolist()) & set(ref_top.tolist()))
+            recall_vs_bf = float(overlap) / 8.0
+            exact_cert_all = bool(ex_st.exact_cert)
 
     raw_bytes = n * d * 4 * 2  # FP32 K + V
     hot_ratio = hot_tokens / n if n else 1.0
@@ -551,8 +639,9 @@ def bench_hkv_l4(*, seed: int = 42) -> dict[str, Any]:
         "l4_query_ms": round(l4_ms, 3),
         "l4_blocks_pruned": int(st.blocks_pruned),
         "l4_blocks_total": int(st.blocks_total),
-        "l4_exact_cert": bool(st.exact_cert),
+        "l4_exact_cert": bool(st.exact_cert and exact_cert_all),
         "l4_topk_returned": int(got_p.size),
+        "l4_topk_recall_vs_bruteforce": round(recall_vs_bf, 6),
         "l4_compression_ratio": round(comp_ratio, 6) if comp_ratio else None,
         "baseline_raw_bytes": raw_bytes,
     }
@@ -560,6 +649,8 @@ def bench_hkv_l4(*, seed: int = 42) -> dict[str, Any]:
 
 def probe_or_run_cuda_bridge() -> dict[str, Any]:
     """Check CUDA bridge at runtime; never fabricate GPU benchmarks when no GPU exists."""
+    import json
+
     cuda_info = detect_cuda_runtime()
     bridge_src = REPO_ROOT / "benchmarks" / "xeno_zipkv_cuda_bridge.cu"
     bench_script = REPO_ROOT / "benchmarks" / "bench_t4_tok_s_vs_baseline.py"
@@ -590,10 +681,10 @@ def probe_or_run_cuda_bridge() -> dict[str, Any]:
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=300,
             env={**os.environ, "PATH": os.environ.get("PATH", "")},
         )
-        return {
+        out: dict[str, Any] = {
             "optimization": "xeno_zipkv_cuda_bridge",
             "status": "verified_gpu" if proc.returncode == 0 else "gpu_run_failed",
             "returncode": proc.returncode,
@@ -601,6 +692,13 @@ def probe_or_run_cuda_bridge() -> dict[str, Any]:
             "stdout_tail": proc.stdout[-2000:],
             "stderr_tail": proc.stderr[-1000:],
         }
+        report_json = Path("/tmp/t4_tok_s_vs_baseline.json")
+        if proc.returncode == 0 and report_json.is_file():
+            try:
+                out["parsed_metrics"] = json.loads(report_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return out
     except Exception as exc:
         return {
             "optimization": "xeno_zipkv_cuda_bridge",
@@ -624,22 +722,43 @@ def run_all_xeno_benchmarks(
     rng = np.random.default_rng(seed)
     source = "synthetic_bf16_llm_like"
     weight_names: list[str] = []
+    fp8_sample_u8: Any = None
+    real_k_pages: Any = None
+    real_v_pages: Any = None
+    kv_page_source = "synthetic_kv_pages"
+
     if model is not None and tokenizer is not None:
         sample = extract_model_bf16_and_kv_sample(model, tokenizer, device=device)
         weights_u16 = sample["weights_u16"]
         kv_u16 = sample["k_u16"]
+        fp8_sample_u8 = _f32_to_fp8_e4m3_u8(sample["k_f32"])
         source = f"real_model:{getattr(getattr(model, 'config', None), '_name_or_path', 'loaded')}"
         weight_names = sample["weight_source_names"]
+        if sample["k_u16"].ndim == 3 and sample["k_u16"].shape[1] >= 16:
+            _hk, t_len, head_d = sample["k_u16"].shape
+            n_pg = t_len // 16
+            real_k_pages = np.ascontiguousarray(
+                sample["k_u16"][0, : n_pg * 16, :].reshape(n_pg, 16, head_d)
+            )
+            real_v_pages = np.ascontiguousarray(
+                sample["v_u16"][0, : n_pg * 16, :].reshape(n_pg, 16, head_d)
+            )
+            kv_page_source = source
     else:
         weights_u16 = _make_llm_like_bf16(rng, (65536,), outlier_rate=0.005)
         kv_u16 = _make_llm_like_bf16(rng, (16, 16, 64), outlier_rate=0.01)
 
-    zip_attn = bench_zipslab_and_nibble12(seed=seed)
+    zip_attn = bench_zipslab_and_nibble12(
+        seed=seed,
+        k_pages_u16=real_k_pages,
+        v_pages_u16=real_v_pages,
+        source=kv_page_source,
+    )
 
     cpu_benchmarks: dict[str, Any] = {
         "xv7_bf16": bench_xv7_weights(weights_u16, source=source),
         "splitzip_bf16": bench_splitzip_bf16(kv_u16, source=source),
-        "splitzip_fp8_e4m3": bench_splitzip_fp8(kv_u16, source=source),
+        "splitzip_fp8_e4m3": bench_splitzip_fp8(kv_u16, fp8_u8=fp8_sample_u8, source=source),
         "adacode_bf16": bench_adacode_bf16(kv_u16, source=source),
         "zipslab_kv_pool": zip_attn["zipslab"],
         "nibble12_attention": zip_attn["nibble12_attention"],

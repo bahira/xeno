@@ -32,10 +32,26 @@ def main(argv: list[str] | None = None) -> int:
         tok = AutoTokenizer.from_pretrained(args.model_id, revision=args.revision, trust_remote_code=False)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        from .hardware import detect_cuda_runtime, select_precision
+
+        cuda_info = detect_cuda_runtime()
+        has_cuda = bool(cuda_info["cuda_available"])
+        prec = select_precision(
+            "auto",
+            bf16_flag=True,
+            fp16_flag=False,
+            has_cuda=has_cuda,
+            bf16_supported=bool(cuda_info["bf16_supported"]),
+            fp16_supported=bool(cuda_info["fp16_supported"]),
+        )
+        device = torch.device("cuda" if has_cuda else "cpu")
         kwargs: dict[str, Any] = {"revision": args.revision, "trust_remote_code": False}
         params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
-        dtype_val = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
+        dtype_val = {
+            "bfloat16": torch.bfloat16,
+            "float16": torch.float16,
+            "float32": torch.float32,
+        }[prec["torch_dtype_name"]]
         if "dtype" in params:
             kwargs["dtype"] = dtype_val
         else:

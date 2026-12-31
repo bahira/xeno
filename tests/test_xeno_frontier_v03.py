@@ -234,6 +234,11 @@ class ReceiptV03Tests(unittest.TestCase):
         with self.assertRaises(ReceiptVerificationError):
             sign_receipt({"schema": "xeno-frontier-run/v0.3", "model_id": "x"}, schema_version=SCHEMA_VERSION_V03)
 
+        for bad_seed in (True, False):
+            bad_payload = {**self._sample_kwargs(), "schema": "xeno-frontier-run/v0.3", "seed": bad_seed}
+            with self.assertRaises(ReceiptVerificationError):
+                sign_receipt(bad_payload, schema_version=SCHEMA_VERSION_V03)
+
         # Construct secret markers dynamically so CI secret scanner does not flag test file.
         pem_marker = "-----BEG" + "IN PRIVATE KEY-----"
         gh_marker = "gh" + "p_" + "A" * 24
@@ -263,14 +268,17 @@ class XenoOptimizationRoundTripTests(unittest.TestCase):
         self.assertTrue(cpu["xv7_bf16"]["bit_exact"])
         self.assertTrue(cpu["splitzip_bf16"]["bit_exact"])
         self.assertTrue(cpu["splitzip_fp8_e4m3"]["bit_exact"])
+        self.assertEqual(cpu["splitzip_fp8_e4m3"]["baseline"], "raw_fp8_e4m3_uint8")
         self.assertTrue(cpu["adacode_bf16"]["bit_exact"])
         self.assertEqual(cpu["zipslab_kv_pool"]["external_frag_bytes"], 0)
         self.assertLess(cpu["nibble12_attention"]["max_abs_err"], 1e-4)
         self.assertLess(cpu["deltanet"]["chunk_vs_seq_max_abs_err"], 1e-4)
         self.assertTrue(cpu["deltanet"]["vault_bit_exact_restore"])
+        self.assertTrue(cpu["deltanet"]["reversible_edit_rollback_exact"])
         self.assertLess(cpu["lastkv"]["shared_v_vs_eager_max_abs_err"], 1e-4)
         self.assertTrue(cpu["hkv_l4"]["disjointness_verified"])
         self.assertTrue(cpu["hkv_l4"]["l4_exact_cert"])
+        self.assertEqual(cpu["hkv_l4"]["l4_topk_recall_vs_bruteforce"], 1.0)
         gpu_status = res["gpu_benchmarks"]["xeno_zipkv_cuda_bridge"]["status"]
         if not detect_cuda_runtime()["cuda_available"]:
             self.assertEqual(gpu_status, "unverified_no_gpu")
@@ -435,12 +443,14 @@ class FrontierV03MLIntegrationTests(unittest.TestCase):
                 eval_steps=1,
                 resume_from_checkpoint=out_dir / "checkpoint-1",
                 export_merged=True,
+                export_standalone_dir=td / "standalone",
                 max_new_tokens=8,
                 perf_max_new_tokens=6,
                 model_and_tokenizer=(m2, t2),
             )
             self.assertEqual(r2["global_step"], 2)
             self.assertIsNotNone(r2["merged_export_dir"])
+            self.assertTrue((td / "standalone" / "config.json").is_file())
             env = json.loads(Path(r2["receipt_path"]).read_text(encoding="utf-8"))
             self.assertTrue(verify_receipt(env)["valid"])
             self.assertIn("tokens_per_sec", r2["eval_after"])

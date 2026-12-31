@@ -253,6 +253,9 @@ def run_distillation(
     }[prec_info["torch_dtype_name"]]
     device = torch.device("cuda" if has_cuda else "cpu")
 
+    use_fp16_amp = bool(has_cuda and prec_info["fp16"])
+    student_load_dtype = torch.float32 if use_fp16_amp else dtype_val
+
     if teacher_bundle is not None:
         teacher, teacher_tok = teacher_bundle
         teacher = teacher.to(device)
@@ -271,7 +274,7 @@ def run_distillation(
         student_tok = AutoTokenizer.from_pretrained(
             student_model_id, revision=student_revision, trust_remote_code=False
         )
-        student = _load_causal_lm(student_model_id, student_revision, dtype_val, device)
+        student = _load_causal_lm(student_model_id, student_revision, student_load_dtype, device)
 
     if teacher_tok.pad_token is None:
         teacher_tok.pad_token = teacher_tok.eos_token
@@ -372,6 +375,10 @@ def run_distillation(
 
     trainable_params = [p for p in student.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=learning_rate)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_amp) if use_fp16_amp else None
+    prev_use_cache = getattr(getattr(student, "config", None), "use_cache", True)
+    if hasattr(student, "config"):
+        student.config.use_cache = False
     student.train()
 
     history: list[dict[str, Any]] = []
@@ -395,7 +402,8 @@ def run_distillation(
 
             with torch.no_grad():
                 t_logits = teacher(input_ids=input_ids, attention_mask=attention_mask).logits
-            s_logits = student(input_ids=input_ids, attention_mask=attention_mask).logits
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16_amp):
+                s_logits = student(input_ids=input_ids, attention_mask=attention_mask).logits
 
             if alignment_sample is None:
                 alignment_sample = validate_logit_alignment(s_logits, t_logits, labels)
@@ -408,13 +416,23 @@ def run_distillation(
                 alpha_kd=alpha_kd,
                 alpha_ce=alpha_ce,
             )
-            (loss / gradient_accumulation_steps).backward()
+            scaled_loss = loss / gradient_accumulation_steps
+            if scaler is not None:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
             step_total += stats["total_loss"] / gradient_accumulation_steps
             step_kl += stats["kl_loss"] / gradient_accumulation_steps
             step_ce += stats["ce_loss"] / gradient_accumulation_steps
 
-        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-        optimizer.step()
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            optimizer.step()
         history.append(
             {
                 "step": step,
@@ -423,6 +441,9 @@ def run_distillation(
                 "ce_loss": round(step_ce, 6),
             }
         )
+
+    if hasattr(student, "config"):
+        student.config.use_cache = prev_use_cache
 
     final_dir = out_dir / "distilled-student"
     final_dir.mkdir(parents=True, exist_ok=True)

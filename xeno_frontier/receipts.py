@@ -126,8 +126,8 @@ def validate_v03_payload(payload: Mapping[str, Any]) -> None:
         raise ReceiptVerificationError("v0.3 receipt dataset_hashes must be a mapping")
     if not isinstance(payload.get("training_config"), Mapping):
         raise ReceiptVerificationError("v0.3 receipt training_config must be a mapping")
-    if not isinstance(payload.get("seed"), int):
-        raise ReceiptVerificationError("v0.3 receipt seed must be an integer")
+    if isinstance(payload.get("seed"), bool) or not isinstance(payload.get("seed"), int):
+        raise ReceiptVerificationError("v0.3 receipt seed must be an integer (not bool)")
     if not isinstance(payload.get("software_versions"), Mapping):
         raise ReceiptVerificationError("v0.3 receipt software_versions must be a mapping")
     if not isinstance(payload.get("hardware"), Mapping):
