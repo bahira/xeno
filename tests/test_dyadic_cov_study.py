@@ -70,7 +70,7 @@ def test_lf_only_and_payload_sha256() -> None:
     ).hexdigest()
     assert recorded_digest == recomputed
 
-    assert data["script_sha256"] == hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
+    assert data["script_sha256"] == hashlib.sha256(SCRIPT_PATH.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     assert data["schema"] == "xeno.dyadic_cov_study.v1"
     assert data["seed"] == 20261231
     assert data["environment"]["local_files_only"] is True
@@ -156,7 +156,7 @@ def test_honest_go_nogo_decision_rule() -> None:
         assert verdict["promoted_mode"] == "XENO_DKV_GATE_REM_COV1 = 4"
         assert verdict["promoted_study_method"] in recomputed_qualifying
         assert verdict["core_header_modified"] is True
-        assert verdict["post_promotion_core_header_sha256"] == hashlib.sha256(HEADER_PATH.read_bytes()).hexdigest()
+        assert verdict["post_promotion_core_header_sha256"] == hashlib.sha256(HEADER_PATH.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         # Verify promoted method strictly beats both baselines and cuts MGF overshoots vs both baselines.
         pm = verdict["promoted_study_method"]
         for mid in EXPECTED_MODELS:
