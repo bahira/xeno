@@ -328,6 +328,32 @@ static int run_bench(void) {
     printf("BENCH_DELTANET_C99 simd=%s layer_ms=%.4f step18L_ms=%.3f sink=%.3g\n",
            XENO_DN_USE_AVX2 ? "AVX2" : "SCALAR", per_layer_ms, per_layer_ms * 18.0, (double)sink);
 
+    /* Qwen4-35B-A3B style one-shot edit bench: 30 layers x [Hv=32, Dk=128, Dv=128] */
+    {
+        const uint32_t eHv = 32u, eDk = 128u, eDv = 128u;
+        const size_t en = (size_t)eHv * eDk * eDv;
+        float *es = (float *)calloc(en, sizeof(float));
+        float *eb = (float *)calloc(en, sizeof(float));
+        float *eg = (float *)calloc((size_t)eHv * eDk, sizeof(float));
+        CHECK(es && eb && eg, "edit bench malloc failed");
+        for (size_t i = 0; i < en; ++i) { es[i] = 0.05f; eb[i] = 0.01f; }
+        for (size_t i = 0; i < (size_t)eHv * eDk; ++i) eg[i] = 0.02f;
+        (void)xeno_deltanet_state_edit_f32(es, eb, eg, eHv, eDk, eDv, 1.0f, 0.07f, 1e-12f, XENO_DN_EDIT_AFFINE);
+        double te0 = now_ms();
+        for (int li = 0; li < 30; ++li) {
+            (void)xeno_deltanet_state_edit_f32(es, eb, eg, eHv, eDk, eDv, 1.0f, 0.07f, 1e-12f, XENO_DN_EDIT_AFFINE);
+        }
+        double edit30_aff_ms = now_ms() - te0;
+        double te1 = now_ms();
+        for (int li = 0; li < 30; ++li) {
+            (void)xeno_deltanet_state_edit_f32(es, eb, eg, eHv, eDk, eDv, 1.0f, 0.07f, 1e-12f, XENO_DN_EDIT_NORM_PRESERVED);
+        }
+        double edit30_norm_ms = now_ms() - te1;
+        printf("BENCH_DELTANET_STATE_EDIT simd=%s affine_30L_ms=%.3f norm_30L_ms=%.3f sink=%.3g\n",
+               XENO_DN_USE_AVX2 ? "AVX2" : "SCALAR", edit30_aff_ms, edit30_norm_ms, (double)es[0]);
+        free(es); free(eb); free(eg);
+    }
+
     free(mixed); free(conv_st); free(conv_w); free(a_in); free(b_in);
     free(A_log); free(dt_bias); free(z_in); free(norm_w); free(rec_st); free(out);
     return 0;
@@ -431,11 +457,113 @@ static int test_state_xor_bit_exact(void) {
     return 0;
 }
 
+static int test_state_edit_parity_and_guards(void) {
+    const uint32_t hvs[2] = {32u, 4u};
+    const uint32_t dks[2] = {128u, 16u};
+    const uint32_t dvs[2] = {128u, 13u}; /* Dv=13 tests AVX2 + scalar tail */
+    const float strength = 0.75f;
+    const float scale = 0.07f;
+    const float eps = 1e-12f;
+
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t Hv = hvs[ci], Dk = dks[ci], Dv = dvs[ci];
+        size_t n = (size_t)Hv * Dk * Dv;
+        size_t ng = (size_t)Hv * Dk;
+        float *s0 = (float *)malloc(n * sizeof(float));
+        float *s_noop = (float *)malloc(n * sizeof(float));
+        float *s_aff = (float *)malloc(n * sizeof(float));
+        float *s_nrm = (float *)malloc(n * sizeof(float));
+        float *s_bn = (float *)malloc(n * sizeof(float));
+        float *B = (float *)malloc(n * sizeof(float));
+        float *G = (float *)malloc(ng * sizeof(float));
+        CHECK(s0 && s_noop && s_aff && s_nrm && s_bn && B && G, "state_edit malloc failed");
+
+        uint64_t rng = 0xDE17A001ULL + (uint64_t)ci;
+        for (size_t i = 0; i < n; ++i) {
+            s0[i] = randf(&rng, 0.3f);
+            B[i] = randf(&rng, 0.5f);
+        }
+        /* Zero row tests eps guard in NORM_PRESERVED mode */
+        for (uint32_t v = 0u; v < Dv; ++v) s0[v] = 0.0f;
+        for (size_t i = 0; i < ng; ++i) G[i] = randf(&rng, 0.3f);
+
+        memcpy(s_noop, s0, n * sizeof(float));
+        memcpy(s_aff, s0, n * sizeof(float));
+        memcpy(s_nrm, s0, n * sizeof(float));
+        memcpy(s_bn, s0, n * sizeof(float));
+
+        /* strength == 0.0f -> bit-exact no-op */
+        CHECK(xeno_deltanet_state_edit_f32(s_noop, B, G, Hv, Dk, Dv, 0.0f, scale, eps, XENO_DN_EDIT_AFFINE) == 0,
+              "state_edit noop failed");
+        CHECK(memcmp(s_noop, s0, n * sizeof(float)) == 0, "strength=0 was not bit-exact noop");
+
+        /* Affine with gate + bias */
+        CHECK(xeno_deltanet_state_edit_f32(s_aff, B, G, Hv, Dk, Dv, strength, scale, eps, XENO_DN_EDIT_AFFINE) == 0,
+              "state_edit affine failed");
+        /* Affine with gate=NULL */
+        CHECK(xeno_deltanet_state_edit_f32(s_bn, B, NULL, Hv, Dk, Dv, strength, scale, eps, XENO_DN_EDIT_AFFINE) == 0,
+              "state_edit affine gate=NULL failed");
+        /* Norm-preserved with gate + bias */
+        CHECK(xeno_deltanet_state_edit_f32(s_nrm, B, G, Hv, Dk, Dv, strength, scale, eps, XENO_DN_EDIT_NORM_PRESERVED) == 0,
+              "state_edit norm_preserved failed");
+
+        double max_aff_err = 0.0, max_bn_err = 0.0, max_norm_rel_err = 0.0;
+        for (uint32_t h = 0u; h < Hv; ++h) {
+            for (uint32_t k = 0u; k < Dk; ++k) {
+                size_t row_off = ((size_t)h * Dk + k) * Dv;
+                double g_ref = 1.0 + (double)strength * (double)G[(size_t)h * Dk + k];
+                double b_coeff = (double)strength * (double)scale;
+                double norm0_sq = 0.0, norm1_sq = 0.0;
+                for (uint32_t v = 0u; v < Dv; ++v) {
+                    double base_v = (double)s0[row_off + v];
+                    double ref_aff = g_ref * base_v + b_coeff * (double)B[row_off + v];
+                    double ref_bn = base_v + b_coeff * (double)B[row_off + v];
+                    double ea = fabs((double)s_aff[row_off + v] - ref_aff);
+                    double eb = fabs((double)s_bn[row_off + v] - ref_bn);
+                    if (ea > max_aff_err) max_aff_err = ea;
+                    if (eb > max_bn_err) max_bn_err = eb;
+                    CHECK(isfinite(s_nrm[row_off + v]), "state_edit norm_preserved produced non-finite");
+                    norm0_sq += base_v * base_v;
+                    norm1_sq += (double)s_nrm[row_off + v] * (double)s_nrm[row_off + v];
+                }
+                if (norm0_sq > (double)eps * (double)eps) {
+                    double n0 = sqrt(norm0_sq), n1 = sqrt(norm1_sq);
+                    double rel = fabs(n1 - n0) / n0;
+                    if (rel > max_norm_rel_err) max_norm_rel_err = rel;
+                }
+            }
+        }
+        printf("[OK] state_edit %ux%ux%u: max_aff=%.3e max_bn=%.3e max_norm_rel=%.3e\n",
+               Hv, Dk, Dv, max_aff_err, max_bn_err, max_norm_rel_err);
+        CHECK(max_aff_err < 1e-5, "state_edit affine parity exceeded 1e-5");
+        CHECK(max_bn_err < 1e-5, "state_edit gate=NULL parity exceeded 1e-5");
+        CHECK(max_norm_rel_err < 1e-5, "state_edit norm preservation exceeded 1e-5");
+
+        free(s0); free(s_noop); free(s_aff); free(s_nrm); free(s_bn); free(B); free(G);
+    }
+
+    /* Argument guards */
+    float dummy[4] = {0};
+    CHECK(xeno_deltanet_state_edit_f32(NULL, dummy, NULL, 1u, 2u, 2u, 1.0f, 0.07f, eps, XENO_DN_EDIT_AFFINE) == -1,
+          "NULL rec_state guard failed");
+    CHECK(xeno_deltanet_state_edit_f32(dummy, dummy, NULL, 0u, 2u, 2u, 1.0f, 0.07f, eps, XENO_DN_EDIT_AFFINE) == -1,
+          "Hv=0 guard failed");
+    CHECK(xeno_deltanet_state_edit_f32(dummy, dummy, NULL, 1u, 2u, 2u, 1.0f, 0.07f, eps, 99) == -1,
+          "invalid mode guard failed");
+    CHECK(xeno_deltanet_state_edit_f32(dummy, dummy, NULL, 1u, 2u, 2u, NAN, 0.07f, eps, XENO_DN_EDIT_AFFINE) == -1,
+          "NaN strength guard failed");
+    CHECK(xeno_deltanet_state_edit_f32(dummy, dummy, NULL, 1u, 2u, 2u, 1.0f, 0.07f, -1.0f, XENO_DN_EDIT_AFFINE) == -1,
+          "negative eps guard failed");
+    printf("[OK] state_edit guards passed\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (test_geometry("qwen35_08b_16x128", 16u, 16u, 128u, 128u, 4u, 4, 0x11223344ULL)) return 1;
     if (test_geometry("grouped_4x8x64", 4u, 8u, 64u, 64u, 4u, 4, 0x55667788ULL)) return 1;
     if (test_verify_chunk_parity()) return 1;
     if (test_state_xor_bit_exact()) return 1;
+    if (test_state_edit_parity_and_guards()) return 1;
     if (test_rmsnorm_1pw()) return 1;
     if (test_arg_guards()) return 1;
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {

@@ -183,6 +183,107 @@ def test_deltanet_verify_chunk_and_state_vault():
     assert vault.compression_ratio < 1.0
 
 
+def _write_test_safetensors(path, tensors: dict) -> None:
+    import json
+    import struct
+
+    header = {}
+    chunks = []
+    offset = 0
+    for name, (arr, dtype_tag) in tensors.items():
+        raw = arr.tobytes()
+        header[name] = {
+            "dtype": dtype_tag,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<Q", len(hdr_bytes)))
+        fh.write(hdr_bytes)
+        for c in chunks:
+            fh.write(c)
+
+
+def test_deltanet_state_edit_parity_and_noop(monkeypatch):
+    from xeno_py.deltanet import deltanet_state_edit
+
+    rng = np.random.default_rng(77)
+    Hv, Dk, Dv = 8, 16, 19  # Dv=19 tests AVX2 + scalar tail
+    rec0 = rng.normal(0.0, 0.25, (Hv, Dk, Dv)).astype(np.float32)
+    rec0[0, 0, :] = 0.0  # zero row checks eps guard in norm-preserved mode
+    bias = rng.normal(0.0, 0.5, (Hv, Dk, Dv)).astype(np.float32)
+    gate = rng.normal(0.0, 0.3, (Hv, Dk, 1)).astype(np.float32)
+
+    # strength=0.0 is a bit-exact no-op
+    noop = rec0.copy()
+    deltanet_state_edit(noop, bias=bias, gate=gate, strength=0.0, scale=0.07)
+    assert np.array_equal(noop, rec0)
+
+    for preserve in (False, True):
+        nat = rec0.copy()
+        ref = rec0.copy()
+        monkeypatch.delenv("XENO_DELTANET_FORCE_NUMPY", raising=False)
+        deltanet_state_edit(nat, bias=bias, gate=gate, strength=0.75, scale=0.07, preserve_row_norm=preserve)
+        monkeypatch.setenv("XENO_DELTANET_FORCE_NUMPY", "1")
+        deltanet_state_edit(ref, bias=bias, gate=gate, strength=0.75, scale=0.07, preserve_row_norm=preserve)
+        monkeypatch.delenv("XENO_DELTANET_FORCE_NUMPY", raising=False)
+        assert np.all(np.isfinite(nat))
+        assert np.max(np.abs(nat - ref)) < 1e-5
+        if preserve:
+            n0 = np.linalg.norm(rec0[1:].astype(np.float64), axis=-1)
+            n1 = np.linalg.norm(nat[1:].astype(np.float64), axis=-1)
+            assert np.max(np.abs(n1 - n0) / np.maximum(n0, 1e-12)) < 1e-5
+
+
+def test_deltanet_state_edit_safetensors_and_reversible_vault(tmp_path):
+    import json
+    from xeno_py.deltanet import DeltaNetStateEdit, DeltaNetStateVault, deltanet_state_edit
+
+    rng = np.random.default_rng(123)
+    layers = [0, 2, 5]
+    Hv, Dk, Dv = 4, 8, 16
+    B = rng.normal(0.0, 0.2, (len(layers), Hv, Dk, Dv)).astype("<f4")
+    G = rng.normal(0.0, 0.1, (len(layers), Hv, Dk, 1)).astype("<f4")
+    st_path = tmp_path / "lptune_synth.safetensors"
+    cfg_path = tmp_path / "config.json"
+    _write_test_safetensors(st_path, {"B": (B, "F32"), "G": (G, "F32")})
+    cfg_path.write_text(json.dumps({"layers": layers, "scale": 0.07, "strength": 0.8, "epsilon": 1e-12}))
+
+    adapter = DeltaNetStateEdit.from_safetensors(st_path, cfg_path)
+    assert adapter.layers == (0, 2, 5)
+    rec = rng.normal(0.0, 0.1, (Hv, Dk, Dv)).astype(np.float32)
+    rec_orig = rec.copy()
+    assert not adapter.apply_layer(1, rec)
+    assert np.array_equal(rec, rec_orig)
+    assert adapter.apply_layer(2, rec)
+    assert not np.array_equal(rec, rec_orig)
+
+    # Reversible edit + bit-exact rollback via DeltaNetStateVault
+    Hk, L = 4, 4
+    D_conv = 2 * Hk * Dk + Hv * Dv
+    conv = rng.normal(0.0, 0.3, (D_conv, L)).astype(np.float32)
+    conv_orig = conv.copy()
+    rec_live = rec_orig.copy()
+    vault = DeltaNetStateVault(rec_live, conv)
+    info = vault.apply_reversible_edit("steer_l2", rec_live, conv, bias=B[1], gate=G[1], strength=1.0, scale=0.07)
+    assert info["branch"] == "steer_l2"
+    assert not np.array_equal(rec_live, rec_orig)
+    assert np.array_equal(conv, conv_orig)  # conv_state untouched
+
+    # Verify edited state matches direct edit
+    rec_direct = rec_orig.copy()
+    deltanet_state_edit(rec_direct, bias=B[1], gate=G[1], strength=1.0, scale=0.07)
+    assert np.array_equal(rec_live, rec_direct)
+
+    # Bit-exact rollback
+    vault.rollback_edit("steer_l2", rec_live, conv)
+    assert np.array_equal(rec_live, rec_orig)
+    assert np.array_equal(conv, conv_orig)
+
+
 def test_zero_pytorch_import():
     code = (
         "import sys; sys.modules['torch'] = None; "
@@ -191,6 +292,8 @@ def test_zero_pytorch_import():
         "assert hasattr(xeno_py, 'deltanet_decode_step'); "
         "assert hasattr(xeno_py, 'deltanet_verify_chunk'); "
         "assert hasattr(xeno_py, 'deltanet_state_xor'); "
+        "assert hasattr(xeno_py, 'deltanet_state_edit'); "
+        "assert hasattr(xeno_py, 'DeltaNetStateEdit'); "
         "assert hasattr(xeno_py, 'DeltaNetStateVault'); "
         "assert hasattr(xeno_py, 'rmsnorm_1pw'); "
         "assert hasattr(xeno_py, 'patch_qwen35_deltanet')"
