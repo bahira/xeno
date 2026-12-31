@@ -24,11 +24,13 @@ Part (b): Real-KV core/xeno_dyadic_kv.h vs clean-room multipole baselines
   Evaluates all 48 KV heads on BOTH models over a 512-token held-out sequence
   after exact split-half <-> interleaved RoPE orthogonal permutation and
   cfg.rope_base=1e6. Enforces mandatory pre-eviction parity < 1e-5 vs
-  PyTorch F.scaled_dot_product_attention. Compares certified / gate_off /
-  gate_always with use_quant={0,1} against clean-room faithful reimplementations
-  of naive_1m, thermo_2m, fe_2m_buggy (drops 2nd-moment variance in rem_blks),
-  and fe_2m_fixed (keeps 2nd-moment variance in rem_blks), plus a REM freezing
-  stress sweep across tau_c = sqrt(2 * ln(|B|)) = 2.3548 for |B|=16.
+  PyTorch F.scaled_dot_product_attention. Compares certified / rem_certified /
+  gate_off / gate_always with use_quant={0,1} against clean-room faithful
+  reimplementations of naive_1m, thermo_2m, fe_2m_buggy (drops 2nd-moment
+  variance in rem_blks), and fe_2m_fixed (keeps 2nd-moment variance in
+  rem_blks), records bucket_ub_aabb_vs_so2_median_ratio (tightened AABB-arc
+  UB_b vs naive SO(2) disk UB_b), and runs a REM freezing stress sweep across
+  tau_c = sqrt(2 * ln(|B|)) = 2.3548 for |B|=16.
 
 Writes LF-only JSON receipt to docs/data/cartridge_dyadic_real_receipt_2026_12_31.json.
 """
@@ -76,9 +78,10 @@ CODEC_IDS = {
 }
 
 GATE_MODES = {
-    "gate_off": 0,     # XENO_DKV_GATE_OFF
-    "gate_always": 1,  # XENO_DKV_GATE_ALWAYS
-    "certified": 2,    # XENO_DKV_GATE_CERTIFIED
+    "gate_off": 0,       # XENO_DKV_GATE_OFF
+    "gate_always": 1,    # XENO_DKV_GATE_ALWAYS
+    "certified": 2,      # XENO_DKV_GATE_CERTIFIED
+    "rem_certified": 3,  # XENO_DKV_GATE_REM_CERTIFIED
 }
 
 MODEL_IDS = [
@@ -354,6 +357,28 @@ DEXP int dkv_pre_eviction_check(
     return 0;
 }
 
+/* Legacy naive SO(2)-invariant bucket bound for AABB tightness comparison. */
+static inline double dkv_bucket_ub_so2_naive(
+    const XenoDkvCache  *cache,
+    const XenoDkvBucket *bucket,
+    const double        *q0_t,
+    uint32_t             t
+) {
+    const uint32_t n_pairs = cache->n_pairs;
+    const double inv_sqrt_d = 1.0 / sqrt((double)cache->cfg.d);
+    double sum = 0.0;
+    for (uint32_t m = 0u; m < n_pairs; ++m) {
+        const uint32_t i = 2u * m;
+        const double r_q = sqrt(q0_t[i] * q0_t[i] + q0_t[i + 1u] * q0_t[i + 1u]);
+        const double r_k = bucket->r_pair_max[m];
+        const double th_abs = fabs(cache->theta[m]);
+        const double slack = (1e-11 + 1e-14 * ((double)t * th_abs + 1.0)) * r_q * (r_k + 1.0) + 1e-12;
+        sum += r_q * r_k + slack;
+    }
+    const double ub = sum * inv_sqrt_d;
+    return ub + fabs(ub) * 1e-12 + 1e-12;
+}
+
 /* Exact residual-bucket diagnostics matching xeno_dyadic_kv.h formulas across ALL gqa heads. */
 static void audit_residuals_all_heads(
     const XenoDkvCache *cache,
@@ -364,7 +389,10 @@ static void audit_residuals_all_heads(
     const uint32_t     *sel_blocks,
     uint32_t            n_sel,
     double              tau_c,
-    DkvEvalAccum       *acc
+    DkvEvalAccum       *acc,
+    double             *ub_ratios_out,
+    uint64_t            ub_ratios_cap,
+    uint64_t           *ub_ratios_n
 ) {
     const uint32_t d = cache->cfg.d;
     const uint32_t np = cache->n_pairs;
@@ -451,6 +479,12 @@ static void audit_residuals_all_heads(
             xeno_dkv_apply_rope_f64(q0, (double)t - pbar, cache->theta, np, q_rot);
             const double mean_logit = xeno_dkv_dot_f64(q_rot, kb, d) * inv_sqrt_d;
             const double ub_b = xeno_dkv_bucket_ub(cache, b, q0, t);
+            if (ub_ratios_out && ub_ratios_n) {
+                const double so2_ub = dkv_bucket_ub_so2_naive(cache, b, q0, t);
+                if (so2_ub > 0.0 && *ub_ratios_n < ub_ratios_cap) {
+                    ub_ratios_out[(*ub_ratios_n)++] = ub_b / so2_ub;
+                }
+            }
 
             double delta_cand = 0.0;
             for (uint32_t i = 0u; i < d; ++i) delta_cand += q_rot[i] * q_rot[i] * vp[i];
@@ -460,6 +494,12 @@ static void audit_residuals_all_heads(
             if (cache->cfg.gate_mode == XENO_DKV_GATE_ALWAYS) gate = 1;
             else if (cache->cfg.gate_mode == XENO_DKV_GATE_CERTIFIED) {
                 if (isfinite(delta_cand) && isfinite(mean_logit) && (mean_logit + delta_cand <= ub_b)) {
+                    gate = 1;
+                }
+            } else if (cache->cfg.gate_mode == XENO_DKV_GATE_REM_CERTIFIED) {
+                const double rem_cap = (m_res > 1u) ? log((double)m_res) : 0.0;
+                if (isfinite(delta_cand) && isfinite(mean_logit) &&
+                    (delta_cand <= rem_cap) && (mean_logit + delta_cand <= ub_b)) {
                     gate = 1;
                 }
             }
@@ -488,7 +528,9 @@ static void audit_residuals_all_heads(
             acc->bucket_ub_checks++;
             if (ub_b < true_max) acc->bucket_ub_viol++;
 
-            if (cache->cfg.gate_mode == XENO_DKV_GATE_CERTIFIED && gate && (est_no_m > ub_b + 1e-12)) {
+            if ((cache->cfg.gate_mode == XENO_DKV_GATE_CERTIFIED ||
+                 cache->cfg.gate_mode == XENO_DKV_GATE_REM_CERTIFIED) &&
+                gate && (est_no_m > ub_b + 1e-12)) {
                 acc->false_cert_vs_ub++;
             }
             if (est_no_m > ub_b + 1e-12) acc->mgf_over_ub++;
@@ -523,7 +565,11 @@ DEXP int dkv_eval_head(
     uint32_t      n_alpha,
     double        tau_c,
     DkvEvalAccum *acc_out,      /* [n_alpha] */
-    double       *per_q_rel_l2  /* optional [n_alpha * n_eval * gqa] or NULL */
+    double       *per_q_rel_l2, /* optional [n_alpha * n_eval * gqa] or NULL */
+    uint32_t      ratio_alpha_idx,
+    double       *ub_ratios_out,
+    uint64_t      ub_ratios_cap,
+    uint64_t     *ub_ratios_n
 ) {
     memset(acc_out, 0, (size_t)n_alpha * sizeof(DkvEvalAccum));
     for (uint32_t ai = 0u; ai < n_alpha; ++ai) acc_out[ai].min_cos = 1.0;
@@ -648,7 +694,10 @@ DEXP int dkv_eval_head(
                 }
 
                 audit_residuals_all_heads(
-                    &cache, k_post, q_scaled, gqa, t, sel_buf, stats.n_selected, tau_c, acc
+                    &cache, k_post, q_scaled, gqa, t, sel_buf, stats.n_selected, tau_c, acc,
+                    (ub_ratios_out && ai == ratio_alpha_idx) ? ub_ratios_out : NULL,
+                    ub_ratios_cap,
+                    ub_ratios_n
                 );
             }
             ei++;
@@ -774,6 +823,10 @@ def compile_c_libs(tmp_dir: Path) -> tuple[ctypes.CDLL, ctypes.CDLL]:
         ctypes.c_double,
         ctypes.POINTER(DkvEvalAccum),
         ctypes.POINTER(ctypes.c_double),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64),
     ]
     dkv.dkv_eval_head.restype = ctypes.c_int
     return kvg, dkv
@@ -2202,12 +2255,14 @@ def eval_part_b_model(dkv: ctypes.CDLL, model, tok, model_id: str) -> dict[str, 
         iso_taus.append(np.linalg.norm(qp.astype(np.float64), axis=-1) / math.sqrt(float(hd)))
     iso_tau_arr = np.concatenate([x.ravel() for x in iso_taus])
 
-    # Run all 6 core/xeno_dyadic_kv.h conditions across ALL 48 KV heads & all alphas in one C pass per config
+    # Run all 8 core/xeno_dyadic_kv.h conditions across ALL 48 KV heads & all alphas in one C pass per config
     dkv_cfgs = [
         ("dkv_certified_q0",   2, 0),
+        ("dkv_rem_cert_q0",    3, 0),
         ("dkv_gate_off_q0",    0, 0),
         ("dkv_gate_always_q0", 1, 0),
         ("dkv_certified_q1",   2, 1),
+        ("dkv_rem_cert_q1",    3, 1),
         ("dkv_gate_off_q1",    0, 1),
         ("dkv_gate_always_q1", 1, 1),
     ]
@@ -2225,6 +2280,10 @@ def eval_part_b_model(dkv: ctypes.CDLL, model, tok, model_id: str) -> dict[str, 
     alpha1_idx = alphas.index(1.0)
     per_q_buf = np.empty((n_alpha * n_eval * gqa,), dtype=np.float64)
     acc_arr = (DkvEvalAccum * n_alpha)()
+    ratio_cap = len(attn_idxs) * n_kv * n_eval * gqa * 16
+    ratio_buf = np.empty((ratio_cap,), dtype=np.float64)
+    ratio_ptr = ratio_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    ub_ratios_n = ctypes.c_uint64(0)
 
     t_c0 = time.perf_counter()
     for li in attn_idxs:
@@ -2236,12 +2295,17 @@ def eval_part_b_model(dkv: ctypes.CDLL, model, tok, model_id: str) -> dict[str, 
             q_il, q_ptr = _c_f32(_split_half_to_interleaved(q_sh))
 
             for lbl, gmode, uq in dkv_cfgs:
+                use_rb = (lbl == "dkv_certified_q0")
                 rc = dkv.dkv_eval_head(
                     k_ptr, v_ptr, q_ptr, T, gqa, hd, S, B, W_B, k_blk,
                     float(rope_theta), uq, gmode, 3, 4,
                     q_times_c, n_eval, alphas_c, n_alpha, float(tau_c),
                     acc_arr,
                     per_q_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    alpha1_idx,
+                    ratio_ptr if use_rb else None,
+                    ratio_cap if use_rb else 0,
+                    ctypes.byref(ub_ratios_n) if use_rb else None,
                 )
                 if rc != 0:
                     raise RuntimeError(f"dkv_eval_head failed rc={rc} ({lbl})")
@@ -2253,7 +2317,15 @@ def eval_part_b_model(dkv: ctypes.CDLL, model, tok, model_id: str) -> dict[str, 
                         _merge_dkv_accum(dkv_sweep_acc[lbl][ai], acc_arr[ai])
                         sa = ai * n_eval * gqa
                         dkv_sweep_rl2[lbl][ai].extend(per_q_buf[sa : sa + n_eval * gqa].tolist())
-    print(f"  [{model_id}] C99 xeno_dyadic_kv pass: {time.perf_counter() - t_c0:.2f}s", flush=True)
+    assert int(ub_ratios_n.value) < ratio_cap, f"ub_ratios buffer saturated ({ub_ratios_n.value}/{ratio_cap})"
+    ratios_arr = ratio_buf[: int(ub_ratios_n.value)]
+    assert len(ratios_arr) > 0, "no residual bucket ratios collected"
+    ub_ratio_median = float(np.median(ratios_arr))
+    print(
+        f"  [{model_id}] C99 xeno_dyadic_kv pass: {time.perf_counter() - t_c0:.2f}s "
+        f"| bucket_ub_aabb_vs_so2_median_ratio={ub_ratio_median:.6f} (n={len(ratios_arr)})",
+        flush=True,
+    )
 
     # Clean-room faithful multipole baselines across ALL 48 KV heads (same q_times, same alphas)
     t_mp0 = time.perf_counter()
@@ -2364,7 +2436,7 @@ def eval_part_b_model(dkv: ctypes.CDLL, model, tok, model_id: str) -> dict[str, 
             "frac_iso_tau_gt_tau_c": round(float(np.mean((iso_tau_arr * alpha) > tau_c)), 5),
             "methods": {},
         }
-        for lbl in ("dkv_certified_q0", "dkv_gate_off_q0", "dkv_gate_always_q0"):
+        for lbl in ("dkv_certified_q0", "dkv_rem_cert_q0", "dkv_gate_off_q0", "dkv_gate_always_q0"):
             fin = _finalize_dkv_dict(lbl, dkv_sweep_acc[lbl][ai], dkv_sweep_rl2[lbl][ai])
             row["methods"][lbl] = {
                 "mean_rel_l2": fin["mean_rel_l2"],
@@ -2437,6 +2509,17 @@ def eval_part_b_model(dkv: ctypes.CDLL, model, tok, model_id: str) -> dict[str, 
             "iso_tau_max": round(float(np.max(iso_tau_arr)), 5),
             "frac_iso_tau_gt_tau_c": round(float(np.mean(iso_tau_arr > tau_c)), 5),
         },
+        "bucket_ub_aabb_vs_so2_median_ratio": round(ub_ratio_median, 6),
+        "bucket_ub_aabb_vs_so2_stats": {
+            "n_residual_bucket_checks": int(len(ratios_arr)),
+            "median_ratio": round(ub_ratio_median, 6),
+            "mean_ratio": round(float(np.mean(ratios_arr)), 6),
+            "p10_ratio": round(float(np.percentile(ratios_arr, 10)), 6),
+            "p90_ratio": round(float(np.percentile(ratios_arr, 90)), 6),
+            "min_ratio": round(float(np.min(ratios_arr)), 6),
+            "max_ratio": round(float(np.max(ratios_arr)), 6),
+            "frac_strictly_tighter_1e6": round(float(np.mean(ratios_arr < (1.0 - 1e-6))), 6),
+        },
         "results": main_table,
         "rem_stress_sweep": rem_sweep,
     }
@@ -2498,13 +2581,37 @@ def main() -> None:
         r["false_cert_vs_ub"]
         for m in part_b_models
         for r in m["results"]
-        if r["method"].startswith("dkv_certified")
+        if r["method"].startswith("dkv_certified") or r["method"].startswith("dkv_rem_cert")
     )
     false_cert_sweep = sum(
-        sw["methods"]["dkv_certified_q0"]["false_cert_vs_ub"]
+        sw["methods"][lbl]["false_cert_vs_ub"]
+        for m in part_b_models
+        for sw in m["rem_stress_sweep"]
+        for lbl in ("dkv_certified_q0", "dkv_rem_cert_q0")
+    )
+    rem_cert_false_cert = sum(
+        r["false_cert_vs_ub"]
+        for m in part_b_models
+        for r in m["results"]
+        if r["method"].startswith("dkv_rem_cert")
+    )
+    rem_cert_false_cert_sweep = sum(
+        sw["methods"]["dkv_rem_cert_q0"]["false_cert_vs_ub"]
         for m in part_b_models
         for sw in m["rem_stress_sweep"]
     )
+    ratio_by_model = {
+        m["model_id"]: m["bucket_ub_aabb_vs_so2_median_ratio"]
+        for m in part_b_models
+    }
+    # Check honestly whether dkv_gate_off still achieves lowest mean_rel_l2 on each model (q0)
+    gate_off_leads_mean_rel_l2_q0 = {}
+    for m in part_b_models:
+        by_m = {r["method"]: r for r in m["results"]}
+        gate_off_leads_mean_rel_l2_q0[m["model_id"]] = bool(
+            by_m["dkv_gate_off_q0"]["mean_rel_l2"] <= by_m["dkv_rem_cert_q0"]["mean_rel_l2"]
+            and by_m["dkv_gate_off_q0"]["mean_rel_l2"] <= by_m["dkv_certified_q0"]["mean_rel_l2"]
+        )
     mp_bug_over_total = sum(
         r["rem_over_true_lse"] for m in part_b_models for r in m["results"] if r["method"] == "mp_fe_2m_buggy"
     )
@@ -2577,6 +2684,10 @@ def main() -> None:
             "dyadic_bucket_ub_violations_total": bkt_viol,
             "dyadic_false_cert_vs_ub_main": false_cert,
             "dyadic_false_cert_vs_ub_rem_sweep": false_cert_sweep,
+            "dyadic_rem_cert_false_cert_vs_ub_main": rem_cert_false_cert,
+            "dyadic_rem_cert_false_cert_vs_ub_rem_sweep": rem_cert_false_cert_sweep,
+            "bucket_ub_aabb_vs_so2_median_ratio_by_model": ratio_by_model,
+            "dkv_gate_off_leads_mean_rel_l2_q0_by_model": gate_off_leads_mean_rel_l2_q0,
             "mp_fe_2m_buggy_rem_over_true_lse_main": mp_bug_over_total,
             "mp_fe_2m_fixed_rem_over_true_lse_main": mp_fix_over_total,
             "caveats": [
@@ -2584,6 +2695,7 @@ def main() -> None:
                 "Zero-reprefill cartridge compose omits cross-document attention from B back to A (and conv boundary coupling on LFM2), creating an irreducible floor between gauge_shift_primal and fresh_prefill_oracle.",
                 "pre_mu_shifted_* stores cartridge-local FP32 (mu_K_pre, mu_V) metadata (zero leakage), adding small per-cartridge overhead amortized over document length.",
                 "xeno_dyadic_kv.h uses compacted positions p_tilde_t (shifting cold-to-query and sink-to-query RoPE distances) and GQA max-pool selection; this introduces retrieval approximation error distinct from bound soundness.",
+                "XENO_DKV_GATE_REM_CERTIFIED (mode 3) caps cumulant variance delta_cand <= log(m) in addition to mean_logit + delta_cand <= UB_b, curbing tail max_rel_l2 and MGF overshoots relative to XENO_DKV_GATE_CERTIFIED (mode 2); however, dkv_gate_off can still lead on attention output mean_rel_l2 because v_bar omits K-V covariance inside the residual bucket.",
                 "Clean-room multipole baselines use sink=0 while xeno_dyadic_kv.h uses S=4 pinned sinks; both discrete_retention_ratio and total_entries_ratio are reported explicitly.",
             ],
         },
@@ -2622,7 +2734,7 @@ def main() -> None:
         print(
             f"\n[PART B] {m['model_id']} | pre_evict c_vs_fp64={pg['max_abs_err_vs_fp64_sdpa']:.3e} "
             f"c_vs_fp32={pg['max_abs_err_vs_fp32_sdpa']:.3e} fp32_vs_fp64={pg['fp32_sdpa_vs_fp64_sdpa_max_abs_err']:.3e} "
-            f"(pass={pg['passed']})"
+            f"(pass={pg['passed']}) | ub_aabb_so2_med={m['bucket_ub_aabb_vs_so2_median_ratio']:.6f}"
         )
         for r in m["results"]:
             cert_s = f"cert={r.get('certified_frac')}" if "certified_frac" in r else "rem_over=" + str(r.get("rem_over_true_lse"))

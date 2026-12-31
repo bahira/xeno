@@ -827,3 +827,551 @@ def test_xgv1_hostile_rejections() -> None:
         kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0, n_kv=1, head_dim=kv_gauge.XGV1_MAX_DIM + 1)], flags=0)
     with pytest.raises(ValueError):
         kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0x80000000, n_kv=1, head_dim=4)], flags=0)
+
+
+# ----------------------------------------------------------------------------
+# XGC1 tamper-proof KV cartridge & composition tests
+# ----------------------------------------------------------------------------
+
+def _make_xgc1_fixture(
+    codec: kv_gauge.KvCodecId,
+    *,
+    center_mu: bool = True,
+    rot_block: int = 0,
+    rot_seed: int = 0x58454E4F12345678,
+    has_bos: bool = True,
+    n_layers: int = 2,
+    layer_ids: tuple[int, ...] = (0, 3),
+    n_kv: int = 2,
+    n_tokens: int = 8,
+    head_dim: int = 128,
+    rot_dim: int = 64,
+    rope_dim_full: int = 64,
+    rope_base: float = 1000000.0,
+    model_id: str = "qwen2.5-7b",
+    swa_window: int = 16,
+    seed: int = 9001,
+) -> tuple[kv_gauge.CartridgeMeta, list[kv_gauge.CartridgeLayer]]:
+    rng = np.random.default_rng(seed)
+    meta = kv_gauge.CartridgeMeta(
+        model_id=model_id,
+        n_layers=n_layers,
+        n_kv=n_kv,
+        head_dim=head_dim,
+        rot_dim=rot_dim,
+        rope_dim_full=rope_dim_full,
+        rope_base=rope_base,
+        rot_block=rot_block,
+        rot_seed=rot_seed,
+        codec=codec,
+        has_bos=has_bos,
+        n_tokens=n_tokens,
+        layer_ids=layer_ids,
+        center_mu=center_mu,
+        swa_window=swa_window,
+    )
+    layers = []
+    for i, lid in enumerate(layer_ids):
+        # Add DC channel bias to exercise center_mu meaningfully.
+        bias_k = rng.standard_normal((n_kv, 1, head_dim)).astype(np.float32) * np.float32(5.0)
+        bias_v = rng.standard_normal((n_kv, 1, head_dim)).astype(np.float32) * np.float32(-3.0)
+        k_pre = bias_k + rng.standard_normal((n_kv, n_tokens, head_dim)).astype(np.float32) * np.float32(0.75 + 0.1 * i)
+        v = bias_v + rng.standard_normal((n_kv, n_tokens, head_dim)).astype(np.float32) * np.float32(0.5 + 0.1 * i)
+        layers.append(kv_gauge.CartridgeLayer(layer_id=lid, k_pre=k_pre, v=v))
+    return meta, layers
+
+
+@pytest.mark.parametrize(
+    "codec",
+    [
+        kv_gauge.KvCodecId.FP16,
+        kv_gauge.KvCodecId.Q4_SPEAR,
+        kv_gauge.KvCodecId.Q3_GAUSS,
+        kv_gauge.KvCodecId.Q2_SPEAR,
+        kv_gauge.KvCodecId.Q2_SPEAR_LSQ,
+    ],
+)
+@pytest.mark.parametrize("center_mu", [True, False])
+@pytest.mark.parametrize("rot_block", [0, 64])
+def test_xgc1_roundtrip_all_codecs_and_compact_sizes(
+    codec: kv_gauge.KvCodecId,
+    center_mu: bool,
+    rot_block: int,
+) -> None:
+    meta, layers = _make_xgc1_fixture(codec, center_mu=center_mu, rot_block=rot_block)
+    blob = kv_gauge.pack_cartridge(meta, layers)
+    magic, version, flags, meta_len, pay_len, _, _ = struct.unpack_from("<IIIIII32s", blob, 0)
+    assert magic == kv_gauge.XGC1_MAGIC == 0x31434758
+    assert version == kv_gauge.XGC1_VERSION == 1
+    assert kv_gauge.XGC1_HDR_SIZE == 56
+    assert flags == ((kv_gauge.XGC1_FLAG_CENTER_MU if center_mu else 0) | kv_gauge.XGC1_FLAG_HAS_BOS)
+    assert len(blob) == kv_gauge.XGC1_HDR_SIZE + meta_len + pay_len
+
+    n_elems = meta.n_kv * meta.n_tokens * meta.head_dim
+    n_blk = n_elems // kv_gauge.Q3_GROUP
+    mu_bytes = (meta.n_kv * meta.head_dim * 4) if center_mu else 0
+    expected_ten_bytes = {
+        kv_gauge.KvCodecId.FP16: n_elems * 2,
+        kv_gauge.KvCodecId.Q4_SPEAR: n_blk * 34,
+        kv_gauge.KvCodecId.Q3_GAUSS: n_blk * 26,
+        kv_gauge.KvCodecId.Q2_SPEAR: n_blk * 18,
+        kv_gauge.KvCodecId.Q2_SPEAR_LSQ: n_blk * 18,
+    }[codec]
+    expected_pay_len = meta.n_layers * (2 * mu_bytes + 2 * expected_ten_bytes)
+    assert pay_len == expected_pay_len
+
+    raw_fp32_bytes = meta.n_layers * 2 * n_elems * 4
+    if codec in (
+        kv_gauge.KvCodecId.Q4_SPEAR,
+        kv_gauge.KvCodecId.Q3_GAUSS,
+        kv_gauge.KvCodecId.Q2_SPEAR,
+        kv_gauge.KvCodecId.Q2_SPEAR_LSQ,
+    ):
+        assert pay_len < raw_fp32_bytes
+        assert len(blob) < raw_fp32_bytes
+
+    out_meta, out_layers = kv_gauge.unpack_cartridge(blob)
+    assert out_meta == meta
+    assert len(out_layers) == len(layers)
+
+    n_rows = meta.n_kv * meta.n_tokens
+    apply_rot = codec != kv_gauge.KvCodecId.FP16 and rot_block > 0
+
+    for src, dst in zip(layers, out_layers):
+        assert dst.layer_id == src.layer_id
+        if center_mu:
+            ref_mu_k = np.mean(src.k_pre.astype(np.float64), axis=1).astype(np.float32)
+            ref_mu_v = np.mean(src.v.astype(np.float64), axis=1).astype(np.float32)
+            assert dst.mu_k_pre is not None and dst.mu_v is not None
+            assert dst.mu_k_pre.tobytes() == ref_mu_k.tobytes()
+            assert dst.mu_v.tobytes() == ref_mu_v.tobytes()
+            k_work = src.k_pre - ref_mu_k[:, None, :]
+            v_work = src.v - ref_mu_v[:, None, :]
+        else:
+            ref_mu_k = None
+            ref_mu_v = None
+            assert dst.mu_k_pre is None and dst.mu_v is None
+            k_work = src.k_pre
+            v_work = src.v
+
+        def _ref_roundtrip(t: np.ndarray) -> np.ndarray:
+            mat = t.reshape(n_rows, meta.head_dim)
+            if apply_rot:
+                mat = kv_gauge.block_rot_fwd(mat, meta.rot_block, meta.rot_seed)
+            if codec == kv_gauge.KvCodecId.FP16:
+                mat = kv_gauge.f16_bits_to_f32(kv_gauge.f32_to_f16_bits(mat))
+            elif codec == kv_gauge.KvCodecId.Q4_SPEAR:
+                mat = kv_gauge.q4_spear_quant_dequant(mat)
+            elif codec == kv_gauge.KvCodecId.Q3_GAUSS:
+                mat = kv_gauge.q3_gauss_unpack(kv_gauge.q3_gauss_pack(mat), shape=mat.shape)
+            elif codec == kv_gauge.KvCodecId.Q2_SPEAR:
+                mat = kv_gauge.q2_spear_quant_dequant(mat, lsq=False)
+            elif codec == kv_gauge.KvCodecId.Q2_SPEAR_LSQ:
+                mat = kv_gauge.q2_spear_quant_dequant(mat, lsq=True)
+            if apply_rot:
+                mat = kv_gauge.block_rot_inv(mat, meta.rot_block, meta.rot_seed)
+            return mat.reshape(src.k_pre.shape)
+
+        ref_k = _ref_roundtrip(k_work)
+        ref_v = _ref_roundtrip(v_work)
+        if center_mu:
+            assert ref_mu_k is not None and ref_mu_v is not None
+            ref_k = (ref_k + ref_mu_k[:, None, :]).astype(np.float32)
+            ref_v = (ref_v + ref_mu_v[:, None, :]).astype(np.float32)
+
+        assert dst.k_pre.tobytes() == ref_k.tobytes()
+        assert dst.v.tobytes() == ref_v.tobytes()
+
+
+def test_xgc1_fp16_rot_block_does_not_apply_h64() -> None:
+    meta = kv_gauge.CartridgeMeta(
+        model_id="fp16-no-h64",
+        n_layers=1,
+        n_kv=1,
+        head_dim=64,
+        rot_dim=64,
+        rope_dim_full=64,
+        rope_base=10000.0,
+        rot_block=64,
+        rot_seed=0xDEADBEEF,
+        codec=kv_gauge.KvCodecId.FP16,
+        has_bos=False,
+        n_tokens=2,
+        layer_ids=(0,),
+        center_mu=False,
+    )
+    # Non-dyadic impulse + small value: H64 smears energy into all 64 lanes and adds FP16 rounding error.
+    k = np.zeros((1, 2, 64), dtype=np.float32)
+    v = np.zeros((1, 2, 64), dtype=np.float32)
+    k[0, 0, 0] = np.float32(1.0)
+    k[0, 0, 1] = np.float32(0.3)
+    k[0, 1, 7] = np.float32(-0.123)
+    v[0, 0, 3] = np.float32(2.5)
+    v[0, 1, 63] = np.float32(0.03125)
+
+    blob = kv_gauge.pack_cartridge(meta, [kv_gauge.CartridgeLayer(layer_id=0, k_pre=k, v=v)])
+    _, out_layers = kv_gauge.unpack_cartridge(blob)
+    ref_k = kv_gauge.f16_bits_to_f32(kv_gauge.f32_to_f16_bits(k))
+    ref_v = kv_gauge.f16_bits_to_f32(kv_gauge.f32_to_f16_bits(v))
+    assert out_layers[0].k_pre.tobytes() == ref_k.tobytes()
+    assert out_layers[0].v.tobytes() == ref_v.tobytes()
+
+    # Confirm explicit H64+F16 differs (proving we genuinely skipped H64).
+    h64_k = kv_gauge.block_rot_inv(
+        kv_gauge.f16_bits_to_f32(kv_gauge.f32_to_f16_bits(kv_gauge.block_rot_fwd(k.reshape(2, 64), 64, 0xDEADBEEF))),
+        64,
+        0xDEADBEEF,
+    ).reshape(1, 2, 64)
+    assert out_layers[0].k_pre.tobytes() != h64_k.tobytes()
+    assert not np.array_equal(out_layers[0].k_pre, h64_k)
+
+
+def test_xgc1_validation_and_caller_mu() -> None:
+    # Caller-provided mu round-trip
+    meta, layers = _make_xgc1_fixture(kv_gauge.KvCodecId.FP16, center_mu=True, head_dim=48, rot_dim=32, rope_dim_full=32, rot_block=64)
+    custom_mu_k = np.full((meta.n_kv, meta.head_dim), 1.5, dtype=np.float32)
+    custom_mu_v = np.full((meta.n_kv, meta.head_dim), -2.25, dtype=np.float32)
+    layers_custom = [
+        kv_gauge.CartridgeLayer(layer_id=l.layer_id, k_pre=l.k_pre, v=l.v, mu_k_pre=custom_mu_k, mu_v=custom_mu_v)
+        for l in layers
+    ]
+    _, out_layers = kv_gauge.unpack_cartridge(kv_gauge.pack_cartridge(meta, layers_custom))
+    assert out_layers[0].mu_k_pre is not None and out_layers[0].mu_k_pre.tobytes() == custom_mu_k.tobytes()
+    assert out_layers[0].mu_v is not None and out_layers[0].mu_v.tobytes() == custom_mu_v.tobytes()
+
+    # Q3_GAUSS / Q4_SPEAR / Q2_SPEAR require head_dim % 64 == 0
+    for qcodec in (
+        kv_gauge.KvCodecId.Q3_GAUSS,
+        kv_gauge.KvCodecId.Q4_SPEAR,
+        kv_gauge.KvCodecId.Q2_SPEAR,
+        kv_gauge.KvCodecId.Q2_SPEAR_LSQ,
+    ):
+        bad_meta, bad_layers = _make_xgc1_fixture(qcodec, head_dim=96, rot_dim=64, rope_dim_full=64)
+        with pytest.raises(ValueError):
+            kv_gauge.pack_cartridge(bad_meta, bad_layers)
+
+    # Disallowed codec (Q2_H8) and malformed metadata / layer mismatches
+    base_meta, base_layers = _make_xgc1_fixture(kv_gauge.KvCodecId.Q3_GAUSS)
+    from dataclasses import replace
+
+    for bad_meta in (
+        replace(base_meta, codec=kv_gauge.KvCodecId.Q2_H8),
+        replace(base_meta, model_id=""),
+        replace(base_meta, n_layers=0),
+        replace(base_meta, n_kv=0),
+        replace(base_meta, head_dim=0),
+        replace(base_meta, n_tokens=0),
+        replace(base_meta, rot_dim=63),
+        replace(base_meta, rot_dim=192),
+        replace(base_meta, rope_dim_full=32),
+        replace(base_meta, rope_base=0.0),
+        replace(base_meta, rope_base=float("nan")),
+        replace(base_meta, rope_base=float("inf")),
+        replace(base_meta, rot_block=48),
+        replace(base_meta, rot_seed=-1),
+        replace(base_meta, rot_seed=1 << 64),
+        replace(base_meta, swa_window=-1),
+        replace(base_meta, layer_ids=(0, 0)),
+        replace(base_meta, layer_ids=(3, 0)),
+    ):
+        with pytest.raises(ValueError):
+            kv_gauge.pack_cartridge(bad_meta, base_layers)
+
+    # Non-finite input tensors rejected
+    nan_k = base_layers[0].k_pre.copy()
+    nan_k[0, 0, 0] = np.nan
+    with pytest.raises(ValueError):
+        kv_gauge.pack_cartridge(
+            base_meta,
+            [kv_gauge.CartridgeLayer(layer_id=0, k_pre=nan_k, v=base_layers[0].v), base_layers[1]],
+        )
+
+
+def test_xgc1_tamper_traps() -> None:
+    import hashlib
+
+    meta, layers = _make_xgc1_fixture(
+        kv_gauge.KvCodecId.Q3_GAUSS,
+        center_mu=True,
+        has_bos=True,
+        model_id="qwen2.5-7b",
+        rot_seed=0x123456789ABCDEF0,
+        rope_base=1000000.0,
+    )
+    valid = kv_gauge.pack_cartridge(meta, layers)
+    _, _, _, meta_len, pay_len, _, _ = struct.unpack_from("<IIIIII32s", valid, 0)
+    meta_start = kv_gauge.XGC1_HDR_SIZE
+    meta_end = meta_start + meta_len
+    meta_raw = valid[meta_start:meta_end]
+
+    def _recompute_both(buf: bytearray) -> bytes:
+        _, _, _, mlen, plen = struct.unpack_from("<IIIII", buf, 0)
+        signed = bytes(buf[:20]) + bytes(buf[kv_gauge.XGC1_HDR_SIZE : kv_gauge.XGC1_HDR_SIZE + mlen + plen])
+        struct.pack_into("<I", buf, 20, kv_gauge.crc32c(signed))
+        buf[24:56] = hashlib.sha256(signed).digest()
+        return bytes(buf)
+
+    # 1. 1-bit flip in header prefix, CRC field, and SHA-256 field
+    for off in (0, 4, 8, 12, 16, 20, 24, 55):
+        b = bytearray(valid)
+        b[off] ^= 0x01
+        with pytest.raises(ValueError):
+            kv_gauge.unpack_cartridge(b)
+
+    # 2. 1-bit flip inside JSON metadata fields (model_id, rot_seed, rope_base)
+    for token in (b'"qwen2.5-7b"', b'"rot_seed":', b'"rope_base":'):
+        idx = meta_raw.index(token)
+        # Flip the last character of the value / field area
+        flip_off = meta_start + idx + len(token) - (2 if token.endswith(b'"') else 0)
+        b = bytearray(valid)
+        b[flip_off] ^= 0x01
+        with pytest.raises(ValueError):
+            kv_gauge.unpack_cartridge(b)
+
+    # 3. 1-bit flip inside payload (mu region and quantized tensor region)
+    for off in (meta_end, meta_end + 10, len(valid) - 1):
+        b = bytearray(valid)
+        b[off] ^= 0x01
+        with pytest.raises(ValueError):
+            kv_gauge.unpack_cartridge(b)
+
+    # 4. Truncation & trailing bytes
+    for bad in (b"", valid[:55], valid[:-1], valid + b"\x00"):
+        with pytest.raises(ValueError):
+            kv_gauge.unpack_cartridge(bad)
+
+    # 5. Forged valid CRC-32C with stale SHA-256
+    b = bytearray(valid)
+    b[-1] ^= 0x01
+    signed = bytes(b[:20]) + bytes(b[meta_start:])
+    struct.pack_into("<I", b, 20, kv_gauge.crc32c(signed))
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(b)
+
+    # 6. Forged valid SHA-256 with stale CRC-32C
+    b = bytearray(valid)
+    b[-1] ^= 0x01
+    signed = bytes(b[:20]) + bytes(b[meta_start:])
+    b[24:56] = hashlib.sha256(signed).digest()
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(b)
+
+    # 7. Valid CRC + SHA-256 but unknown flag bit
+    b = bytearray(valid)
+    struct.pack_into("<I", b, 8, kv_gauge.XGC1_KNOWN_FLAGS | 0x04)
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(_recompute_both(b))
+
+    # 8. Valid CRC + SHA-256 but header flag disagrees with JSON metadata
+    b = bytearray(valid)
+    struct.pack_into("<I", b, 8, kv_gauge.XGC1_FLAG_CENTER_MU)  # clears HAS_BOS
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(_recompute_both(b))
+
+    # 9. Valid CRC + SHA-256 but extra JSON metadata key
+    import json
+    extra_obj = json.loads(meta_raw.decode("utf-8"))
+    extra_obj["extra"] = 1
+    extra_meta = json.dumps(extra_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    b = bytearray(struct.pack("<IIIIII32s", kv_gauge.XGC1_MAGIC, kv_gauge.XGC1_VERSION, kv_gauge.XGC1_KNOWN_FLAGS, len(extra_meta), pay_len, 0, b"\x00" * 32) + extra_meta + valid[meta_end:])
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(_recompute_both(b))
+
+    # 10. Valid CRC + SHA-256 but NaN injected in mu_k_pre
+    b = bytearray(valid)
+    struct.pack_into("<f", b, meta_end, float("nan"))
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(_recompute_both(b))
+
+    # 11. Valid CRC + SHA-256 but Inf injected in FP16 payload
+    fp16_meta, fp16_layers = _make_xgc1_fixture(kv_gauge.KvCodecId.FP16, center_mu=False)
+    fp16_valid = kv_gauge.pack_cartridge(fp16_meta, fp16_layers)
+    _, _, _, f_mlen, _, _, _ = struct.unpack_from("<IIIIII32s", fp16_valid, 0)
+    b = bytearray(fp16_valid)
+    struct.pack_into("<H", b, kv_gauge.XGC1_HDR_SIZE + f_mlen, 0x7C00)
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(_recompute_both(b))
+
+
+@pytest.mark.parametrize(
+    "head_dim,rot_dim,rope_dim_full,n_a,n_b,has_bos_b,skip_arg",
+    [
+        (64, 64, 64, 5, 6, False, None),
+        (128, 128, 128, 4, 7, True, None),     # auto skip_b_prefix=1
+        (64, 32, 64, 6, 5, True, None),       # partial RoPE
+        (64, 32, 128, 2, 6, True, 3),         # proportional RoPE + negative delta_b = -1
+        (64, 0, 0, 3, 4, True, None),         # rot_dim == 0
+    ],
+)
+def test_xgc1_compose_cartridges_rope_equivalence(
+    head_dim: int,
+    rot_dim: int,
+    rope_dim_full: int,
+    n_a: int,
+    n_b: int,
+    has_bos_b: bool,
+    skip_arg: int | None,
+) -> None:
+    rope_base = 1000000.0
+    meta_a, layers_a = _make_xgc1_fixture(
+        kv_gauge.KvCodecId.FP16,
+        center_mu=False,
+        has_bos=True,
+        n_tokens=n_a,
+        head_dim=head_dim,
+        rot_dim=rot_dim,
+        rope_dim_full=rope_dim_full,
+        rope_base=rope_base,
+        seed=111,
+    )
+    meta_b, layers_b = _make_xgc1_fixture(
+        kv_gauge.KvCodecId.FP16,
+        center_mu=False,
+        has_bos=has_bos_b,
+        n_tokens=n_b,
+        head_dim=head_dim,
+        rot_dim=rot_dim,
+        rope_dim_full=rope_dim_full,
+        rope_base=rope_base,
+        seed=222,
+    )
+    bytes_a = kv_gauge.pack_cartridge(meta_a, layers_a)
+    bytes_b = kv_gauge.pack_cartridge(meta_b, layers_b)
+    _, unp_a = kv_gauge.unpack_cartridge(bytes_a)
+    _, unp_b = kv_gauge.unpack_cartridge(bytes_b)
+
+    res = kv_gauge.compose_cartridges(bytes_a, bytes_b, skip_b_prefix=skip_arg)
+    exp_skip = (1 if has_bos_b else 0) if skip_arg is None else skip_arg
+    assert res.skip_b_prefix == exp_skip
+    assert res.delta_b == n_a - exp_skip
+    assert res.swa_state is None
+    assert res.meta.n_tokens == n_a + (n_b - exp_skip)
+    assert len(res.layers) == len(layers_a)
+
+    def _ref_rope_at(x_pre: np.ndarray, pos: int) -> np.ndarray:
+        if rot_dim == 0:
+            return x_pre.astype(np.float32, copy=True)
+        half = rot_dim // 2
+        denom = rope_dim_full
+        j = np.arange(half, dtype=np.float64)
+        theta = np.float64(pos) * np.power(np.float64(rope_base), j * (-2.0 / float(denom)))
+        c = np.concatenate([np.cos(theta).astype(np.float32)] * 2)
+        s = np.concatenate([np.sin(theta).astype(np.float32)] * 2)
+        return kv_gauge.rope_apply(x_pre, c, s, rot_dim)
+
+    for (lid, k_cat, v_cat), la, lb in zip(res.layers, unp_a, unp_b):
+        assert lid == la.layer_id
+        assert k_cat.shape == (meta_a.n_kv, n_a + (n_b - exp_skip), head_dim)
+        assert v_cat.shape == k_cat.shape
+
+        ref_k = np.empty_like(k_cat)
+        for t in range(n_a):
+            ref_k[:, t, :] = _ref_rope_at(la.k_pre[:, t, :], t)
+        for i in range(n_b - exp_skip):
+            ref_k[:, n_a + i, :] = _ref_rope_at(lb.k_pre[:, exp_skip + i, :], n_a + i)
+        ref_v = np.concatenate([la.v, lb.v[:, exp_skip:, :]], axis=1)
+
+        assert float(np.max(np.abs(k_cat - ref_k))) < 1e-4
+        assert v_cat.tobytes() == ref_v.tobytes()
+
+
+def test_xgc1_compose_swa_policy_and_rejections() -> None:
+    from dataclasses import replace
+
+    meta_a, layers_a = _make_xgc1_fixture(kv_gauge.KvCodecId.Q3_GAUSS, n_tokens=4, has_bos=True, seed=301)
+    meta_b, layers_b = _make_xgc1_fixture(kv_gauge.KvCodecId.Q3_GAUSS, n_tokens=5, has_bos=True, seed=302)
+    sentinel_swa = {"ring_pos": 4}
+
+    # Tuple inputs + swa_policy="clear" MUST drop swa_b even when provided
+    res_clear = kv_gauge.compose_cartridges(
+        (meta_a, layers_a),
+        (meta_b, layers_b),
+        swa_policy="clear",
+        swa_b=sentinel_swa,
+    )
+    assert res_clear.swa_state is None
+
+    # swa_policy="keep_b_tail" returns swa_b and rejects None
+    res_keep = kv_gauge.compose_cartridges(
+        (meta_a, layers_a),
+        (meta_b, layers_b),
+        swa_policy="keep_b_tail",
+        swa_b=sentinel_swa,
+    )
+    assert res_keep.swa_state is sentinel_swa
+    with pytest.raises(ValueError):
+        kv_gauge.compose_cartridges((meta_a, layers_a), (meta_b, layers_b), swa_policy="keep_b_tail", swa_b=None)
+    with pytest.raises(ValueError):
+        kv_gauge.compose_cartridges((meta_a, layers_a), (meta_b, layers_b), swa_policy="merge")
+
+    # Invalid skip_b_prefix
+    for bad_skip in (-1, meta_b.n_tokens, meta_b.n_tokens + 2):
+        with pytest.raises(ValueError):
+            kv_gauge.compose_cartridges((meta_a, layers_a), (meta_b, layers_b), skip_b_prefix=bad_skip)
+
+    # Cross-model and incompatible metadata rejections
+    mismatches = [
+        (replace(meta_b, model_id="other-model"), layers_b),
+        (replace(meta_b, rope_base=10000.0), layers_b),
+        (replace(meta_b, layer_ids=(0, 4)), [layers_b[0], kv_gauge.CartridgeLayer(layer_id=4, k_pre=layers_b[1].k_pre, v=layers_b[1].v)]),
+        (replace(meta_b, rot_dim=32), layers_b),
+        (replace(meta_b, rope_dim_full=128), layers_b),
+    ]
+    for bad_meta_b, bad_layers_b in mismatches:
+        with pytest.raises(ValueError):
+            kv_gauge.compose_cartridges((meta_a, layers_a), (bad_meta_b, bad_layers_b))
+
+    # Mismatched n_kv / head_dim
+    m_nkv, l_nkv = _make_xgc1_fixture(kv_gauge.KvCodecId.Q3_GAUSS, n_kv=4, n_tokens=5, seed=303)
+    with pytest.raises(ValueError):
+        kv_gauge.compose_cartridges((meta_a, layers_a), (m_nkv, l_nkv))
+    m_hd, l_hd = _make_xgc1_fixture(kv_gauge.KvCodecId.Q3_GAUSS, head_dim=64, rot_dim=64, rope_dim_full=64, n_tokens=5, seed=304)
+    with pytest.raises(ValueError):
+        kv_gauge.compose_cartridges((meta_a, layers_a), (m_hd, l_hd))
+
+    # Tampered raw bytes rejected by compose_cartridges
+    bytes_a = kv_gauge.pack_cartridge(meta_a, layers_a)
+    bytes_b = bytearray(kv_gauge.pack_cartridge(meta_b, layers_b))
+    bytes_b[-1] ^= 0x01
+    with pytest.raises(ValueError):
+        kv_gauge.compose_cartridges(bytes_a, bytes(bytes_b))
+
+
+def test_xgc1_lazy_exports_torch_free() -> None:
+    expected = (
+        "XGC1_FLAG_CENTER_MU",
+        "XGC1_FLAG_HAS_BOS",
+        "XGC1_HDR_SIZE",
+        "XGC1_KNOWN_FLAGS",
+        "XGC1_MAGIC",
+        "XGC1_VERSION",
+        "CartridgeLayer",
+        "CartridgeMeta",
+        "ComposedCartridge",
+        "compose_cartridges",
+        "pack_cartridge",
+        "unpack_cartridge",
+    )
+    td = tempfile.mkdtemp(prefix="xeno_xgc1_poison_")
+    try:
+        (Path(td) / "torch.py").write_text(
+            'raise RuntimeError("torch must not be imported")\n', encoding="utf-8"
+        )
+        code = (
+            "import sys; "
+            f"sys.path[:0] = [{td!r}, {str(XENO_PY_DIR)!r}]; "
+            "import xeno_py; "
+            "assert xeno_py.__version__ == '0.4.1'; "
+            f"assert all(s in xeno_py.__all__ and s in dir(xeno_py) for s in {expected!r}); "
+            "assert 'xeno_py.kv_gauge' not in sys.modules; "
+            "assert 'torch' not in sys.modules; "
+            "assert xeno_py.XGC1_MAGIC == 0x31434758; "
+            "assert callable(xeno_py.pack_cartridge); "
+            "assert callable(xeno_py.unpack_cartridge); "
+            "assert callable(xeno_py.compose_cartridges); "
+            "assert 'torch' not in sys.modules"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    finally:
+        shutil.rmtree(td, ignore_errors=True)

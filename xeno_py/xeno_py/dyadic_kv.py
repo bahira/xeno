@@ -6,7 +6,8 @@ Pure stdlib + optional numpy (zero PyTorch at import). Matches core/xeno_dyadic_
 - Partition H_t, C_t, GQA max-pool block selection B_t, compacted pos map p_tilde_t
 - Online binary-carry dyadic merge forest M_t + inclusion-exclusion M_t (-) U_t
 - Certified Upgrade 1: Pre-RoPE Pi_B-split sound block upper bound UB_block(q_t, b)
-- Certified Upgrade 2: Certified cumulant gate g_b via SO(2)-invariant r_pair_max
+- Certified Upgrade 2: Tightened AABB-arc / SO(2)-invariant UB_b & certified /
+  REM-certified cumulant gates g_b (GateMode.CERTIFIED=2, GateMode.REM_CERTIFIED=3)
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ class GateMode(IntEnum):
     OFF = 0
     ALWAYS = 1
     CERTIFIED = 2
+    REM_CERTIFIED = 3
 
 
 def _to_float_list(x: Sequence[float]) -> Vector:
@@ -219,6 +221,8 @@ class DyadicBucket:
     sum_p: float
     sum_k2: Vector
     r_pair_max: Vector
+    k0_min: Vector = field(default_factory=list)
+    k0_max: Vector = field(default_factory=list)
 
     def merge_same_level(self, other: "DyadicBucket") -> "DyadicBucket":
         if self.level != other.level or self.end != other.start:
@@ -233,6 +237,8 @@ class DyadicBucket:
             sum_p=self.sum_p + other.sum_p,
             sum_k2=vec_add(self.sum_k2, other.sum_k2),
             r_pair_max=[max(a, b) for a, b in zip(self.r_pair_max, other.r_pair_max)],
+            k0_min=[min(a, b) for a, b in zip(self.k0_min, other.k0_min)] if (self.k0_min and other.k0_min) else [],
+            k0_max=[max(a, b) for a, b in zip(self.k0_max, other.k0_max)] if (self.k0_max and other.k0_max) else [],
         )
 
 
@@ -325,7 +331,7 @@ class DyadicKVCache:
             raise ValueError(f"d must be positive even, got {cfg.d}")
         if cfg.S < 0 or cfg.k < 0 or cfg.B <= 0 or cfg.W_B <= 0:
             raise ValueError(f"Invalid config: {cfg}")
-        if cfg.gate_mode not in (GateMode.OFF, GateMode.ALWAYS, GateMode.CERTIFIED):
+        if cfg.gate_mode not in (GateMode.OFF, GateMode.ALWAYS, GateMode.CERTIFIED, GateMode.REM_CERTIFIED):
             raise ValueError(f"Invalid gate_mode: {cfg.gate_mode}")
         if not (1 <= cfg.quant_bits_kv <= 16) or not (1 <= cfg.quant_bits_desc <= 16):
             raise ValueError("quant_bits must be in [1, 16]")
@@ -385,15 +391,44 @@ class DyadicKVCache:
         return ub + abs(ub) * 1e-12 + 1e-12
 
     def bucket_upper_bound(self, bucket: DyadicBucket, q0_t: Sequence[float], t: int) -> float:
-        """Certified Upgrade 2: SO(2)-invariant UB_b >= max_{j in b} <q_t, k_j> / sqrt(d)."""
+        """Certified Upgrade 2: Tightened AABB-arc intersected with SO(2)-invariant UB_b."""
         inv_sqrt_d = 1.0 / math.sqrt(self.cfg.d)
+        j_mid = 0.5 * (bucket.start + bucket.end - 1)
+        half_span = 0.5 * (bucket.end - 1 - bucket.start)
+        has_aabb = bool(bucket.k0_min and bucket.k0_max)
+        half_pi = math.pi / 2.0
         s = 0.0
         for m, th in enumerate(self.theta):
             i = 2 * m
-            r_q = math.sqrt(q0_t[i] * q0_t[i] + q0_t[i + 1] * q0_t[i + 1])
+            q0r, q0i = q0_t[i], q0_t[i + 1]
+            r_q = math.sqrt(q0r * q0r + q0i * q0i)
             r_k = bucket.r_pair_max[m]
-            slack = (1e-11 + 1e-14 * (t * abs(th) + 1.0)) * r_q * (r_k + 1.0) + 1e-12
-            s += r_q * r_k + slack
+            pair_ub = r_q * r_k
+            th_abs = abs(th)
+            delta = half_span * th_abs
+            if has_aabb and r_q > 0.0 and delta < half_pi:
+                lo0, lo1 = bucket.k0_min[i], bucket.k0_min[i + 1]
+                hi0, hi1 = bucket.k0_max[i], bucket.k0_max[i + 1]
+                ang = (t - j_mid) * th
+                ca, sa = math.cos(ang), math.sin(ang)
+                qt0 = ca * q0r - sa * q0i
+                qt1 = sa * q0r + ca * q0i
+                if delta == 0.0:
+                    box_ub = (qt0 * hi0 if qt0 >= 0.0 else qt0 * lo0) + (
+                        qt1 * hi1 if qt1 >= 0.0 else qt1 * lo1
+                    )
+                else:
+                    box_ub = -math.inf
+                    for v0, v1 in ((lo0, lo1), (lo0, hi1), (hi0, lo1), (hi0, hi1)):
+                        a = qt0 * v0 + qt1 * v1
+                        b = qt1 * v0 - qt0 * v1
+                        cu = _max_sinusoid_arc(a, b, delta)
+                        if cu > box_ub:
+                            box_ub = cu
+                if box_ub < pair_ub:
+                    pair_ub = box_ub
+            slack = (1e-11 + 1e-14 * (t * th_abs + 1.0)) * r_q * (r_k + 1.0) + 1e-12
+            s += pair_ub + slack
         ub = s * inv_sqrt_d
         return ub + abs(ub) * 1e-12 + 1e-12
 
@@ -414,6 +449,8 @@ class DyadicKVCache:
             sum_p=float(j),
             sum_k2=vec_sq(k0),
             r_pair_max=r_pair,
+            k0_min=[_outward_down(x) for x in k0],
+            k0_max=[_outward_up(x) for x in k0],
         )
         self.forest.append(bucket)
         while len(self.forest) >= 2 and self.forest[-1].level == self.forest[-2].level:
@@ -623,6 +660,14 @@ class DyadicKVCache:
                     gate = 1
                 elif cfg.gate_mode == GateMode.CERTIFIED:
                     gate = 1 if (math.isfinite(delta_cand) and math.isfinite(mean_logit) and mean_logit + delta_cand <= ub_b) else 0
+                elif cfg.gate_mode == GateMode.REM_CERTIFIED:
+                    rem_cap = math.log(m_res) if m_res > 1 else 0.0
+                    gate = 1 if (
+                        math.isfinite(delta_cand)
+                        and math.isfinite(mean_logit)
+                        and delta_cand <= rem_cap
+                        and mean_logit + delta_cand <= ub_b
+                    ) else 0
                 else:
                     gate = 0
 
@@ -630,7 +675,7 @@ class DyadicKVCache:
                 base_logit = mean_logit + delta_b
                 if gate:
                     gates_active += 1
-                elif cfg.gate_mode == GateMode.CERTIFIED:
+                elif cfg.gate_mode in (GateMode.CERTIFIED, GateMode.REM_CERTIFIED):
                     gates_blocked += 1
                 if delta_b > max_delta_b:
                     max_delta_b = delta_b

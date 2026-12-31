@@ -108,8 +108,13 @@ Actions :
 Le noyau compagnon [`core/cuda/xeno_dsv41_csa2_q2h8_cuda.cu`](../core/cuda/xeno_dsv41_csa2_q2h8_cuda.cu) (`256 B/tok` : `112 B` codes H8 + `16 B` échelles/pad + `128 B` BF16 RoPE ; **`−56.16%`** vs `584 B/tok` FP8, **`−30.43%`** vs `368 B/tok` Q4-SPEAR) et son driver autonome [`core/cuda/bench_dsv41_csa2_q2h8_cuda.cu`](../core/cuda/bench_dsv41_csa2_q2h8_cuda.cu) restent honnêtement marqués `csa2_q2h8_cuda_sm75: unverified_no_gpu` et `csa2_q2h8_cuda_sm121: unverified_no_gpu` tant qu'aucun receipt GPU réel n'a été généré.
 
 ```bash
-make -C core/cuda ARCH=sm_121 libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q2h8_cuda
-./core/cuda/bench_dsv41_csa2_q2h8_cuda | tee docs/data/gb10_csa2_q2h8_receipt_2026_12_30.json
+bash recipes/dgx-spark/run_p4_csa2_q2h8.sh
+# Détail des étapes exécutées par le runner (ARCH=sm_121 GB10 ou ARCH=sm_75 T4) :
+make -C core/cuda ARCH=sm_121 ptxas-csa2-q2h8
+python3 recipes/fitq2-dgx-spark/eval_csa2_q2h8_receipt.py \
+  docs/data/gb10_csa2_q2h8_receipt_2026_12_30.json \
+  --ref-kv /tmp/csa2_kv_ref.json \
+  --ptxas-log /tmp/p4_ptxas.log
 ```
 
 **Critères GO / NO-GO stricts (comparaison directe avec `./core/cuda/bench_dsv41_csa2_kv_cuda`) :**
