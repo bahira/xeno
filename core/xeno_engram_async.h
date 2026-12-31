@@ -227,6 +227,7 @@ static inline void *xeno_ea_worker_main(void *arg) {
         int rc;
         int batch_done = 0;
 
+        memset(&item, 0, sizeof(item));
         pthread_mutex_lock(&pool->mu);
         while (pool->u_count == 0u && pool->p_count == 0u && !pool->stopping) {
             pthread_cond_wait(&pool->cv_work, &pool->mu);
@@ -235,7 +236,10 @@ static inline void *xeno_ea_worker_main(void *arg) {
             pthread_mutex_unlock(&pool->mu);
             break;
         }
-        (void)xeno_ea_pop_locked(pool, &item);
+        if (!xeno_ea_pop_locked(pool, &item)) {
+            pthread_mutex_unlock(&pool->mu);
+            continue;
+        }
         pool->in_flight++;
         if (pool->in_flight > pool->stats.max_in_flight) {
             pool->stats.max_in_flight = pool->in_flight;
