@@ -323,6 +323,123 @@ static void test_xgv1_hostile(void) {
     free(buf);
 }
 
+static void test_rope_prefix_gauge_shift(void) {
+    /* 1. Gemma 4 global K=V proportional RoPE: head_dim=640, rot_dim=128, rope_dim_full=512, base=1e6 */
+    const uint32_t n_rows = 4u;
+    const uint32_t hd = 640u, rd = 128u, full_rd = 512u;
+    const double base_g4 = 1000000.0;
+    const int64_t p0 = 29, delta = 137;
+    const uint32_t half = rd / 2u;
+
+    float *raw = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    float *k_p0 = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    float *k_p1 = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    float *k_sh = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    float *k_back = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    float *c0 = (float *)malloc((size_t)rd * sizeof(float));
+    float *s0 = (float *)malloc((size_t)rd * sizeof(float));
+    float *c1 = (float *)malloc((size_t)rd * sizeof(float));
+    float *s1 = (float *)malloc((size_t)rd * sizeof(float));
+    CHECK(raw && k_p0 && k_p1 && k_sh && k_back && c0 && s0 && c1 && s1);
+
+    for (size_t i = 0u; i < (size_t)n_rows * hd; ++i) raw[i] = (float)rng_gauss_f32();
+    for (uint32_t j = 0u; j < half; ++j) {
+        double inv_f = pow(base_g4, -2.0 * (double)j / (double)full_rd);
+        c0[j] = c0[j + half] = (float)cos((double)p0 * inv_f);
+        s0[j] = s0[j + half] = (float)sin((double)p0 * inv_f);
+        c1[j] = c1[j + half] = (float)cos((double)(p0 + delta) * inv_f);
+        s1[j] = s1[j + half] = (float)sin((double)(p0 + delta) * inv_f);
+    }
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        CHECK(xeno_kv_rope_apply_f32(raw + (size_t)r * hd, c0, s0, hd, rd, k_p0 + (size_t)r * hd) == 0);
+        CHECK(xeno_kv_rope_apply_f32(raw + (size_t)r * hd, c1, s1, hd, rd, k_p1 + (size_t)r * hd) == 0);
+    }
+
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_p0, n_rows, hd, rd, full_rd, base_g4, delta, k_sh) == 0);
+    float max_err = 0.0f;
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        for (uint32_t j = 0u; j < rd; ++j) {
+            float e = fabsf(k_sh[(size_t)r * hd + j] - k_p1[(size_t)r * hd + j]);
+            if (e > max_err) max_err = e;
+        }
+        /* Suffix [128, 640) MUST be 100% bit-for-bit untouched */
+        CHECK(memcmp(k_sh + (size_t)r * hd + rd, k_p0 + (size_t)r * hd + rd, (size_t)(hd - rd) * sizeof(float)) == 0);
+    }
+    CHECK(max_err < 1e-5f);
+
+    /* In-place + exact invertibility (+delta then -delta) */
+    memcpy(k_back, k_sh, (size_t)n_rows * hd * sizeof(float));
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_back, n_rows, hd, rd, full_rd, base_g4, -delta, k_back) == 0);
+    float inv_err = 0.0f;
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        for (uint32_t j = 0u; j < rd; ++j) {
+            float e = fabsf(k_back[(size_t)r * hd + j] - k_p0[(size_t)r * hd + j]);
+            if (e > inv_err) inv_err = e;
+        }
+        CHECK(memcmp(k_back + (size_t)r * hd + rd, k_p0 + (size_t)r * hd + rd, (size_t)(hd - rd) * sizeof(float)) == 0);
+    }
+    CHECK(inv_err < 1e-5f);
+
+    /* Zero-shift MUST be bit-exact */
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_p0, n_rows, hd, rd, full_rd, base_g4, 0, k_back) == 0);
+    CHECK(memcmp(k_back, k_p0, (size_t)n_rows * hd * sizeof(float)) == 0);
+
+    /* 2. Standard Partial-RoPE (rope_dim_full=0 => denom=rot_dim): Qwen4 64/256 */
+    const uint32_t q_hd = 256u, q_rd = 64u, q_half = 32u;
+    float q_raw[256], q_p0[256], q_p1[256], q_sh[256], qc0[64], qs0[64], qc1[64], qs1[64];
+    for (uint32_t j = 0u; j < q_hd; ++j) q_raw[j] = (float)rng_gauss_f32();
+    for (uint32_t j = 0u; j < q_half; ++j) {
+        double inv_f = pow(10000.0, -2.0 * (double)j / (double)q_rd);
+        qc0[j] = qc0[j + q_half] = (float)cos(11.0 * inv_f);
+        qs0[j] = qs0[j + q_half] = (float)sin(11.0 * inv_f);
+        qc1[j] = qc1[j + q_half] = (float)cos((11.0 + 73.0) * inv_f);
+        qs1[j] = qs1[j + q_half] = (float)sin((11.0 + 73.0) * inv_f);
+    }
+    CHECK(xeno_kv_rope_apply_f32(q_raw, qc0, qs0, q_hd, q_rd, q_p0) == 0);
+    CHECK(xeno_kv_rope_apply_f32(q_raw, qc1, qs1, q_hd, q_rd, q_p1) == 0);
+    CHECK(xeno_kv_shift_rope_prefix_f32(q_p0, 1u, q_hd, q_rd, 0u, 10000.0, 73, q_sh) == 0);
+    float q_err = 0.0f;
+    for (uint32_t j = 0u; j < q_rd; ++j) {
+        float e = fabsf(q_sh[j] - q_p1[j]);
+        if (e > q_err) q_err = e;
+    }
+    CHECK(q_err < 1e-5f);
+    CHECK(memcmp(q_sh + q_rd, q_p0 + q_rd, (size_t)(q_hd - q_rd) * sizeof(float)) == 0);
+
+    /* 3. Rotated-domain shift (Block-64 FWHT + Rademacher) preserving rotated suffix bit-for-bit */
+    const uint64_t seed = 0x58454E4FULL;
+    float *k_rot_in = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    float *k_rot_out = (float *)malloc((size_t)n_rows * hd * sizeof(float));
+    CHECK(k_rot_in && k_rot_out);
+    memcpy(k_rot_in, k_p0, (size_t)n_rows * hd * sizeof(float));
+    CHECK(xeno_kv_block_rot_fwd_f32(k_rot_in, n_rows, hd, 64u, seed) == 0);
+    CHECK(xeno_kv_shift_rope_prefix_rot_f32(k_rot_in, n_rows, hd, rd, full_rd, base_g4, delta, 64u, seed, k_rot_out) == 0);
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        CHECK(memcmp(k_rot_out + (size_t)r * hd + rd, k_rot_in + (size_t)r * hd + rd, (size_t)(hd - rd) * sizeof(float)) == 0);
+    }
+    CHECK(xeno_kv_block_rot_inv_f32(k_rot_out, n_rows, hd, 64u, seed) == 0);
+    float rot_err = 0.0f;
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        for (uint32_t j = 0u; j < rd; ++j) {
+            float e = fabsf(k_rot_out[(size_t)r * hd + j] - k_p1[(size_t)r * hd + j]);
+            if (e > rot_err) rot_err = e;
+        }
+    }
+    CHECK(rot_err < 2e-5f);
+
+    /* 4. Hostile-arg guards */
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_p0, 1u, hd, hd + 2u, full_rd, base_g4, 1, k_sh) == -1);
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_p0, 1u, hd, 127u, full_rd, base_g4, 1, k_sh) == -1);
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_p0, 1u, hd, rd, full_rd, 0.0, 1, k_sh) == -1);
+    CHECK(xeno_kv_shift_rope_prefix_f32(k_p0, 1u, hd, rd, 64u, base_g4, 1, k_sh) == -1);
+    CHECK(xeno_kv_shift_rope_prefix_rot_f32(k_p0, 1u, hd, rd, full_rd, base_g4, 1, 96u, seed, k_sh) == -1);
+    CHECK(xeno_kv_shift_rope_prefix_rot_f32(k_p0, 1u, hd, rd, full_rd, base_g4, 1, 0u, seed, k_sh) == 0);
+
+    free(k_rot_out); free(k_rot_in);
+    free(s1); free(c1); free(s0); free(c0);
+    free(k_back); free(k_sh); free(k_p1); free(k_p0); free(raw);
+}
+
 int main(void) {
     printf("=== test_kv_gauge (AVX2=%d) ===\n", XENO_KVG_USE_AVX2);
     test_rope_full_and_partial();
@@ -330,6 +447,7 @@ int main(void) {
     test_block_fwht_partial_rope_decoupling();
     test_codecs_and_gauge_roundtrip();
     test_xgv1_hostile();
+    test_rope_prefix_gauge_shift();
     printf("RESULTS: checks=%d fails=%d\n", g_checks, g_fails);
     return (g_fails == 0) ? 0 : 1;
 }

@@ -556,6 +556,122 @@ static inline int xeno_deltanet_state_xor_u32(
     return 0;
 }
 
+/* ============================================================================
+ * 6. One-Shot Recurrent-State Steering Edit (AVX2 + OpenMP + Scalar)
+ * ============================================================================
+ * Applies a single learned edit in-place to rec_state[Hv, Dk, Dv] without
+ * touching model weights, conv_state, or attention KV cache.
+ *   - strength == 0.0f is a guaranteed bit-exact no-op (returns 0 immediately).
+ *   - Affine mode:         S'[h,k,v] = g * S[h,k,v] + (strength * scale) * B[h,k,v]
+ *                          where g = gate ? (1 + strength * gate[h,k]) : 1.
+ *   - Norm-preserved mode: applies the affine edit, then rescales each (h,k)
+ *                          key row back to its pre-edit L2 norm when both
+ *                          squared norms exceed eps * eps.
+ */
+
+#define XENO_DN_EDIT_AFFINE         0
+#define XENO_DN_EDIT_NORM_PRESERVED 1
+
+static inline int xeno_deltanet_state_edit_f32(
+    float       *rec_state,
+    const float *bias,
+    const float *gate,
+    uint32_t     Hv,
+    uint32_t     Dk,
+    uint32_t     Dv,
+    float        strength,
+    float        scale,
+    float        eps,
+    int          mode
+) {
+    if (!rec_state || Hv == 0u || Dk == 0u || Dv == 0u) return -1;
+    if (mode != XENO_DN_EDIT_AFFINE && mode != XENO_DN_EDIT_NORM_PRESERVED) return -1;
+    if (!isfinite(strength) || !isfinite(scale) || !isfinite(eps) || eps < 0.0f) return -1;
+    if (strength == 0.0f) return 0;
+    if (!bias && !gate) return 0;
+
+    const float b_coeff = strength * scale;
+    const double eps_sq = (double)eps * (double)eps;
+    const size_t stride_h = (size_t)Dk * (size_t)Dv;
+    int64_t hi;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if (Hv >= 4u)
+#endif
+    for (hi = 0; hi < (int64_t)Hv; ++hi) {
+        const uint32_t h = (uint32_t)hi;
+        float *S_h = rec_state + (size_t)h * stride_h;
+        const float *B_h = bias ? (bias + (size_t)h * stride_h) : NULL;
+        const float *G_h = gate ? (gate + (size_t)h * (size_t)Dk) : NULL;
+
+        for (uint32_t k = 0u; k < Dk; ++k) {
+            float *row = S_h + (size_t)k * (size_t)Dv;
+            const float *b_row = B_h ? (B_h + (size_t)k * (size_t)Dv) : NULL;
+            const float g = G_h ? (1.0f + strength * G_h[k]) : 1.0f;
+
+            double norm0_sq = 0.0;
+            if (mode == XENO_DN_EDIT_NORM_PRESERVED) {
+                for (uint32_t v = 0u; v < Dv; ++v) {
+                    const double s0 = (double)row[v];
+                    norm0_sq += s0 * s0;
+                }
+            }
+
+            uint32_t v = 0u;
+#if XENO_DN_USE_AVX2
+            const __m256 vg = _mm256_set1_ps(g);
+            const __m256 vb = _mm256_set1_ps(b_coeff);
+            if (b_row) {
+                for (; v + 8u <= Dv; v += 8u) {
+                    __m256 vs = _mm256_loadu_ps(row + v);
+                    __m256 vbr = _mm256_loadu_ps(b_row + v);
+                    __m256 vn = xeno_dn_fmadd_ps(vb, vbr, _mm256_mul_ps(vg, vs));
+                    _mm256_storeu_ps(row + v, vn);
+                }
+            } else {
+                for (; v + 8u <= Dv; v += 8u) {
+                    __m256 vs = _mm256_loadu_ps(row + v);
+                    _mm256_storeu_ps(row + v, _mm256_mul_ps(vg, vs));
+                }
+            }
+#endif
+            if (b_row) {
+                for (; v < Dv; ++v) {
+                    row[v] = g * row[v] + b_coeff * b_row[v];
+                }
+            } else {
+                for (; v < Dv; ++v) {
+                    row[v] = g * row[v];
+                }
+            }
+
+            if (mode == XENO_DN_EDIT_NORM_PRESERVED && norm0_sq > eps_sq) {
+                double norm1_sq = 0.0;
+                for (uint32_t j = 0u; j < Dv; ++j) {
+                    const double s1 = (double)row[j];
+                    norm1_sq += s1 * s1;
+                }
+                if (norm1_sq > eps_sq) {
+                    const float rescale = (float)sqrt(norm0_sq / norm1_sq);
+                    uint32_t j = 0u;
+#if XENO_DN_USE_AVX2
+                    const __m256 vr = _mm256_set1_ps(rescale);
+                    for (; j + 8u <= Dv; j += 8u) {
+                        __m256 vs = _mm256_loadu_ps(row + j);
+                        _mm256_storeu_ps(row + j, _mm256_mul_ps(vs, vr));
+                    }
+#endif
+                    for (; j < Dv; ++j) {
+                        row[j] *= rescale;
+                    }
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
 #if defined(__cplusplus)
 }
 #endif

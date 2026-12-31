@@ -188,6 +188,7 @@ def test_new_cuda_kernels_invariants() -> None:
             "xeno_cuda_deltanet_rmsnorm_1pw_f32",
             "xeno_cuda_deltanet_verify_chunk_f32",
             "xeno_cuda_deltanet_state_xor_u32",
+            "xeno_cuda_deltanet_state_edit_f32",
         ],
         MLA_CUDA: [
             "xeno_cuda_mla_append_ckv_bf16",

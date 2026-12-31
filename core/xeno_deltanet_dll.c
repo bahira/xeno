@@ -82,3 +82,20 @@ XENO_DN_API int xeno_deltanet_state_xor_u32_api(
 ) {
     return xeno_deltanet_state_xor_u32(base, cur, out, n);
 }
+
+XENO_DN_API int xeno_deltanet_state_edit_f32_api(
+    float       *rec_state,
+    const float *bias,
+    const float *gate,
+    uint32_t     Hv,
+    uint32_t     Dk,
+    uint32_t     Dv,
+    float        strength,
+    float        scale,
+    float        eps,
+    int          mode
+) {
+    return xeno_deltanet_state_edit_f32(
+        rec_state, bias, gate, Hv, Dk, Dv, strength, scale, eps, mode
+    );
+}

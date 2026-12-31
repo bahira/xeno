@@ -254,6 +254,155 @@ static inline int xeno_kv_block_rot_inv_f32(
 }
 
 /* ============================================================================
+ * 4b. U(1) RoPE Prefix Gauge Shift (Cartridge / K=V Zero-Reprefill Compose)
+ *     Shifts ONLY split-half RoPE prefix [0, rot_dim) by +delta_pos while
+ *     leaving suffix [rot_dim, head_dim) (NoPE or fused K=V value payload)
+ *     100% bit-for-bit untouched. Supports proportional RoPE (rope_dim_full >
+ *     rot_dim, e.g. Gemma 4 K=V: head_dim=640, rot_dim=128, rope_dim_full=512).
+ *     In-place safe (rows_out == rows_in allowed).
+ * ========================================================================== */
+
+static inline int xeno_kv_shift_rope_prefix_f32(
+    const float *rows_in,
+    uint32_t     n_rows,
+    uint32_t     head_dim,
+    uint32_t     rot_dim,
+    uint32_t     rope_dim_full,
+    double       freq_base,
+    int64_t      delta_pos,
+    float       *rows_out
+) {
+    if (!rows_in || !rows_out || head_dim == 0u) return -1;
+    if (rot_dim > head_dim || (rot_dim & 1u) != 0u) return -1;
+    if (!(freq_base > 0.0) || !isfinite(freq_base)) return -1;
+    const uint32_t denom = (rope_dim_full == 0u) ? rot_dim : rope_dim_full;
+    if (rot_dim > 0u && denom < rot_dim) return -1;
+    if (n_rows == 0u) return 0;
+
+    if (delta_pos == 0 || rot_dim == 0u) {
+        if (rows_out != rows_in) {
+            memcpy(rows_out, rows_in, (size_t)n_rows * (size_t)head_dim * sizeof(float));
+        }
+        return 0;
+    }
+
+    const uint32_t half = rot_dim >> 1;
+    double cos_stack[512];
+    double sin_stack[512];
+    double *cos_t = cos_stack;
+    double *sin_t = sin_stack;
+    int heap_trig = 0;
+    if (half > 512u) {
+        cos_t = (double *)malloc((size_t)half * sizeof(double));
+        sin_t = (double *)malloc((size_t)half * sizeof(double));
+        if (!cos_t || !sin_t) {
+            free(cos_t);
+            free(sin_t);
+            return -2;
+        }
+        heap_trig = 1;
+    }
+
+    const double inv_denom = -2.0 / (double)denom;
+    const double dpos = (double)delta_pos;
+    for (uint32_t j = 0u; j < half; ++j) {
+        const double inv_freq = pow(freq_base, (double)j * inv_denom);
+        const double theta = dpos * inv_freq;
+        cos_t[j] = cos(theta);
+        sin_t[j] = sin(theta);
+    }
+
+    const size_t suffix_bytes = (size_t)(head_dim - rot_dim) * sizeof(float);
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        const float *src = rows_in + (size_t)r * (size_t)head_dim;
+        float *dst = rows_out + (size_t)r * (size_t)head_dim;
+        for (uint32_t j = 0u; j < half; ++j) {
+            const double x0 = (double)src[j];
+            const double x1 = (double)src[j + half];
+            const double c = cos_t[j];
+            const double s = sin_t[j];
+            dst[j]        = (float)(x0 * c - x1 * s);
+            dst[j + half] = (float)(x0 * s + x1 * c);
+        }
+        if (dst != src && suffix_bytes > 0u) {
+            memcpy(dst + rot_dim, src + rot_dim, suffix_bytes);
+        }
+    }
+
+    if (heap_trig) {
+        free(cos_t);
+        free(sin_t);
+    }
+    return 0;
+}
+
+static inline int xeno_kv_shift_rope_prefix_rot_f32(
+    const float *rows_in,
+    uint32_t     n_rows,
+    uint32_t     head_dim,
+    uint32_t     rot_dim,
+    uint32_t     rope_dim_full,
+    double       freq_base,
+    int64_t      delta_pos,
+    uint32_t     rot_block,
+    uint64_t     rot_seed,
+    float       *rows_out
+) {
+    if (rot_block == 0u) {
+        return xeno_kv_shift_rope_prefix_f32(
+            rows_in, n_rows, head_dim, rot_dim, rope_dim_full, freq_base, delta_pos, rows_out
+        );
+    }
+    if (!rows_in || !rows_out || head_dim == 0u) return -1;
+    if (rot_dim > head_dim || (rot_dim & 1u) != 0u) return -1;
+    if (!(freq_base > 0.0) || !isfinite(freq_base)) return -1;
+    if ((rot_block & (rot_block - 1u)) != 0u || (rot_dim % rot_block) != 0u) return -1;
+    const uint32_t denom = (rope_dim_full == 0u) ? rot_dim : rope_dim_full;
+    if (rot_dim > 0u && denom < rot_dim) return -1;
+    if (n_rows == 0u) return 0;
+
+    if (delta_pos == 0 || rot_dim == 0u) {
+        if (rows_out != rows_in) {
+            memcpy(rows_out, rows_in, (size_t)n_rows * (size_t)head_dim * sizeof(float));
+        }
+        return 0;
+    }
+
+    float scratch_stack[1024];
+    float *scratch = scratch_stack;
+    int heap_scr = 0;
+    if (rot_dim > 1024u) {
+        scratch = (float *)malloc((size_t)rot_dim * sizeof(float));
+        if (!scratch) return -2;
+        heap_scr = 1;
+    }
+
+    const size_t prefix_bytes = (size_t)rot_dim * sizeof(float);
+    const size_t suffix_bytes = (size_t)(head_dim - rot_dim) * sizeof(float);
+    int rc = 0;
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        const float *src = rows_in + (size_t)r * (size_t)head_dim;
+        float *dst = rows_out + (size_t)r * (size_t)head_dim;
+        memcpy(scratch, src, prefix_bytes);
+        rc = xeno_kv_block_rot_inv_f32(scratch, 1u, rot_dim, rot_block, rot_seed);
+        if (rc != 0) break;
+        rc = xeno_kv_shift_rope_prefix_f32(
+            scratch, 1u, rot_dim, rot_dim, rope_dim_full, freq_base, delta_pos, scratch
+        );
+        if (rc != 0) break;
+        rc = xeno_kv_block_rot_fwd_f32(scratch, 1u, rot_dim, rot_block, rot_seed);
+        if (rc != 0) break;
+        memcpy(dst, scratch, prefix_bytes);
+        if (dst != src && suffix_bytes > 0u) {
+            memcpy(dst + rot_dim, src + rot_dim, suffix_bytes);
+        }
+    }
+
+    if (heap_scr) free(scratch);
+    return rc;
+}
+
+/* ============================================================================
  * 5. XENO_KV_Q3_GAUSS — 3.25 bpe Optimal 8-Level Gaussian Lloyd-Max (G=64, 26 B)
  *    Bridges Q4-SPEAR (4.25 bpe) and Q2-H8 (2.25 bpe).
  * ========================================================================== */
