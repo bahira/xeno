@@ -163,6 +163,26 @@ _LAZY_DFLASH_EXPORTS = (
     "survival_choose_depth",
     "survival_predict",
 )
+_LAZY_ENGRAM_ASYNC_EXPORTS = (
+    "XENO_EA_MAX_LANES",
+    "XENO_EA_MAX_QUEUE",
+    "XENO_EA_MAX_BATCH_SLOTS",
+    "XENO_EA_PRIO_PREFETCH",
+    "XENO_EA_PRIO_URGENT",
+    "XENO_EA_BACKEND_SYNC_WIN32",
+    "XENO_EA_BACKEND_POSIX_PTHREAD",
+    "XENO_EA_BACKEND_LINUX_IO_URING",
+    "EngramAsyncError",
+    "EngramQueueFullError",
+    "EngramPoolClosedError",
+    "EngramBatchTimeoutError",
+    "EngramBatchNotFoundError",
+    "EngramWorkItem",
+    "EngramAsyncStats",
+    "EngramBatchResult",
+    "EngramPriorityScheduler",
+    "load_xeno_fp8_lib",
+)
 
 
 def __getattr__(name: str):
@@ -184,6 +204,16 @@ def __getattr__(name: str):
         mod = importlib.import_module(".dflash_tree", __name__)
         globals()["dflash_tree"] = mod
         for sym in _LAZY_DFLASH_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    if name == "engram_async":
+        mod = importlib.import_module(".engram_async", __name__)
+        globals()["engram_async"] = mod
+        return mod
+    if name in _LAZY_ENGRAM_ASYNC_EXPORTS:
+        mod = importlib.import_module(".engram_async", __name__)
+        globals()["engram_async"] = mod
+        for sym in _LAZY_ENGRAM_ASYNC_EXPORTS:
             globals()[sym] = getattr(mod, sym)
         return globals()[name]
     if name == "xeno_inf":
@@ -305,6 +335,8 @@ __all__ = [
     *_LAZY_KV_GAUGE_EXPORTS,
     "dflash_tree",
     *_LAZY_DFLASH_EXPORTS,
+    "engram_async",
+    *_LAZY_ENGRAM_ASYNC_EXPORTS,
     "XenoInfLinear",
     "replace_linear_with_xeno",
     "load_spear_lib",
