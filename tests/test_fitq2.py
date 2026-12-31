@@ -46,6 +46,12 @@ from xeno_py.fitq2 import (  # noqa: E402
     quantize_linear_fitq2,
     quantize_row_table_fitq2,
     ring_word_counts,
+    HotColdVocabPlan,
+    compute_cauchy_schwarz_scales,
+    block_ldlq_hessian_quantize,
+    refit_svh_hessian,
+    split_hot_cold_vocab,
+    eval_hot_cold_vocab,
 )
 from xeno_py.pack_store import compute_weights_sha256_v2  # noqa: E402
 
@@ -425,3 +431,217 @@ def test_quantize_heal_and_container_roundtrip(tmp_path: Path):
         assert math.isfinite(rel) and rel < 0.25
         _, emb_dec, _ = rd.decode("embed.weight")
         assert emb_dec.shape == (2, 320)
+
+
+# ---------------------------------------------------------------------------
+# Clean-room Hessian-aware quantizers & Hot/Cold vocab split tests
+# ---------------------------------------------------------------------------
+
+def _uniform_row_q4(w_blk: np.ndarray) -> np.ndarray:
+    amax = np.maximum(np.max(np.abs(w_blk), axis=1, keepdims=True), 1e-12)
+    step = amax / 7.0
+    return (np.clip(np.rint(w_blk / step), -7.0, 7.0) * step).astype(np.float32)
+
+
+def _uniform_step_q(step: float):
+    def _q(w_blk: np.ndarray) -> np.ndarray:
+        return (np.rint(w_blk / step) * step).astype(np.float32)
+    return _q
+
+
+def test_cauchy_schwarz_scales_outlier_channel_and_guards():
+    rng = np.random.default_rng(701)
+    N, K = 32, 64
+    W = rng.standard_normal((N, K)).astype(np.float32)
+    # Inverse outlier correlation: small weight cols paired with huge activation channels
+    outlier_cols = [0, 7, 19]
+    x_scale = np.ones(K, dtype=np.float32)
+    for c in outlier_cols:
+        W[:, c] *= np.float32(0.05)
+        x_scale[c] = np.float32(40.0)
+    X = rng.standard_normal((256, K)).astype(np.float32) * x_scale[None, :]
+    h_diag = np.mean(X.astype(np.float64) ** 2, axis=0)
+    H = (X.astype(np.float64).T @ X.astype(np.float64)) / X.shape[0]
+    signs = np.where(np.arange(K) % 2 == 0, 1.0, -1.0).astype(np.float32)
+
+    suh, inv_suh = compute_cauchy_schwarz_scales(W, h_diag, alpha=0.5, signs=signs)
+    assert suh.shape == (K,) and inv_suh.shape == (K,)
+    assert suh.dtype == np.float32 and inv_suh.dtype == np.float32
+    assert float(np.max(np.abs(suh * inv_suh - 1.0))) < 1e-5
+    assert np.array_equal(np.sign(suh), signs)
+
+    # Exact algebraic equivalence: (W * suh) @ (x * inv_suh) == W @ x
+    W_eff = W * suh[None, :]
+    X_eff = X * inv_suh[None, :]
+    y_ref = X.astype(np.float64) @ W.astype(np.float64).T
+    y_eff = X_eff.astype(np.float64) @ W_eff.astype(np.float64).T
+    assert float(np.max(np.abs(y_ref - y_eff)) / np.max(np.abs(y_ref))) < 1e-5
+
+    # Energy equalization: outlier col RMS ratio shrinks dramatically
+    w_rms_raw = np.sqrt(np.mean(W ** 2, axis=0))
+    x_rms_raw = np.sqrt(np.mean(X ** 2, axis=0))
+    w_rms_eff = np.sqrt(np.mean(W_eff ** 2, axis=0))
+    x_rms_eff = np.sqrt(np.mean(X_eff ** 2, axis=0))
+    assert float(np.max(x_rms_eff) / np.median(x_rms_eff)) < 0.25 * float(np.max(x_rms_raw) / np.median(x_rms_raw))
+    assert float(np.max(np.abs(w_rms_eff[outlier_cols] - x_rms_eff[outlier_cols]))) < 1e-3
+
+    # Lower H-weighted quantization MSE vs unscaled per-row quantization
+    q_raw = _uniform_row_q4(W)
+    q_eff = _uniform_row_q4(W_eff)
+    err_raw = (W - q_raw).astype(np.float64)
+    err_eff = (W - (q_eff * inv_suh[None, :])).astype(np.float64)
+    mse_raw = float(np.sum((err_raw @ H) * err_raw) / (N * K))
+    mse_eff = float(np.sum((err_eff @ H) * err_eff) / (N * K))
+    assert mse_eff < 0.25 * mse_raw
+
+    # Default h_diag=None works cleanly; invalid args rejected
+    s_def, i_def = compute_cauchy_schwarz_scales(W)
+    assert float(np.max(np.abs(s_def * i_def - 1.0))) < 1e-5
+    with pytest.raises(Fitq2FormatError):
+        compute_cauchy_schwarz_scales(W, h_diag, alpha=1.5)
+    with pytest.raises(Fitq2FormatError):
+        compute_cauchy_schwarz_scales(W, h_diag, signs=np.zeros(K, dtype=np.float32))
+    with pytest.raises(Fitq2FormatError):
+        compute_cauchy_schwarz_scales(W, np.full(K, np.nan))
+
+
+def test_block_ldlq_and_refit_svh_hessian():
+    rng = np.random.default_rng(702)
+    N, K = 24, 64
+    # Strongly correlated heavy-tailed activation matrix
+    base = rng.standard_normal((256, K))
+    mix = np.triu(rng.standard_normal((K, K)) * 0.35) + np.eye(K)
+    X = base @ mix
+    X[:, 0] *= 8.0
+    X[:, 1] *= 6.0
+    H = (X.T @ X) / X.shape[0]
+    W = rng.standard_normal((N, K)).astype(np.float32) * np.float32(0.5)
+
+    w_q, stats = block_ldlq_hessian_quantize(W, H, _uniform_step_q(0.25), block=16, damp=1e-4)
+    assert w_q.shape == (N, K) and w_q.dtype == np.float32
+    assert stats["improved"] == 1.0
+    assert stats["ldlq_h_mse"] < 0.85 * stats["raw_h_mse"]
+
+    # Singular / rank-deficient Hessian fallback stays finite and does not crash
+    X_sing = rng.standard_normal((8, K))
+    H_sing = (X_sing.T @ X_sing) / 8.0
+    w_qs, stats_s = block_ldlq_hessian_quantize(W, H_sing, _uniform_step_q(0.25), block=16, damp=0.0)
+    assert bool(np.all(np.isfinite(w_qs)))
+    assert math.isfinite(stats_s["raw_h_mse"]) and math.isfinite(stats_s["ldlq_h_mse"])
+
+    # refit_svh_hessian fixes deliberate scale bias and strictly improves H-MSE
+    w_scaled_bad = (w_q * np.float32(0.72)).astype(np.float32)
+    w_fit, svh, rstats = refit_svh_hessian(W, w_scaled_bad, H, ridge=1e-6)
+    assert svh.shape == (N,) and svh.dtype == np.float32
+    assert rstats["improved"] == 1.0
+    assert rstats["new_h_mse"] < 0.8 * rstats["old_h_mse"]
+    assert float(np.median(svh)) > 1.15
+    assert np.allclose(w_fit, w_scaled_bad * svh[:, None], atol=1e-6)
+
+    # Revert test: already-optimal refit does not worsen H-MSE
+    _, svh2, rstats2 = refit_svh_hessian(W, w_fit, H, ridge=1e-6)
+    assert rstats2["new_h_mse"] <= rstats2["old_h_mse"]
+    assert bool(np.all(np.isfinite(svh2)))
+
+    # Adversarial zero/inverted w_q reverts cleanly to 1.0
+    w_neg = (-W).astype(np.float32)
+    w_rev, svh_rev, rstats_rev = refit_svh_hessian(W, w_neg, H, ridge=1e-6)
+    assert rstats_rev["improved"] == 0.0
+    assert np.array_equal(svh_rev, np.ones(N, dtype=np.float32))
+    assert np.array_equal(w_rev, w_neg)
+
+
+def test_hot_cold_vocab_bijection_and_exact_cs_gating():
+    rng = np.random.default_rng(703)
+    V, K, hot_sz = 96, 64, 24
+    W = rng.standard_normal((V, K)).astype(np.float32) * np.float32(0.4)
+    freq = np.arange(V, dtype=np.float32) + rng.uniform(0.0, 0.1, size=V).astype(np.float32)
+    # Cold rows scaled slightly smaller so exact CS skip triggers reliably on strong hot tokens
+    cold_mask = np.argsort(-freq)[hot_sz:]
+    W[cold_mask] *= np.float32(0.2)
+
+    plan = split_hot_cold_vocab(
+        W,
+        freq,
+        hot_sz,
+        hot_quant_fn=_uniform_row_q4,
+        cold_quant_fn=_uniform_step_q(0.25),
+    )
+    assert isinstance(plan, HotColdVocabPlan)
+    assert plan.hot_size == hot_sz and plan.cold_size == V - hot_sz
+    assert plan.w_hot.shape == (hot_sz, K)
+    assert plan.w_cold.shape == (V - hot_sz, K)
+    assert plan.cold_row_norms.shape == (V - hot_sz,)
+
+    # Exact bijection checks
+    all_ids = np.concatenate([plan.hot_to_orig, plan.cold_to_orig])
+    assert np.array_equal(np.sort(all_ids), np.arange(V, dtype=np.int64))
+    for i, orig in enumerate(plan.hot_to_orig):
+        assert plan.orig_to_hot[orig] == i
+    for orig in plan.cold_to_orig:
+        assert plan.orig_to_hot[orig] == -1
+
+    # Reconstruct full quantized matrix for ground-truth argmax comparison
+    W_full = np.empty((V, K), dtype=np.float32)
+    W_full[plan.hot_to_orig] = plan.w_hot
+    W_full[plan.cold_to_orig] = plan.w_cold
+
+    # Mix queries: half strongly aligned with hot rows (triggers exact CS skip), half random/cold
+    M = 64
+    X = rng.standard_normal((M, K)).astype(np.float32)
+    for m in range(M // 2):
+        X[m] = plan.w_hot[m % hot_sz] * np.float32(3.0)
+    for m in range(M // 2, M // 2 + 8):
+        X[m] = plan.w_cold[m % plan.cold_size] * np.float32(4.0)
+
+    logits_cs, tel_cs = eval_hot_cold_vocab(plan, X, cold_gate_margin=None)
+    ref_logits = (X.astype(np.float64) @ W_full.astype(np.float64).T).astype(np.float32)
+    ref_top1 = np.argmax(ref_logits, axis=1).astype(np.int64)
+    assert logits_cs.shape == (M, V)
+    assert isinstance(tel_cs["top1_orig"], np.ndarray)
+    assert np.array_equal(tel_cs["top1_orig"], ref_top1)
+    assert np.array_equal(np.argmax(logits_cs, axis=1), ref_top1)
+    assert tel_cs["cold_skipped"] > 0
+    assert tel_cs["cold_evaluated"] > 0
+    assert tel_cs["cold_skipped"] + tel_cs["cold_evaluated"] == M
+    assert abs(tel_cs["cold_skip_frac"] - tel_cs["cold_skipped"] / M) < 1e-12
+
+    # 1D input convenience and margin-gated mode
+    logits_1d, tel_1d = eval_hot_cold_vocab(plan, X[0], cold_gate_margin=None)
+    assert logits_1d.shape == (V,)
+    assert tel_1d["top1_orig"].shape == (1,)
+    assert int(tel_1d["top1_orig"][0]) == int(ref_top1[0])
+
+    logits_mg, tel_mg = eval_hot_cold_vocab(plan, X, cold_gate_margin=0.5)
+    assert logits_mg.shape == (M, V)
+    assert tel_mg["cold_skipped"] >= tel_cs["cold_skipped"]
+
+    # Boundary validations
+    with pytest.raises(Fitq2FormatError):
+        split_hot_cold_vocab(W, freq, V + 1)
+    with pytest.raises(Fitq2FormatError):
+        eval_hot_cold_vocab(plan, X, cold_gate_margin=-0.1)
+
+
+def test_fitq2_new_exports_zero_torch():
+    needed = (
+        "HotColdVocabPlan",
+        "compute_cauchy_schwarz_scales",
+        "block_ldlq_hessian_quantize",
+        "refit_svh_hessian",
+        "split_hot_cold_vocab",
+        "eval_hot_cold_vocab",
+    )
+    for sym in needed:
+        assert sym in fitq2.__all__
+    import subprocess
+    from pathlib import Path
+
+    xeno_py_dir = Path(__file__).resolve().parents[1] / "xeno_py"
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(xeno_py_dir)!r}); "
+        "import xeno_py.fitq2; "
+        "assert 'torch' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)

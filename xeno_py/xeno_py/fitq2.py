@@ -78,6 +78,12 @@ __all__ = [
     "quantize_linear_fitq2",
     "quantize_row_table_fitq2",
     "heal_s_row_fitq2",
+    "HotColdVocabPlan",
+    "compute_cauchy_schwarz_scales",
+    "block_ldlq_hessian_quantize",
+    "refit_svh_hessian",
+    "split_hot_cold_vocab",
+    "eval_hot_cold_vocab",
 ]
 
 FORMAT_MAGIC = "FITQ"
@@ -2149,3 +2155,370 @@ def heal_s_row_fitq2(
         )
         return healed, {"old_mse": old_err, "new_mse": new_err, "improved": 1.0}
     return rec, {"old_mse": old_err, "new_mse": old_err, "improved": 0.0}
+
+
+# ---------------------------------------------------------------------------
+# Clean-room Hessian-aware quantizers & Hot/Cold vocab split
+# (MIT clean-room inspired by WARMIND/repne & Mia Patch 0187)
+# ---------------------------------------------------------------------------
+
+def compute_cauchy_schwarz_scales(
+    w_nk: np.ndarray,
+    h_diag: Optional[np.ndarray] = None,
+    *,
+    alpha: float = 0.5,
+    signs: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute diagonal Cauchy-Schwarz equalization scales ``(suh, inv_suh)``.
+
+    Transforms ``W_eff = W * suh[None, :]`` and ``x_eff = x * inv_suh`` (where
+    ``inv_suh = 1 / suh``) so ``W_eff @ x_eff == W @ x`` while balancing
+    ``w_rms = sqrt(mean(W^2, axis=0))`` and ``x_rms = sqrt(max(h_diag, 1e-8))``:
+    ``|suh| = clamp((x_rms ** alpha) / (w_rms ** (1 - alpha)), 1e-6, 1e6)``.
+    Returns ``(suh, inv_suh)``, both ``float32`` arrays of shape ``(K,)``.
+    """
+    W = np.asarray(w_nk, dtype=F64)
+    if W.ndim != 2 or W.shape[0] == 0 or W.shape[1] == 0:
+        raise Fitq2FormatError(f"w_nk must be non-empty 2D, got shape {W.shape}")
+    if not bool(np.all(np.isfinite(W))):
+        raise Fitq2FormatError("w_nk must contain only finite values")
+    K = W.shape[1]
+
+    a = float(alpha)
+    if not math.isfinite(a) or a < 0.0 or a > 1.0:
+        raise Fitq2FormatError(f"alpha must be finite in [0.0, 1.0], got {alpha!r}")
+
+    w_rms = np.sqrt(np.maximum(np.mean(W * W, axis=0), 1e-8))
+    if h_diag is None:
+        x_rms = np.ones(K, dtype=F64)
+    else:
+        hd = np.asarray(h_diag, dtype=F64)
+        if hd.shape != (K,) or not bool(np.all(np.isfinite(hd))):
+            raise Fitq2FormatError(f"h_diag must be finite with shape ({K},), got {hd.shape}")
+        x_rms = np.sqrt(np.maximum(hd, 1e-8))
+
+    if signs is None:
+        sgn = np.ones(K, dtype=F64)
+    else:
+        sg = np.asarray(signs, dtype=F64)
+        if sg.shape != (K,) or not bool(np.all(np.isfinite(sg))) or bool(np.any(sg == 0.0)):
+            raise Fitq2FormatError(f"signs must be finite non-zero with shape ({K},), got {sg.shape}")
+        sgn = np.where(sg < 0.0, -1.0, 1.0)
+
+    mag = (np.power(x_rms, a)) / (np.power(w_rms, 1.0 - a))
+    mag = np.clip(mag, 1e-6, 1e6)
+    suh = (sgn * mag).astype(F32)
+    inv_suh = (sgn / mag).astype(F32)
+    return suh, inv_suh
+
+
+def _upper_cholesky_damped(h_sym: np.ndarray, damp: float) -> np.ndarray:
+    """Factor ``H_d = U @ U.T`` with upper-triangular ``U`` (fallback to diagonal)."""
+    K = h_sym.shape[0]
+    h_scale = max(float(np.mean(np.diag(h_sym))), 1e-12)
+    eff = float(damp)
+    eye = np.eye(K, dtype=F64)
+    for _ in range(10):
+        try:
+            h_d = h_sym + (eff * h_scale) * eye
+            l_rev = np.linalg.cholesky(h_d[::-1, ::-1])
+            return np.ascontiguousarray(l_rev[::-1, ::-1])
+        except np.linalg.LinAlgError:
+            eff = max(eff * 10.0, 1e-8)
+            if eff > 1.0:
+                break
+    return np.diag(np.sqrt(np.maximum(np.diag(h_sym), 1e-12)))
+
+
+def block_ldlq_hessian_quantize(
+    w_nk: np.ndarray,
+    h_kk: np.ndarray,
+    quant_fn: Any,
+    *,
+    block: int = 16,
+    damp: float = 1e-4,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Block-LDLQ Hessian-weighted error-feedback quantizer (pure NumPy).
+
+    Uses upper-triangular Cholesky factor ``H_d = U @ U.T`` so quantizing block
+    ``c`` with error ``E_c = W_work[:, c] - Q_c`` feeds back
+    ``E_c @ (U_cr @ inv(U_rr))`` into remaining columns ``r``, matching exact
+    GPTQ/LDLQ normal equations. Reports ``raw_h_mse``, ``ldlq_h_mse`` (normalized
+    by ``N * K``), and ``improved``.
+    """
+    W_orig = np.asarray(w_nk, dtype=F64)
+    if W_orig.ndim != 2 or W_orig.shape[0] == 0 or W_orig.shape[1] == 0:
+        raise Fitq2FormatError(f"w_nk must be non-empty 2D, got shape {W_orig.shape}")
+    if not bool(np.all(np.isfinite(W_orig))):
+        raise Fitq2FormatError("w_nk must contain only finite values")
+    N, K = W_orig.shape
+
+    H = np.asarray(h_kk, dtype=F64)
+    if H.shape != (K, K) or not bool(np.all(np.isfinite(H))):
+        raise Fitq2FormatError(f"h_kk must be finite with shape ({K}, {K}), got {H.shape}")
+    if not _is_int(block) or int(block) < 1:
+        raise Fitq2FormatError(f"block must be an integer >= 1, got {block!r}")
+    blk = int(block)
+    dp = float(damp)
+    if not math.isfinite(dp) or dp < 0.0:
+        raise Fitq2FormatError(f"damp must be finite and >= 0.0, got {damp!r}")
+
+    H_sym = 0.5 * (H + H.T)
+    U = _upper_cholesky_damped(H_sym, dp)
+
+    Q_raw = np.empty((N, K), dtype=F64)
+    Q_ldlq = np.empty((N, K), dtype=F64)
+    W_work = W_orig.copy()
+
+    for j in range(0, K, blk):
+        j2 = min(j + blk, K)
+        raw_b = np.asarray(quant_fn(W_orig[:, j:j2].astype(F32)), dtype=F64)
+        if raw_b.shape != (N, j2 - j) or not bool(np.all(np.isfinite(raw_b))):
+            raise Fitq2FormatError(f"quant_fn returned invalid block for slice [{j}:{j2}]")
+        Q_raw[:, j:j2] = raw_b
+
+        q_b = np.asarray(quant_fn(W_work[:, j:j2].astype(F32)), dtype=F64)
+        if q_b.shape != (N, j2 - j) or not bool(np.all(np.isfinite(q_b))):
+            raise Fitq2FormatError(f"quant_fn returned invalid block for slice [{j}:{j2}]")
+        Q_ldlq[:, j:j2] = q_b
+
+        if j2 < K:
+            err_b = W_work[:, j:j2] - q_b
+            u_cr = U[j:j2, j2:K]
+            u_rr = U[j2:K, j2:K]
+            gain = np.linalg.solve(u_rr.T, u_cr.T).T
+            W_work[:, j2:K] += err_b @ gain
+
+    err_raw = W_orig - Q_raw
+    err_ldlq = W_orig - Q_ldlq
+    denom = float(N * K)
+    raw_h_mse = float(np.sum((err_raw @ H_sym) * err_raw) / denom)
+    ldlq_h_mse = float(np.sum((err_ldlq @ H_sym) * err_ldlq) / denom)
+    return Q_ldlq.astype(F32), {
+        "raw_h_mse": raw_h_mse,
+        "ldlq_h_mse": ldlq_h_mse,
+        "improved": 1.0 if ldlq_h_mse < raw_h_mse else 0.0,
+    }
+
+
+def refit_svh_hessian(
+    w_ref: np.ndarray,
+    w_q: np.ndarray,
+    h_kk: np.ndarray,
+    *,
+    ridge: float = 1e-6,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
+    """Closed-form per-row Hessian-weighted LS scale refit with auto-revert.
+
+    Computes ``svh[n] = (w_ref[n]^T H w_q[n]) / (w_q[n]^T H w_q[n] + ridge)``.
+    Reverts individual rows (and globally) to ``1.0`` if H-weighted MSE does not
+    strictly improve.
+    """
+    Wref = np.asarray(w_ref, dtype=F64)
+    Wq = np.asarray(w_q, dtype=F64)
+    if Wref.ndim != 2 or Wref.shape[0] == 0 or Wref.shape[1] == 0:
+        raise Fitq2FormatError(f"w_ref must be non-empty 2D, got shape {Wref.shape}")
+    if Wq.shape != Wref.shape:
+        raise Fitq2FormatError(f"w_q shape {Wq.shape} must match w_ref shape {Wref.shape}")
+    if not bool(np.all(np.isfinite(Wref))) or not bool(np.all(np.isfinite(Wq))):
+        raise Fitq2FormatError("w_ref and w_q must contain only finite values")
+    N, K = Wref.shape
+
+    H = np.asarray(h_kk, dtype=F64)
+    if H.shape != (K, K) or not bool(np.all(np.isfinite(H))):
+        raise Fitq2FormatError(f"h_kk must be finite with shape ({K}, {K}), got {H.shape}")
+    rg = float(ridge)
+    if not math.isfinite(rg) or rg < 0.0:
+        raise Fitq2FormatError(f"ridge must be finite and >= 0.0, got {ridge!r}")
+
+    H_sym = 0.5 * (H + H.T)
+    hq = Wq @ H_sym
+    num = np.sum(Wref * hq, axis=1)
+    den = np.sum(Wq * hq, axis=1)
+    safe_den = np.where(den + rg > rg, den + rg, 1.0)
+    svh_cand = np.where(den + rg > rg, num / safe_den, 1.0)
+
+    e_old = Wref - Wq
+    old_rows = np.sum((e_old @ H_sym) * e_old, axis=1)
+    wq_cand = Wq * svh_cand[:, None]
+    e_new = Wref - wq_cand
+    new_rows = np.sum((e_new @ H_sym) * e_new, axis=1)
+
+    keep = np.isfinite(svh_cand) & (svh_cand > 0.0) & (new_rows < old_rows)
+    svh = np.where(keep, svh_cand, 1.0)
+    w_out = Wq * svh[:, None]
+    e_kept = Wref - w_out
+    denom = float(N * K)
+    old_h_mse = float(np.sum(old_rows) / denom)
+    new_h_mse = float(np.sum((e_kept @ H_sym) * e_kept) / denom)
+
+    if new_h_mse < old_h_mse:
+        svh_f32 = svh.astype(F32)
+        return (Wq.astype(F32) * svh_f32[:, None]).astype(F32), svh_f32, {
+            "old_h_mse": old_h_mse,
+            "new_h_mse": new_h_mse,
+            "improved": 1.0,
+        }
+    return Wq.astype(F32, copy=True), np.ones(N, dtype=F32), {
+        "old_h_mse": old_h_mse,
+        "new_h_mse": old_h_mse,
+        "improved": 0.0,
+    }
+
+
+@dataclass
+class HotColdVocabPlan:
+    """Static frequency-permuted two-tensor LM head plan with Cauchy-Schwarz skip bound."""
+
+    w_hot: np.ndarray
+    w_cold: np.ndarray
+    hot_to_orig: np.ndarray
+    cold_to_orig: np.ndarray
+    orig_to_hot: np.ndarray
+    cold_row_norms: np.ndarray
+    max_cold_norm: float
+    vocab_size: int
+    hot_size: int
+    cold_size: int
+
+
+def split_hot_cold_vocab(
+    w_vk: np.ndarray,
+    freq_scores: np.ndarray,
+    hot_size: int,
+    *,
+    hot_quant_fn: Optional[Any] = None,
+    cold_quant_fn: Optional[Any] = None,
+) -> HotColdVocabPlan:
+    """Partition LM head ``W [V, K]`` into high-precision hot and low-precision cold tensors.
+
+    Stores exact inverse bijections (``hot_to_orig``, ``cold_to_orig``, ``orig_to_hot``)
+    and precomputed ``cold_row_norms`` for exact Cauchy-Schwarz skip gating.
+    """
+    W = np.asarray(w_vk, dtype=F32)
+    if W.ndim != 2 or W.shape[0] == 0 or W.shape[1] == 0:
+        raise Fitq2FormatError(f"w_vk must be non-empty 2D, got shape {W.shape}")
+    if not bool(np.all(np.isfinite(W))):
+        raise Fitq2FormatError("w_vk must contain only finite values")
+    V, K = W.shape
+
+    freq = np.asarray(freq_scores, dtype=F64)
+    if freq.shape != (V,) or not bool(np.all(np.isfinite(freq))):
+        raise Fitq2FormatError(f"freq_scores must be finite with shape ({V},), got {freq.shape}")
+    if not _is_int(hot_size) or int(hot_size) < 0 or int(hot_size) > V:
+        raise Fitq2FormatError(f"hot_size must be an integer in [0, {V}], got {hot_size!r}")
+    h_sz = int(hot_size)
+    c_sz = V - h_sz
+
+    order = np.argsort(-freq, kind="stable")
+    hot_to_orig = order[:h_sz].astype(np.int64, copy=True)
+    cold_to_orig = order[h_sz:].astype(np.int64, copy=True)
+    orig_to_hot = np.full(V, -1, dtype=np.int64)
+    if h_sz > 0:
+        orig_to_hot[hot_to_orig] = np.arange(h_sz, dtype=np.int64)
+
+    w_hot = W[hot_to_orig].copy() if h_sz > 0 else np.empty((0, K), dtype=F32)
+    w_cold = W[cold_to_orig].copy() if c_sz > 0 else np.empty((0, K), dtype=F32)
+
+    if hot_quant_fn is not None and h_sz > 0:
+        w_hot = np.ascontiguousarray(hot_quant_fn(w_hot), dtype=F32)
+        if w_hot.shape != (h_sz, K) or not bool(np.all(np.isfinite(w_hot))):
+            raise Fitq2FormatError("hot_quant_fn returned invalid w_hot")
+    if cold_quant_fn is not None and c_sz > 0:
+        w_cold = np.ascontiguousarray(cold_quant_fn(w_cold), dtype=F32)
+        if w_cold.shape != (c_sz, K) or not bool(np.all(np.isfinite(w_cold))):
+            raise Fitq2FormatError("cold_quant_fn returned invalid w_cold")
+
+    if c_sz > 0:
+        norms_f64 = np.linalg.norm(w_cold.astype(F64), axis=1)
+        cold_row_norms = norms_f64.astype(F32)
+        max_cold_norm = float(np.max(norms_f64))
+    else:
+        cold_row_norms = np.empty(0, dtype=F32)
+        max_cold_norm = 0.0
+
+    return HotColdVocabPlan(
+        w_hot=w_hot,
+        w_cold=w_cold,
+        hot_to_orig=hot_to_orig,
+        cold_to_orig=cold_to_orig,
+        orig_to_hot=orig_to_hot,
+        cold_row_norms=cold_row_norms,
+        max_cold_norm=max_cold_norm,
+        vocab_size=V,
+        hot_size=h_sz,
+        cold_size=c_sz,
+    )
+
+
+def eval_hot_cold_vocab(
+    plan: HotColdVocabPlan,
+    x: np.ndarray,
+    *,
+    cold_gate_margin: Optional[float] = None,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Evaluate hot/cold LM head with exact Cauchy-Schwarz or margin cold-skip gating.
+
+    Skipped cold token logits are filled with ``-inf`` in original vocabulary order.
+    When ``cold_gate_margin is None``, skips cold matvec for row ``m`` iff
+    ``hot_top1 > ||x[m]||_2 * max(cold_row_norms) * (1 + 1e-5)``, guaranteeing 0
+    argmax misses against the full quantized vocab.
+    """
+    X = np.asarray(x, dtype=F64)
+    was_1d = X.ndim == 1
+    if was_1d:
+        X = X[None, :]
+    if X.ndim != 2 or not bool(np.all(np.isfinite(X))):
+        raise Fitq2FormatError("x must be a finite 1D or 2D array")
+    M, K = X.shape
+    expected_k = plan.w_hot.shape[1] if plan.hot_size > 0 else plan.w_cold.shape[1]
+    if K != expected_k:
+        raise Fitq2FormatError(f"x last dim {K} does not match plan dim {expected_k}")
+
+    if cold_gate_margin is not None:
+        margin = float(cold_gate_margin)
+        if not math.isfinite(margin) or margin < 0.0:
+            raise Fitq2FormatError(f"cold_gate_margin must be finite and >= 0.0, got {cold_gate_margin!r}")
+    else:
+        margin = None
+
+    logits_full = np.full((M, plan.vocab_size), -np.inf, dtype=F32)
+    hot_logits_f32: Optional[np.ndarray] = None
+    if plan.hot_size > 0 and M > 0:
+        hot_logits_f32 = (X @ plan.w_hot.astype(F64).T).astype(F32)
+        logits_full[:, plan.hot_to_orig] = hot_logits_f32
+
+    if plan.cold_size == 0:
+        skip_mask = np.ones(M, dtype=bool)
+    elif plan.hot_size == 0 or M == 0:
+        skip_mask = np.zeros(M, dtype=bool)
+    elif margin is None:
+        assert hot_logits_f32 is not None
+        x_norms = np.linalg.norm(X, axis=1)
+        max_cold_ub = x_norms * plan.max_cold_norm * (1.0 + 1e-5)
+        hot_top1 = np.max(hot_logits_f32, axis=1).astype(F64)
+        skip_mask = hot_top1 > max_cold_ub
+    elif plan.hot_size >= 2:
+        assert hot_logits_f32 is not None
+        top2 = np.partition(hot_logits_f32, -2, axis=1)[:, -2:]
+        top2_sorted = np.sort(top2, axis=1)
+        skip_mask = (top2_sorted[:, 1].astype(F64) - top2_sorted[:, 0].astype(F64)) >= margin
+    else:
+        skip_mask = np.zeros(M, dtype=bool)
+
+    eval_idx = np.flatnonzero(~skip_mask)
+    if eval_idx.size > 0 and plan.cold_size > 0:
+        cold_logits_f32 = (X[eval_idx] @ plan.w_cold.astype(F64).T).astype(F32)
+        logits_full[np.ix_(eval_idx, plan.cold_to_orig)] = cold_logits_f32
+
+    top1_orig = np.argmax(logits_full, axis=1).astype(np.int64)
+    cold_skipped = int(np.sum(skip_mask))
+    cold_evaluated = int(M - cold_skipped)
+    cold_skip_frac = float(cold_skipped / M) if M > 0 else 1.0
+    logits_out = logits_full[0] if was_1d else logits_full
+    return logits_out, {
+        "cold_skipped": cold_skipped,
+        "cold_evaluated": cold_evaluated,
+        "cold_skip_frac": cold_skip_frac,
+        "top1_orig": top1_orig,
+    }

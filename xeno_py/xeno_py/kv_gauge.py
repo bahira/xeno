@@ -64,6 +64,8 @@ _XGC1_PREFIX_SIZE = 20
 
 Q3_GROUP = 64
 Q3_BLOCK_BYTES = 26
+FP4_G16_GROUP = 16
+FP4_G16_BLOCK_BYTES = 9
 _Q4_SPEAR_BLOCK_BYTES = 34  # 2 B <u2 FP16 scale + 32 B packed nibbles (4.25 bpe)
 _Q2_SPEAR_BLOCK_BYTES = 18  # 2 B <u2 FP16 scale + 16 B packed 2-bit codes (2.25 bpe)
 
@@ -141,6 +143,7 @@ class KvCodecId(IntEnum):
     Q2_SPEAR = 3
     Q2_SPEAR_LSQ = 4
     Q2_H8 = 5
+    FP4_E2M1_G16 = 6
 
 
 _CODEC_BPE = {
@@ -150,6 +153,7 @@ _CODEC_BPE = {
     KvCodecId.Q2_SPEAR: 2.25,
     KvCodecId.Q2_SPEAR_LSQ: 2.25,
     KvCodecId.Q2_H8: 2.25,
+    KvCodecId.FP4_E2M1_G16: 4.50,
 }
 
 
@@ -744,6 +748,160 @@ def q3_gauss_unpack(
 
 
 # ============================================================================
+# 5b. FP4 E2M1-G16 (4.50 bpe, 9-byte XenoKvFp4G16Block per 16 float32 elements)
+# ============================================================================
+
+def _build_e2m1_levels() -> np.ndarray:
+    nibs = np.arange(16, dtype=np.uint32)
+    m = nibs & np.uint32(7)
+    mag = np.where(
+        m <= np.uint32(1),
+        m * np.uint32(0x3F000000),
+        ((np.uint32(126) + (m >> np.uint32(1))) << np.uint32(23))
+        | ((m & np.uint32(1)) << np.uint32(22)),
+    ).astype(np.uint32)
+    bits = (mag | ((nibs & np.uint32(8)) << np.uint32(28))).astype(np.uint32)
+    return bits.view(np.float32).copy()
+
+
+_E2M1_LEVELS = _build_e2m1_levels()
+_E4M3_SCALE_LUT = (
+    f16_bits_to_f32((np.arange(128, dtype=np.uint16) << np.uint16(7)))
+    * np.float32(256.0)
+).astype(np.float32, copy=False)
+
+
+def e2m1_dequant(nib: Union[np.ndarray, int]) -> np.ndarray:
+    """Dequantize 4-bit IEEE FP4 E2M1 nibbles matching ``xeno_kv_e2m1_dequant_f32``."""
+    arr = np.asarray(nib, dtype=np.uint8) & np.uint8(0x0F)
+    return _E2M1_LEVELS[arr].astype(np.float32, copy=True)
+
+
+def e2m1_quant(x: Union[np.ndarray, float]) -> np.ndarray:
+    """Quantize float32 values to 4-bit IEEE FP4 E2M1 nibbles matching ``xeno_kv_e2m1_quant_u8``."""
+    arr = np.asarray(x, dtype=np.float32)
+    a = np.abs(arr)
+    m = np.where(
+        a < np.float32(0.25),
+        np.uint8(0),
+        np.where(
+            a < np.float32(0.75),
+            np.uint8(1),
+            np.where(
+                a < np.float32(1.25),
+                np.uint8(2),
+                np.where(
+                    a < np.float32(1.75),
+                    np.uint8(3),
+                    np.where(
+                        a < np.float32(2.5),
+                        np.uint8(4),
+                        np.where(
+                            a < np.float32(3.5),
+                            np.uint8(5),
+                            np.where(a < np.float32(5.0), np.uint8(6), np.uint8(7)),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ).astype(np.uint8)
+    sign = np.where(arr < np.float32(0.0), np.uint8(8), np.uint8(0))
+    invalid = np.isnan(arr) | (arr == np.float32(0.0)) | (m == np.uint8(0))
+    return np.where(invalid, np.uint8(0), sign | m).astype(np.uint8)
+
+
+def e4m3_scale_unpack(code: Union[np.ndarray, int]) -> np.ndarray:
+    """Unpack unsigned 7-bit E4M3 scale codes matching ``xeno_kv_e4m3_scale_unpack_f32``."""
+    arr = np.asarray(code, dtype=np.uint8) & np.uint8(0x7F)
+    return _E4M3_SCALE_LUT[arr].astype(np.float32, copy=True)
+
+
+def e4m3_scale_pack(s: Union[np.ndarray, float]) -> np.ndarray:
+    """Pack non-negative float32 scales to 7-bit E4M3 codes matching ``xeno_kv_e4m3_scale_pack_u8``."""
+    arr = np.asarray(s, dtype=np.float32)
+    flat = np.ascontiguousarray(arr).reshape(-1)
+    idx = np.searchsorted(_E4M3_SCALE_LUT[1:], flat, side="left") + 1
+    hi = np.minimum(idx, 127).astype(np.int64)
+    lo = np.maximum(hi - 1, 1)
+    v_lo = _E4M3_SCALE_LUT[lo]
+    v_hi = _E4M3_SCALE_LUT[hi]
+    pick_lo = (hi > 1) & ((flat - v_lo) <= (v_hi - flat))
+    code = np.where(pick_lo, lo, hi).astype(np.uint8)
+    code = np.where(hi == 1, np.uint8(1), code)
+    code = np.where(np.isposinf(flat) | (flat >= np.float32(480.0)), np.uint8(127), code)
+    code = np.where(np.isnan(flat) | (flat <= np.float32(0.0)), np.uint8(0), code)
+    return code.reshape(arr.shape).astype(np.uint8, copy=False)
+
+
+def e2m1_g16_pack(x: np.ndarray) -> bytes:
+    """Pack float32 values into 9-byte ``XenoKvFp4G16Block`` records (4.50 bpe).
+
+    Byte-for-byte identical to ``xeno_kv_fp4_g16_pack_block_f32`` under ``-ffp-contract=off``.
+    """
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if arr.ndim == 0 or (arr.shape[-1] % FP4_G16_GROUP) != 0:
+        raise ValueError(
+            f"Last dimension must be a multiple of {FP4_G16_GROUP}, got shape {arr.shape}"
+        )
+    if arr.size == 0:
+        return b""
+
+    n_blocks = arr.size // FP4_G16_GROUP
+    blk = arr.reshape(n_blocks, FP4_G16_GROUP)
+    abs_safe = np.where(np.isnan(blk), np.float32(0.0), np.abs(blk))
+    amax = np.max(abs_safe, axis=1).astype(np.float32, copy=False)
+    scale_code = e4m3_scale_pack(amax / np.float32(6.0))
+    sc = _E4M3_SCALE_LUT[scale_code]
+    sc_pos = sc > np.float32(0.0)
+    safe_sc = np.where(sc_pos, sc, np.float32(1.0))
+    inv = np.where(sc_pos, np.float32(1.0) / safe_sc, np.float32(0.0)).astype(np.float32, copy=False)
+
+    nib = e2m1_quant(blk * inv[:, None])
+    packed = ((nib[:, 0::2] & np.uint8(0x0F)) | ((nib[:, 1::2] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+
+    out = np.empty((n_blocks, FP4_G16_BLOCK_BYTES), dtype=np.uint8)
+    out[:, 0] = scale_code
+    out[:, 1:FP4_G16_BLOCK_BYTES] = packed
+    return out.tobytes()
+
+
+def e2m1_g16_unpack(
+    data: Union[bytes, bytearray, memoryview],
+    shape: Optional[Tuple[int, ...]] = None,
+) -> np.ndarray:
+    """Unpack 9-byte ``XenoKvFp4G16Block`` records into ``float32`` matching C99."""
+    raw = memoryview(data).cast("B")
+    if (len(raw) % FP4_G16_BLOCK_BYTES) != 0:
+        raise ValueError(
+            f"FP4-E2M1-G16 buffer length must be a multiple of {FP4_G16_BLOCK_BYTES}, got {len(raw)}"
+        )
+    n_blocks = len(raw) // FP4_G16_BLOCK_BYTES
+    n_elems = n_blocks * FP4_G16_GROUP
+    if shape is not None:
+        prod = 1
+        for dim in shape:
+            if not _is_int(dim) or int(dim) < 0:
+                raise ValueError(f"Invalid shape {shape!r}")
+            prod *= int(dim)
+        if prod != n_elems:
+            raise ValueError(f"shape {shape} has {prod} elems, expected {n_elems}")
+
+    if n_blocks == 0:
+        out = np.empty(0, dtype=np.float32)
+        return out.reshape(shape) if shape is not None else out
+
+    blk_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, FP4_G16_BLOCK_BYTES)
+    sc = _E4M3_SCALE_LUT[blk_u8[:, 0] & np.uint8(0x7F)]
+    packed = blk_u8[:, 1:FP4_G16_BLOCK_BYTES]
+    nib = np.empty((n_blocks, FP4_G16_GROUP), dtype=np.uint8)
+    nib[:, 0::2] = packed & np.uint8(0x0F)
+    nib[:, 1::2] = (packed >> np.uint8(4)) & np.uint8(0x0F)
+    out = (_E2M1_LEVELS[nib] * sc[:, None]).astype(np.float32, copy=False).reshape(n_elems)
+    return out.reshape(shape) if shape is not None else out
+
+
+# ============================================================================
 # 6. Q4-SPEAR & Q2-SPEAR Round-Trip Helpers (core/xeno_spear_policy.h)
 # ============================================================================
 
@@ -1118,6 +1276,7 @@ _XGC1_ALLOWED_CODECS = (
     KvCodecId.Q3_GAUSS,
     KvCodecId.Q2_SPEAR,
     KvCodecId.Q2_SPEAR_LSQ,
+    KvCodecId.FP4_E2M1_G16,
 )
 
 _XGC1_META_KEYS = frozenset(
@@ -1239,7 +1398,17 @@ def _validate_cartridge_meta(meta: CartridgeMeta) -> CartridgeMeta:
     if codec not in _XGC1_ALLOWED_CODECS:
         raise ValueError(f"Unsupported XGC1 codec: {codec.name} ({int(codec)})")
 
-    if codec != KvCodecId.FP16:
+    if codec == KvCodecId.FP4_E2M1_G16:
+        if (head_dim % FP4_G16_GROUP) != 0:
+            raise ValueError(
+                f"{codec.name} requires head_dim to be a multiple of {FP4_G16_GROUP}, got {head_dim}"
+            )
+        if rot_block > 0:
+            if not _is_power_of_two(rot_block) or (head_dim % rot_block) != 0:
+                raise ValueError(
+                    f"rot_block={rot_block} must be a power of 2 dividing head_dim={head_dim}"
+                )
+    elif codec != KvCodecId.FP16:
         if (head_dim % Q3_GROUP) != 0:
             raise ValueError(
                 f"{codec.name} requires head_dim to be a multiple of {Q3_GROUP}, got {head_dim}"
@@ -1292,6 +1461,10 @@ def _validate_cartridge_meta(meta: CartridgeMeta) -> CartridgeMeta:
 def _xgc1_tensor_nbytes(n_elems: int, codec: KvCodecId) -> int:
     if codec == KvCodecId.FP16:
         return n_elems * 2
+    if codec == KvCodecId.FP4_E2M1_G16:
+        if (n_elems % FP4_G16_GROUP) != 0:
+            raise ValueError(f"{codec.name} element count {n_elems} is not a multiple of {FP4_G16_GROUP}")
+        return (n_elems // FP4_G16_GROUP) * FP4_G16_BLOCK_BYTES
     if (n_elems % Q3_GROUP) != 0:
         raise ValueError(f"{codec.name} element count {n_elems} is not a multiple of {Q3_GROUP}")
     n_blocks = n_elems // Q3_GROUP
@@ -1307,6 +1480,8 @@ def _xgc1_tensor_nbytes(n_elems: int, codec: KvCodecId) -> int:
 def _xgc1_encode_tensor(arr: np.ndarray, codec: KvCodecId) -> bytes:
     if codec == KvCodecId.FP16:
         return f32_to_f16_bits(arr).astype("<u2", copy=False).tobytes()
+    if codec == KvCodecId.FP4_E2M1_G16:
+        return e2m1_g16_pack(arr)
     if codec == KvCodecId.Q3_GAUSS:
         return q3_gauss_pack(arr)
     if codec == KvCodecId.Q4_SPEAR:
@@ -1325,6 +1500,8 @@ def _xgc1_decode_tensor(raw: memoryview, shape: Tuple[int, ...], codec: KvCodecI
             raise ValueError(f"FP16 buffer length mismatch: expected {n_elems * 2}, got {len(raw)}")
         half_u16 = np.frombuffer(raw, dtype="<u2").copy()
         return f16_bits_to_f32(half_u16).reshape(shape)
+    if codec == KvCodecId.FP4_E2M1_G16:
+        return e2m1_g16_unpack(raw, shape=shape)
     if codec == KvCodecId.Q3_GAUSS:
         return q3_gauss_unpack(raw, shape=shape)
     if codec == KvCodecId.Q4_SPEAR:
@@ -1832,6 +2009,8 @@ def compose_cartridges(
 
 
 __all__ = [
+    "FP4_G16_BLOCK_BYTES",
+    "FP4_G16_GROUP",
     "Q3_BLOCK_BYTES",
     "Q3_GROUP",
     "XGC1_FLAG_CENTER_MU",
@@ -1859,6 +2038,12 @@ __all__ = [
     "codec_bpe",
     "compose_cartridges",
     "crc32c",
+    "e2m1_dequant",
+    "e2m1_g16_pack",
+    "e2m1_g16_unpack",
+    "e2m1_quant",
+    "e4m3_scale_pack",
+    "e4m3_scale_unpack",
     "f16_bits_to_f32",
     "f32_to_f16_bits",
     "identity_a_restore",

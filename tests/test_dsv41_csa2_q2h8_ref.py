@@ -37,6 +37,10 @@ BENCH_SRC = REPO / "core" / "cuda" / "bench_dsv41_csa2_q2h8_cuda.cu"
 CUDA_MAKEFILE = REPO / "core" / "cuda" / "Makefile"
 P4_EVAL_SCRIPT = REPO / "recipes" / "fitq2-dgx-spark" / "eval_csa2_q2h8_receipt.py"
 P4_RUN_SCRIPT = REPO / "recipes" / "dgx-spark" / "run_p4_csa2_q2h8.sh"
+GB10_HEALTH_SCRIPT = REPO / "recipes" / "fitq2-dgx-spark" / "gb10_health.py"
+GB10_ALL_SCRIPT = REPO / "recipes" / "dgx-spark" / "run_all_gb10_validations.sh"
+ENGRAM_ASYNC_HDR = REPO / "core" / "xeno_engram_async.h"
+ENGRAM_ASYNC_TEST = REPO / "tests" / "test_engram_async.c"
 
 NOPE = 448
 DROPE = 64
@@ -875,6 +879,302 @@ def test_p4_makefile_and_runner_static_invariants() -> None:
     assert "--ptxas-log" in sh
 
 
+def _load_gb10_health():
+    spec = importlib.util.spec_from_file_location("gb10_health", GB10_HEALTH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sample_health_snapshot(
+    *,
+    host: str = "spark1",
+    boot_id: str = "11111111-2222-3333-4444-555555555555",
+    pswpout: int = 12,
+    xid_source: str = "dmesg",
+    xid_lines: list[str] | None = None,
+    worker: bool = False,
+) -> dict:
+    lines = list(xid_lines) if xid_lines is not None else []
+    roles = {
+        "head": {
+            "role": "head",
+            "host": host,
+            "boot_id": boot_id,
+            "pswpout": pswpout,
+            "vmstat": {"pswpin": 0, "pswpout": pswpout},
+            "meminfo": {"MemTotal": 127600000, "MemAvailable": 110000000},
+            "xid_source": xid_source,
+            "xid_lines": lines,
+            "xid_count": len(lines),
+        }
+    }
+    if worker:
+        roles["worker"] = {
+            "role": "worker",
+            "host": "spark2",
+            "boot_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "pswpout": pswpout,
+            "vmstat": {"pswpin": 0, "pswpout": pswpout},
+            "meminfo": {"MemTotal": 127600000, "MemAvailable": 110000000},
+            "xid_source": xid_source,
+            "xid_lines": [],
+            "xid_count": 0,
+        }
+    return {"schema_version": 1, "roles": roles}
+
+
+def test_gb10_health_gate_and_env() -> None:
+    mod = _load_gb10_health()
+
+    # Parsers
+    vm = mod.parse_vmstat("pswpin 4\npswpout 19\nbadline\nfoo bar\n")
+    assert vm == {"pswpin": 4, "pswpout": 19}
+    mi = mod.parse_meminfo("MemTotal:       127600000 kB\nMemAvailable:   110000000 kB\n")
+    assert mi == {"MemTotal": 127600000, "MemAvailable": 110000000}
+    xids = mod.parse_xid_lines(
+        "[1.0] normal kernel msg\n"
+        "[2.0] NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n"
+        "NVRM: Xid (0000:02:00): 31, Ch 00000010\n"
+    )
+    assert len(xids) == 2
+    assert "79" in xids[0] and "31" in xids[1]
+
+    # UMA hygiene env dict & mutability isolation
+    env = mod.gb10_uma_hygiene_env()
+    assert env == {
+        "MALLOC_ARENA_MAX": "2",
+        "MALLOC_MMAP_THRESHOLD_": "131072",
+        "MALLOC_TRIM_THRESHOLD_": "131072",
+        "NCCL_MAX_NCHANNELS": "4",
+        "NCCL_BUFFSIZE": "2097152",
+        "NCCL_PROTO": "Simple",
+    }
+    env["MALLOC_ARENA_MAX"] = "99"
+    assert mod.gb10_uma_hygiene_env()["MALLOC_ARENA_MAX"] == "2"
+
+    # Clean pass (delta_pswpout == 0, delta_xid == 0)
+    b = _sample_health_snapshot(pswpout=5, xid_lines=["[1.0] NVRM: Xid (PCI:0000:01:00): 13, old"])
+    a = _sample_health_snapshot(pswpout=5, xid_lines=["[1.0] NVRM: Xid (PCI:0000:01:00): 13, old"])
+    r = mod.evaluate_gb10_health(b, a)
+    assert r["ok"] is True
+    assert r["roles"] == ["head"]
+    assert r["checks"]["head"]["delta_pswpout"] == 0
+    assert r["checks"]["head"]["delta_xid"] == 0
+
+    # Log rotation tolerance: old Xid disappeared, zero new Xids -> PASS
+    a_rot = _sample_health_snapshot(pswpout=5, xid_lines=[])
+    r_rot = mod.evaluate_gb10_health(b, a_rot)
+    assert r_rot["ok"] is True
+    assert r_rot["checks"]["head"]["delta_xid"] == 0
+
+    # Swap activity > 0 -> FAIL
+    a_swap = _sample_health_snapshot(pswpout=6, xid_lines=["[1.0] NVRM: Xid (PCI:0000:01:00): 13, old"])
+    assert mod.evaluate_gb10_health(b, a_swap)["ok"] is False
+
+    # Counter reset / negative delta -> FAIL
+    a_rst = _sample_health_snapshot(pswpout=4, xid_lines=["[1.0] NVRM: Xid (PCI:0000:01:00): 13, old"])
+    assert mod.evaluate_gb10_health(b, a_rst)["ok"] is False
+
+    # Missing pswpout -> FAIL
+    a_miss = _sample_health_snapshot(pswpout=5)
+    a_miss["roles"]["head"]["pswpout"] = None
+    a_miss["roles"]["head"]["vmstat"] = {}
+    assert mod.evaluate_gb10_health(b, a_miss)["ok"] is False
+
+    # New Xid line -> FAIL
+    a_xid = _sample_health_snapshot(
+        pswpout=5,
+        xid_lines=[
+            "[1.0] NVRM: Xid (PCI:0000:01:00): 13, old",
+            "[9.0] NVRM: Xid (PCI:0000:01:00): 79, new",
+        ],
+    )
+    r_xid = mod.evaluate_gb10_health(b, a_xid)
+    assert r_xid["ok"] is False and r_xid["checks"]["head"]["delta_xid"] == 1
+
+    # Repeated identical Xid line increasing count -> FAIL
+    a_dup = _sample_health_snapshot(
+        pswpout=5,
+        xid_lines=[
+            "[1.0] NVRM: Xid (PCI:0000:01:00): 13, old",
+            "[1.0] NVRM: Xid (PCI:0000:01:00): 13, old",
+        ],
+    )
+    assert mod.evaluate_gb10_health(b, a_dup)["ok"] is False
+
+    # boot_id change & empty boot_id -> FAIL
+    assert mod.evaluate_gb10_health(b, _sample_health_snapshot(boot_id="99999999-2222-3333-4444-555555555555"))["ok"] is False
+    assert mod.evaluate_gb10_health(_sample_health_snapshot(boot_id=""), _sample_health_snapshot(boot_id=""))["ok"] is False
+
+    # Unreadable / unavailable logs & source switch -> FAIL
+    assert mod.evaluate_gb10_health(
+        _sample_health_snapshot(xid_source="unavailable"),
+        _sample_health_snapshot(xid_source="unavailable"),
+    )["ok"] is False
+    assert mod.evaluate_gb10_health(
+        _sample_health_snapshot(xid_source="dmesg"),
+        _sample_health_snapshot(xid_source="journalctl"),
+    )["ok"] is False
+
+    # Role mismatch & host mismatch -> FAIL
+    assert mod.evaluate_gb10_health(
+        _sample_health_snapshot(worker=False),
+        _sample_health_snapshot(worker=True),
+    )["ok"] is False
+    assert mod.evaluate_gb10_health(
+        _sample_health_snapshot(host="spark1"),
+        _sample_health_snapshot(host="spark1-renamed"),
+    )["ok"] is False
+
+    # CLI check exit codes
+    with tempfile.TemporaryDirectory(prefix="xeno_health_cli_") as td_str:
+        td = Path(td_str)
+        pb = td / "before.json"
+        pa_ok = td / "after_ok.json"
+        pa_bad = td / "after_bad.json"
+        pb.write_text(json.dumps(b), encoding="utf-8", newline="\n")
+        pa_ok.write_text(json.dumps(a_rot), encoding="utf-8", newline="\n")
+        pa_bad.write_text(json.dumps(a_swap), encoding="utf-8", newline="\n")
+        p_ok = subprocess.run(
+            [sys.executable, str(GB10_HEALTH_SCRIPT), "check", "--before", str(pb), "--after", str(pa_ok)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ok.returncode == 0
+        p_bad = subprocess.run(
+            [sys.executable, str(GB10_HEALTH_SCRIPT), "check", "--before", str(pb), "--after", str(pa_bad)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_bad.returncode == 1
+
+
+def test_p4_eval_health_integration() -> None:
+    mod = _load_p4_evaluator()
+    data = _sample_q2h8_receipt()
+    ref = _sample_ref_kv_receipt()
+    hb = _sample_health_snapshot(pswpout=7)
+    ha_ok = _sample_health_snapshot(pswpout=7)
+    ha_bad = _sample_health_snapshot(pswpout=8)
+
+    # Backward compatible when omitted
+    res_none = mod.evaluate_csa2_q2h8_receipt(data, ref_kv_data=ref, print_table=False)
+    assert res_none["ok"] is True and res_none["health"] is None
+
+    # Clean health pass
+    res_ok = mod.evaluate_csa2_q2h8_receipt(
+        data, ref_kv_data=ref, health_before=hb, health_after=ha_ok, print_table=False
+    )
+    assert res_ok["ok"] is True and res_ok["health"]["ok"] is True
+
+    # Failing health hard-fails receipt
+    res_bad = mod.evaluate_csa2_q2h8_receipt(
+        data, ref_kv_data=ref, health_before=hb, health_after=ha_bad, print_table=False
+    )
+    assert res_bad["ok"] is False and res_bad["fail"] == 1 and res_bad["health"]["ok"] is False
+
+    # Only one snapshot supplied -> fail-closed
+    res_half = mod.evaluate_csa2_q2h8_receipt(
+        data, ref_kv_data=ref, health_before=hb, print_table=False
+    )
+    assert res_half["ok"] is False and res_half["fail"] == 1 and res_half["health"]["ok"] is False
+
+    # CLI flags
+    with tempfile.TemporaryDirectory(prefix="xeno_eval_h_") as td_str:
+        td = Path(td_str)
+        rp = td / "r.json"
+        rf = td / "ref.json"
+        fb = td / "hb.json"
+        fa_ok = td / "ha_ok.json"
+        fa_bad = td / "ha_bad.json"
+        rp.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+        rf.write_text(json.dumps(ref), encoding="utf-8", newline="\n")
+        fb.write_text(json.dumps(hb), encoding="utf-8", newline="\n")
+        fa_ok.write_text(json.dumps(ha_ok), encoding="utf-8", newline="\n")
+        fa_bad.write_text(json.dumps(ha_bad), encoding="utf-8", newline="\n")
+
+        p_ok = subprocess.run(
+            [sys.executable, str(P4_EVAL_SCRIPT), str(rp), "--ref-kv", str(rf),
+             "--health-before", str(fb), "--health-after", str(fa_ok)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ok.returncode == 0
+        p_bad = subprocess.run(
+            [sys.executable, str(P4_EVAL_SCRIPT), str(rp), "--ref-kv", str(rf),
+             "--health-before", str(fb), "--health-after", str(fa_bad)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_bad.returncode == 1
+        p_half = subprocess.run(
+            [sys.executable, str(P4_EVAL_SCRIPT), str(rp), "--ref-kv", str(rf),
+             "--health-before", str(fb)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_half.returncode == 1
+
+
+def test_csa2_ptx_l2_eviction_hints() -> None:
+    text = CUDA_SRC.read_text(encoding="utf-8")
+    assert "xeno_csa2_ld_evict_first_u16" in text
+    assert "xeno_csa2_ld_evict_last_f32" in text
+    assert "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800" in text
+    assert "ld.global.nc.L1::evict_first.b16" in text
+    assert "ld.global.nc.L1::evict_last.f32" in text
+    code = _strip_comments(text)
+    h1 = _extract_func_body(code, "xeno_csa2_ld_evict_first_u16")
+    h2 = _extract_func_body(code, "xeno_csa2_ld_evict_last_f32")
+    assert "return *p;" in h1 and "return *p;" in h2
+    attn_body = _extract_func_body(code, "xeno_csa2_q2h8_attend_splitk_kernel")
+    assert "xeno_csa2_ld_evict_last_f32(&qg[0])" in attn_body
+    assert "xeno_csa2_ld_evict_last_f32(&qg[1])" in attn_body
+    assert "xeno_csa2_ld_evict_first_u16(&b_cd[" in attn_body
+    assert "xeno_csa2_ld_evict_first_u16(&b_kp[" in attn_body
+
+
+def test_gb10_scripts_lf_and_static_checks() -> None:
+    for p in (GB10_HEALTH_SCRIPT, P4_RUN_SCRIPT, GB10_ALL_SCRIPT, ENGRAM_ASYNC_HDR, ENGRAM_ASYNC_TEST):
+        assert b"\r" not in p.read_bytes(), f"{p.name} must use strict LF line endings"
+
+    p4 = P4_RUN_SCRIPT.read_text(encoding="utf-8")
+    for tok in (
+        "MALLOC_ARENA_MAX=2",
+        "MALLOC_MMAP_THRESHOLD_=131072",
+        "MALLOC_TRIM_THRESHOLD_=131072",
+        "NCCL_MAX_NCHANNELS=4",
+        "NCCL_BUFFSIZE=2097152",
+        "NCCL_PROTO=Simple",
+        "gb10_health.py snapshot",
+        "--health-before",
+        "--health-after",
+        "SKIP_HEALTH",
+    ):
+        assert tok in p4, f"Missing token {tok!r} in run_p4_csa2_q2h8.sh"
+
+    all_sh = GB10_ALL_SCRIPT.read_text(encoding="utf-8")
+    assert all_sh.startswith("#!/usr/bin/env bash\n")
+    for tok in (
+        "set -euo pipefail",
+        "trap ",
+        "MALLOC_ARENA_MAX=2",
+        "MALLOC_MMAP_THRESHOLD_=131072",
+        "MALLOC_TRIM_THRESHOLD_=131072",
+        "NCCL_MAX_NCHANNELS=4",
+        "NCCL_BUFFSIZE=2097152",
+        "NCCL_PROTO=Simple",
+        "gb10_health.py snapshot",
+        "gb10_health.py check",
+        "run_p4_csa2_q2h8.sh",
+        "test_engram_async",
+        "test_kv_gauge",
+        "test_dyadic_kv",
+        "test_dflash_tree",
+        "-std=c99 -O3 -DNDEBUG -Icore",
+        "-pthread",
+        "sha256sum",
+    ):
+        assert tok in all_sh, f"Missing token {tok!r} in run_all_gb10_validations.sh"
+
+
 if __name__ == "__main__":
     test_csa2_q2h8_bytes_budget()
     test_csa2_q2h8_identity_a_and_quality()
@@ -887,4 +1187,8 @@ if __name__ == "__main__":
     test_p4_eval_hard_failures_and_ptxas()
     test_p4_eval_cli_exit_codes()
     test_p4_makefile_and_runner_static_invariants()
+    test_gb10_health_gate_and_env()
+    test_p4_eval_health_integration()
+    test_csa2_ptx_l2_eviction_hints()
+    test_gb10_scripts_lf_and_static_checks()
     print("ALL CSA2 Q2-H8 REFERENCE TESTS PASS")

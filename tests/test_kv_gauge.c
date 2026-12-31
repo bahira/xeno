@@ -440,12 +440,122 @@ static void test_rope_prefix_gauge_shift(void) {
     free(k_back); free(k_sh); free(k_p1); free(k_p0); free(raw);
 }
 
+static void test_fp4_e2m1_g16(void) {
+    CHECK(sizeof(XenoKvFp4G16Block) == 9u);
+    CHECK(fabs(xeno_kv_codec_bpe(XENO_KV_CODEC_FP4_E2M1_G16) - 4.50) < 1e-9);
+
+    /* All 16 IEEE FP4 E2M1 nibbles */
+    static const float E2M1_REF[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    for (uint8_t nib = 0u; nib < 16u; ++nib) {
+        const float v = xeno_kv_e2m1_dequant_f32(nib);
+        CHECK(v == E2M1_REF[nib]);
+        uint32_t vb, rb;
+        memcpy(&vb, &v, 4u);
+        memcpy(&rb, &E2M1_REF[nib], 4u);
+        CHECK(vb == rb);
+        const uint8_t q = xeno_kv_e2m1_quant_u8(v);
+        if ((nib & 7u) == 0u) CHECK(q == 0u);
+        else CHECK(q == nib);
+    }
+    /* NaN, zero, negative-zero, and midpoint checks */
+    const float nan_v = (float)(0.0 / 0.0);
+    CHECK(xeno_kv_e2m1_quant_u8(nan_v) == 0u);
+    CHECK(xeno_kv_e2m1_quant_u8(0.0f) == 0u);
+    CHECK(xeno_kv_e2m1_quant_u8(-0.0f) == 0u);
+    CHECK(xeno_kv_e2m1_quant_u8(-0.1f) == 0u);
+    CHECK(xeno_kv_e2m1_quant_u8(-0.25f) == 9u);
+    CHECK(xeno_kv_e2m1_quant_u8(0.24f) == 0u);
+    CHECK(xeno_kv_e2m1_quant_u8(0.25f) == 1u);
+    CHECK(xeno_kv_e2m1_quant_u8(0.75f) == 2u);
+    CHECK(xeno_kv_e2m1_quant_u8(1.25f) == 3u);
+    CHECK(xeno_kv_e2m1_quant_u8(1.75f) == 4u);
+    CHECK(xeno_kv_e2m1_quant_u8(2.5f) == 5u);
+    CHECK(xeno_kv_e2m1_quant_u8(3.5f) == 6u);
+    CHECK(xeno_kv_e2m1_quant_u8(5.0f) == 7u);
+    CHECK(xeno_kv_e2m1_quant_u8(-99.0f) == 15u);
+
+    /* All 128 unsigned 7-bit E4M3 scale codes: finite, non-negative, strictly monotone */
+    float prev = -1.0f;
+    for (uint8_t c = 0u; c < 128u; ++c) {
+        const float sc = xeno_kv_e4m3_scale_unpack_f32(c);
+        CHECK(isfinite(sc) && sc >= 0.0f && sc > prev);
+        prev = sc;
+        if (c == 0u) CHECK(sc == 0.0f);
+        if (c == 127u) CHECK(sc == 480.0f);
+        if (c >= 1u) CHECK(xeno_kv_e4m3_scale_pack_u8(sc) == c);
+    }
+    CHECK(xeno_kv_e4m3_scale_pack_u8(0.0f) == 0u);
+    CHECK(xeno_kv_e4m3_scale_pack_u8(-0.0f) == 0u);
+    CHECK(xeno_kv_e4m3_scale_pack_u8(-3.0f) == 0u);
+    CHECK(xeno_kv_e4m3_scale_pack_u8(nan_v) == 0u);
+    CHECK(xeno_kv_e4m3_scale_pack_u8((float)(1.0 / 0.0)) == 127u);
+    CHECK(xeno_kv_e4m3_scale_pack_u8(1000.0f) == 127u);
+    CHECK(xeno_kv_e4m3_scale_pack_u8(1e-6f) == 1u);
+
+    /* Pack/unpack edge cases */
+    XenoKvFp4G16Block blk;
+    float in16[16], out16[16];
+    for (uint32_t j = 0u; j < 16u; ++j) in16[j] = (j & 1u) ? -0.0f : 0.0f;
+    xeno_kv_fp4_g16_pack_block_f32(in16, &blk);
+    CHECK(blk.scale_e4m3 == 0u);
+    xeno_kv_fp4_g16_unpack_block_f32(&blk, out16);
+    for (uint32_t j = 0u; j < 16u; ++j) CHECK(out16[j] == 0.0f);
+
+    /* Outlier + NaN + subnormal block must stay finite */
+    for (uint32_t j = 0u; j < 16u; ++j) in16[j] = 1e-38f * (float)(j + 1u);
+    in16[0] = 2880.0f;
+    in16[1] = -2880.0f;
+    in16[2] = nan_v;
+    xeno_kv_fp4_g16_pack_block_f32(in16, &blk);
+    CHECK(blk.scale_e4m3 == 127u);
+    xeno_kv_fp4_g16_unpack_block_f32(&blk, out16);
+    CHECK(out16[0] == 2880.0f && out16[1] == -2880.0f && out16[2] == 0.0f);
+    for (uint32_t j = 0u; j < 16u; ++j) CHECK(isfinite(out16[j]));
+
+    /* Round-trip subnormal-only block stays finite */
+    for (uint32_t j = 0u; j < 16u; ++j) in16[j] = (j % 2u == 0u ? 1.0f : -1.0f) * 1e-40f;
+    xeno_kv_fp4_g16_pack_block_f32(in16, &blk);
+    xeno_kv_fp4_g16_unpack_block_f32(&blk, out16);
+    for (uint32_t j = 0u; j < 16u; ++j) CHECK(isfinite(out16[j]) && out16[j] == 0.0f);
+
+    /* head_dim=16 valid, head_dim=20 rejected */
+    float row16[16], row16_out[16], row20[20], row20_out[20];
+    for (uint32_t j = 0u; j < 16u; ++j) row16[j] = rng_gauss_f32() * 2.0f;
+    for (uint32_t j = 0u; j < 20u; ++j) row20[j] = rng_gauss_f32();
+    CHECK(xeno_kv_gauge_quant_dequant_f32(row16, NULL, row16_out, 1u, 16u, XENO_KV_CODEC_FP4_E2M1_G16, 0u, 0u, 0) == 0);
+    CHECK(xeno_kv_gauge_quant_dequant_f32(row20, NULL, row20_out, 1u, 20u, XENO_KV_CODEC_FP4_E2M1_G16, 0u, 0u, 0) == -1);
+
+    /* Gauge round-trip SNR with/without mu + FWHT64 */
+    const uint32_t N = 256u, hd = 128u;
+    float *X = (float *)malloc((size_t)N * hd * sizeof(float));
+    float *Y_raw = (float *)malloc((size_t)N * hd * sizeof(float));
+    float *Y_rot = (float *)malloc((size_t)N * hd * sizeof(float));
+    float *mu = (float *)malloc((size_t)hd * sizeof(float));
+    CHECK(X && Y_raw && Y_rot && mu);
+    for (uint32_t i = 0u; i < hd; ++i) mu[i] = 8.0f + rng_gauss_f32() * 2.0f;
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t i = 0u; i < hd; ++i) X[(size_t)r * hd + i] = mu[i] + rng_gauss_f32();
+    }
+    CHECK(xeno_kv_gauge_quant_dequant_f32(X, NULL, Y_raw, N, hd, XENO_KV_CODEC_FP4_E2M1_G16, 0u, 0u, 0) == 0);
+    CHECK(xeno_kv_gauge_quant_dequant_f32(X, mu, Y_rot, N, hd, XENO_KV_CODEC_FP4_E2M1_G16, 64u, 0x58454E4FULL, 1) == 0);
+    const double snr_raw = sqnr_db(X, Y_raw, (size_t)N * hd);
+    const double snr_rot = sqnr_db(X, Y_rot, (size_t)N * hd);
+    CHECK(snr_raw > 14.0);
+    CHECK(snr_rot > snr_raw + 5.0);
+    printf("  fp4_e2m1_g16_snr: raw=%.2f mu+FWHT64=%.2f dB\n", snr_raw, snr_rot);
+    free(X); free(Y_raw); free(Y_rot); free(mu);
+}
+
 int main(void) {
     printf("=== test_kv_gauge (AVX2=%d) ===\n", XENO_KVG_USE_AVX2);
     test_rope_full_and_partial();
     test_nope_softmax_invariance_and_identity_a();
     test_block_fwht_partial_rope_decoupling();
     test_codecs_and_gauge_roundtrip();
+    test_fp4_e2m1_g16();
     test_xgv1_hostile();
     test_rope_prefix_gauge_shift();
     printf("RESULTS: checks=%d fails=%d\n", g_checks, g_fails);
