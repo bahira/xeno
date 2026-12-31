@@ -245,6 +245,8 @@ def test_csa2_q2h8_bench_and_makefile_invariants() -> None:
     assert "bench_dsv41_csa2_q2h8_cuda:" in makefile
     assert re.search(r"^all:.*\bbench_dsv41_csa2_q2h8_cuda\b", makefile, flags=re.MULTILINE)
     assert re.search(r"^\s*rm\s+-f.*\bbench_dsv41_csa2_q2h8_cuda\b", makefile, flags=re.MULTILINE)
+    for token in ("xeno_duel_h8_lut_2kib_kernel", "xeno_duel_e8_branchless_kernel", "lut_vs_analytical_duel"):
+        assert token in bench_code, f"Missing duel benchmark token {token}"
 
 
 if __name__ == "__main__":
