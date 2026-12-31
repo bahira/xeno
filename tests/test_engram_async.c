@@ -14,7 +14,6 @@
 #include <string.h>
 
 #if defined(_WIN32)
-  #include <fcntl.h>
   #include <process.h>
   #define EA_GETPID() ((unsigned long)_getpid())
 #else
@@ -106,11 +105,6 @@ int main(void) {
     uint8_t hdr[XNF8_HEADER_BYTES];
     uint32_t g;
     int rc;
-
-#if defined(_WIN32)
-    /* core/xeno_fp8.c calls open()/write() without O_BINARY; ensure binary mode on Windows. */
-    (void)_set_fmode(_O_BINARY);
-#endif
 
     memset(&xf, 0, sizeof(xf));
     xf.fd = -1;
