@@ -203,6 +203,104 @@ static float h8_time_ms(cudaStream_t stream, Fn fn, int warmup, int iters) {
     return ms / (float)iters;
 }
 
+/* Micro-benchmark duel: XENO H8 2 KiB __shared__ LUT vs switch-free analytical 240-root E8. */
+__global__ void xeno_duel_h8_lut_2kib_kernel(
+    const uint16_t *__restrict__ d_codes,
+    const __half   *__restrict__ d_scales,
+    const uint2    *__restrict__ d_lut,
+    const float    *__restrict__ d_q,
+    uint32_t n_tokens,
+    float          *__restrict__ d_out
+) {
+    __shared__ uint2 s_lut[XENO_H8_LUT_SIZE];
+    __shared__ float s_q[CSA2_H8_NOPE];
+    for (uint32_t i = threadIdx.x; i < XENO_H8_LUT_SIZE; i += blockDim.x) {
+        s_lut[i] = d_lut[i];
+    }
+    for (uint32_t i = threadIdx.x; i < CSA2_H8_NOPE; i += blockDim.x) {
+        s_q[i] = d_q[i];
+    }
+    __syncthreads();
+
+    uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tokens) return;
+    const uint16_t *row_c = d_codes + (size_t)t * CSA2_H8_BLOCKS;
+    const __half   *row_s = d_scales + (size_t)t * CSA2_H8_SC_HALF;
+    float total = 0.0f;
+    for (uint32_t b = 0u; b < CSA2_H8_BLOCKS; ++b) {
+        uint16_t code = row_c[b];
+        float gsc = __half2float(row_s[b >> 3]);
+        uint2 p = s_lut[code & 0xFFu];
+        uint32_t s7 = (code >> 8) & 0x7Fu;
+        int u0 = (int)(p.x & 0xFFu);         if (s7 & 1u)  u0 = -u0;
+        int u1 = (int)((p.x >> 8) & 0xFFu);  if (s7 & 2u)  u1 = -u1;
+        int u2 = (int)((p.x >> 16) & 0xFFu); if (s7 & 4u)  u2 = -u2;
+        int u3 = (int)((p.x >> 24) & 0xFFu); if (s7 & 8u)  u3 = -u3;
+        int u4 = (int)(p.y & 0xFFu);         if (s7 & 16u) u4 = -u4;
+        int u5 = (int)((p.y >> 8) & 0xFFu);  if (s7 & 32u) u5 = -u5;
+        int u6 = (int)((p.y >> 16) & 0xFFu); if (s7 & 64u) u6 = -u6;
+        int u7a = (int)((p.y >> 24) & 0xFFu);
+        int u7 = (((u0 + u1 + u2 + u3 + u4 + u5 + u6 + u7a) & 3) == 0) ? u7a : -u7a;
+        float sc = ((code & 0x8000u) ? XENO_H8_S1 : XENO_H8_S0) * 0.5f * gsc;
+        const float *qb = s_q + b * 8u;
+        float dot = (float)u0 * qb[0] + (float)u1 * qb[1] + (float)u2 * qb[2] + (float)u3 * qb[3]
+                  + (float)u4 * qb[4] + (float)u5 * qb[5] + (float)u6 * qb[6] + (float)u7 * qb[7];
+        total = fmaf(sc, dot, total);
+    }
+    d_out[t] = total;
+}
+
+__global__ void xeno_duel_e8_branchless_kernel(
+    const uint8_t  *__restrict__ d_e8_codes,
+    const __half   *__restrict__ d_scales,
+    const float    *__restrict__ d_q,
+    uint32_t n_tokens,
+    float          *__restrict__ d_out
+) {
+    __shared__ float s_q[CSA2_H8_NOPE];
+    for (uint32_t i = threadIdx.x; i < CSA2_H8_NOPE; i += blockDim.x) {
+        s_q[i] = d_q[i];
+    }
+    __syncthreads();
+
+    uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tokens) return;
+    const uint8_t *row_c = d_e8_codes + (size_t)t * CSA2_H8_BLOCKS;
+    const __half  *row_s = d_scales + (size_t)t * CSA2_H8_SC_HALF;
+    const uint32_t s2_bits = __float_as_uint(0.7071067811865475f);
+    const uint32_t s8_bits = __float_as_uint(0.3535533905932738f);
+    float total = 0.0f;
+    for (uint32_t b = 0u; b < CSA2_H8_BLOCKS; ++b) {
+        uint32_t idx = (uint32_t)row_c[b];
+        if (idx >= 240u) idx -= 240u;
+        float gsc = __half2float(row_s[b >> 3]);
+        uint32_t pid = idx >> 2;
+        uint32_t pid_c = (pid < 28u) ? pid : 0u;
+        uint32_t a = (uint32_t)(pid_c >= 7u)  + (uint32_t)(pid_c >= 13u)
+                   + (uint32_t)(pid_c >= 18u) + (uint32_t)(pid_c >= 22u)
+                   + (uint32_t)(pid_c >= 25u) + (uint32_t)(pid_c >= 27u);
+        uint32_t bb = pid_c + a + 1u - ((a * (15u - a)) >> 1);
+        uint32_t va = s2_bits | ((idx & 1u) << 31);
+        uint32_t vb = s2_bits | (((idx >> 1) & 1u) << 31);
+        uint32_t eq_a = 1u << a;
+        uint32_t eq_b = 1u << bb;
+        uint32_t m = (idx - 112u) & 0x7Fu;
+        uint32_t full_mask = m | (((uint32_t)__popc(m) & 1u) << 7);
+        bool is_b = (idx >= 112u);
+        const float *qb = s_q + b * 8u;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t bit = 1u << c;
+            uint32_t out_a = ((eq_a & bit) ? va : 0u) | ((eq_b & bit) ? vb : 0u);
+            uint32_t out_b = s8_bits | (((full_mask >> c) & 1u) << 31);
+            dot = fmaf(__uint_as_float(is_b ? out_b : out_a), qb[c], dot);
+        }
+        total = fmaf(gsc, dot, total);
+    }
+    d_out[t] = total;
+}
+
 int main(void) {
     cudaDeviceProp prop;
     CSA2_H8_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -389,9 +487,42 @@ int main(void) {
                ms * 1000.0f, eff_gbs, raw_gbs);
         printf("    }%s\n", (ci + 1 < sizeof(cfgs) / sizeof(cfgs[0])) ? "," : "");
     }
-    printf("  ]\n");
+    printf("  ],\n");
+
+    /* 3. Built-in decode micro-benchmark duel: H8 2 KiB shared LUT vs branchless analytical E8. */
+    const uint32_t duel_blocks = T_max * CSA2_H8_BLOCKS;
+    std::vector<uint8_t> h_e8_codes(duel_blocks);
+    for (uint32_t i = 0u; i < duel_blocks; ++i) h_e8_codes[i] = (uint8_t)(h8_xs32(&rng) % 240u);
+    uint8_t *d_e8_codes = nullptr;
+    float *d_duel_out = nullptr;
+    CSA2_H8_CHECK(cudaMalloc(&d_e8_codes, h_e8_codes.size() * sizeof(uint8_t)));
+    CSA2_H8_CHECK(cudaMalloc(&d_duel_out, (size_t)T_max * sizeof(float)));
+    CSA2_H8_CHECK(cudaMemcpyAsync(d_e8_codes, h_e8_codes.data(), h_e8_codes.size(), cudaMemcpyHostToDevice, stream));
+
+    const uint32_t duel_threads = 256u;
+    const uint32_t duel_grid = (T_max + duel_threads - 1u) / duel_threads;
+    float h8_lut_ms = h8_time_ms(stream, [&]() {
+        xeno_duel_h8_lut_2kib_kernel<<<duel_grid, duel_threads, 0, stream>>>(
+            d_codes, d_scales, d_lut, d_qn, T_max, d_duel_out
+        );
+    }, 10, 50);
+    float e8_ana_ms = h8_time_ms(stream, [&]() {
+        xeno_duel_e8_branchless_kernel<<<duel_grid, duel_threads, 0, stream>>>(
+            d_e8_codes, d_scales, d_qn, T_max, d_duel_out
+        );
+    }, 10, 50);
+    CSA2_H8_CHECK(cudaGetLastError());
+
+    printf("  \"lut_vs_analytical_duel\": {\n");
+    printf("    \"n_tokens\": %u,\n", T_max);
+    printf("    \"n_blocks_8d\": %u,\n", duel_blocks);
+    printf("    \"h8_lut_2kib_us\": %.3f,\n", h8_lut_ms * 1000.0f);
+    printf("    \"e8_branchless_analytical_us\": %.3f,\n", e8_ana_ms * 1000.0f);
+    printf("    \"lut_speedup_vs_analytical_x\": %.4f\n", (double)e8_ana_ms / (double)fmaxf(h8_lut_ms, 1e-9f));
+    printf("  }\n");
     printf("}\n");
 
+    cudaFree(d_e8_codes); cudaFree(d_duel_out);
     cudaFree(d_lut); cudaFree(d_mu_c); cudaFree(d_in_nope); cudaFree(d_in_kpe);
     cudaFree(d_codes); cudaFree(d_scales); cudaFree(d_kpe_cache);
     cudaFree(d_codes_nomu); cudaFree(d_scales_nomu); cudaFree(d_kpe_nomu);

@@ -115,6 +115,7 @@ make -C core/cuda ARCH=sm_121 libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q
 **Critères GO / NO-GO stricts (comparaison directe avec `./core/cuda/bench_dsv41_csa2_kv_cuda`) :**
 - Invariants obligatoires : `zero_copy = 0`, `parity_pass = true`, `parity_with_mu_attn_cos >= 0.99`, `parity_with_mu_attn_cos > parity_no_mu_attn_cos`, `0` `cudaMalloc` / `cudaDeviceSynchronize` interne dans la `.so`.
 - Comparer les 4 configurations standard (`Hq=32/T=4096`, `Hq=128/T=4096`, `Hq=128/T=16384`, `Hq=128/T=16384 sparse n_active=2048`) contre `FP8 584 B/tok` et `Q4-SPEAR 368 B/tok`.
+- Relever aussi l'objet JSON intégré **`lut_vs_analytical_duel`** (`16384 × 56 = 917 504` blocs 8D) opposant le décodage **`H8 LUT 2 KiB __shared__`** (`h8_lut_2kib_us`) au décodage **`phase_e8` analytique *branchless* sans LUT** (`e8_branchless_analytical_us`).
 - **Règle d'honnêteté :** classer explicitement **`NO-GO`** dans le receipt toute configuration L2-warm où `Q2-H8 256 B/tok` est plus lent que `Q4-SPEAR 368 B/tok` ou `FP8 584 B/tok`.
 
 ---
