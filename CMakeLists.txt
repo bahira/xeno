@@ -537,6 +537,10 @@ if(NOT WIN32)
     add_executable(test_xnf8 tests/test_xnf8.c)
     target_link_libraries(test_xnf8 PRIVATE xeno_fp8 xeno_compile_opts Threads::Threads)
     add_test(NAME xnf8_lossless_fp8_ue8m0 COMMAND test_xnf8)
+
+    add_executable(test_engram_async tests/test_engram_async.c)
+    target_link_libraries(test_engram_async PRIVATE xeno_fp8 xeno_compile_opts Threads::Threads)
+    add_test(NAME xeno_engram_async_lanes COMMAND test_engram_async)
 endif()
 
 # Certified interval B&B filter & exact-window learned CDF index (bahira/superspear@5956f33)

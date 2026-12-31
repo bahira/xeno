@@ -469,6 +469,97 @@ static inline void xeno_kv_q3_unpack_block_f32(const XenoKvQ3Block *blk, float o
 }
 
 /* ============================================================================
+ * 5b. XENO_KV_FP4_E2M1_G16 — 4.50 bpe IEEE FP4 E2M1 + Unsigned 7-bit E4M3 Scale
+ *     Clean-room inspired by Mia 0184; composable with Identity-A mu + FWHT64.
+ *     Layout: 1 B scale_e4m3 (codes 0..127 -> FP16 (c<<7) * 256.0f in [0, 480])
+ *             + 8 B packed nibbles (lo = even lane, hi = odd lane) = 9 B / 16.
+ * ========================================================================== */
+
+#define XENO_KVG_FP4_G16_GROUP 16u
+
+typedef struct {
+    uint8_t scale_e4m3;
+    uint8_t nibbles[8];
+} XenoKvFp4G16Block; /* 9 bytes / 16 elems = 4.50 bpe */
+
+static inline float xeno_kv_e2m1_dequant_f32(uint8_t nib) {
+    const uint32_t m = (uint32_t)(nib & 7u);
+    const uint32_t mag = (m <= 1u)
+        ? (m * 0x3F000000u)
+        : (((126u + (m >> 1)) << 23) | ((m & 1u) << 22));
+    const uint32_t bits = mag | (((uint32_t)(nib & 8u)) << 28);
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline uint8_t xeno_kv_e2m1_quant_u8(float x) {
+    if (!(x == x) || x == 0.0f) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    uint8_t m;
+    if (a < 0.25f)      m = 0u;
+    else if (a < 0.75f) m = 1u;
+    else if (a < 1.25f) m = 2u;
+    else if (a < 1.75f) m = 3u;
+    else if (a < 2.5f)  m = 4u;
+    else if (a < 3.5f)  m = 5u;
+    else if (a < 5.0f)  m = 6u;
+    else                m = 7u;
+    return (m == 0u) ? 0u : (uint8_t)(sign | m);
+}
+
+static inline float xeno_kv_e4m3_scale_unpack_f32(uint8_t c) {
+    const uint16_t hbits = (uint16_t)((c & 0x7Fu) << 7);
+    return xeno_h8_f16_to_f32(hbits) * 256.0f;
+}
+
+static inline uint8_t xeno_kv_e4m3_scale_pack_u8(float s) {
+    if (!(s == s) || s <= 0.0f) return 0u;
+    if (!isfinite(s) || s >= 480.0f) return 127u;
+    uint32_t lo = 1u;
+    uint32_t hi = 127u;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) >> 1;
+        if (xeno_kv_e4m3_scale_unpack_f32((uint8_t)mid) < s) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (hi == 1u) return 1u;
+    const float v_lo = xeno_kv_e4m3_scale_unpack_f32((uint8_t)(hi - 1u));
+    const float v_hi = xeno_kv_e4m3_scale_unpack_f32((uint8_t)hi);
+    return ((s - v_lo) <= (v_hi - s)) ? (uint8_t)(hi - 1u) : (uint8_t)hi;
+}
+
+static inline void xeno_kv_fp4_g16_pack_block_f32(const float in16[16], XenoKvFp4G16Block *out) {
+    float amax = 0.0f;
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const float a = fabsf(in16[j]);
+        if (a > amax) amax = a;
+    }
+    const uint8_t scale_code = xeno_kv_e4m3_scale_pack_u8(amax / 6.0f);
+    const float sc = xeno_kv_e4m3_scale_unpack_f32(scale_code);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    out->scale_e4m3 = scale_code;
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        const uint8_t lo = xeno_kv_e2m1_quant_u8(in16[2u * b] * inv);
+        const uint8_t hi = xeno_kv_e2m1_quant_u8(in16[2u * b + 1u] * inv);
+        out->nibbles[b] = (uint8_t)((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+    }
+}
+
+static inline void xeno_kv_fp4_g16_unpack_block_f32(const XenoKvFp4G16Block *blk, float out16[16]) {
+    const float sc = xeno_kv_e4m3_scale_unpack_f32(blk->scale_e4m3);
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        const uint8_t byte = blk->nibbles[b];
+        out16[2u * b]      = xeno_kv_e2m1_dequant_f32((uint8_t)(byte & 0x0Fu)) * sc;
+        out16[2u * b + 1u] = xeno_kv_e2m1_dequant_f32((uint8_t)((byte >> 4) & 0x0Fu)) * sc;
+    }
+}
+
+/* ============================================================================
  * 6. Unified Gauge + Block-FWHT64 + XENO Codec Round-Trip Helper
  * ========================================================================== */
 
@@ -478,7 +569,8 @@ typedef enum {
     XENO_KV_CODEC_Q3_GAUSS     = 2, /*  3.25 bpe (XenoKvQ3Block) */
     XENO_KV_CODEC_Q2_SPEAR     = 3, /*  2.25 bpe RMS scale (xeno_spear_policy.h) */
     XENO_KV_CODEC_Q2_SPEAR_LSQ = 4, /*  2.25 bpe LSQ scale */
-    XENO_KV_CODEC_Q2_H8        = 5  /*  2.25 bpe H8 lattice (xeno_e8_codec.h) */
+    XENO_KV_CODEC_Q2_H8        = 5, /*  2.25 bpe H8 lattice (xeno_e8_codec.h) */
+    XENO_KV_CODEC_FP4_E2M1_G16 = 6  /*  4.50 bpe FP4 E2M1 + E4M3 scale (XenoKvFp4G16Block) */
 } XenoKvCodecId;
 
 static inline double xeno_kv_codec_bpe(int codec_id) {
@@ -489,6 +581,7 @@ static inline double xeno_kv_codec_bpe(int codec_id) {
         case XENO_KV_CODEC_Q2_SPEAR:     return  2.25;
         case XENO_KV_CODEC_Q2_SPEAR_LSQ: return  2.25;
         case XENO_KV_CODEC_Q2_H8:        return  2.25;
+        case XENO_KV_CODEC_FP4_E2M1_G16: return  4.50;
         default:                         return  0.00;
     }
 }
@@ -509,7 +602,11 @@ static inline int xeno_kv_gauge_quant_dequant_f32(
     int          restore_mu
 ) {
     if (!in || !out || n_rows == 0u || head_dim == 0u) return -1;
-    if (codec_id != XENO_KV_CODEC_FP16 && (head_dim % 64u) != 0u) return -1;
+    if (codec_id == XENO_KV_CODEC_FP4_E2M1_G16) {
+        if ((head_dim % 16u) != 0u) return -1;
+    } else if (codec_id != XENO_KV_CODEC_FP16 && (head_dim % 64u) != 0u) {
+        return -1;
+    }
     if (rot_block != 0u && ((rot_block & (rot_block - 1u)) != 0u || (head_dim % rot_block) != 0u)) {
         return -1;
     }
@@ -609,6 +706,12 @@ static inline int xeno_kv_gauge_quant_dequant_f32(
         }
         free(codes);
         free(scales);
+    } else if (codec_id == XENO_KV_CODEC_FP4_E2M1_G16) {
+        for (size_t g = 0u; g < total; g += 16u) {
+            XenoKvFp4G16Block blk;
+            xeno_kv_fp4_g16_pack_block_f32(work + g, &blk);
+            xeno_kv_fp4_g16_unpack_block_f32(&blk, out + g);
+        }
     } else {
         free(work);
         return -4;

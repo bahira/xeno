@@ -27,6 +27,7 @@ Classifies every config explicitly as GO, NO-GO, or FAIL without hiding regressi
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -259,18 +260,31 @@ def _fmt_num(val: Optional[float], fmt: str, suffix: str = "") -> str:
     return f"{val:{fmt}}{suffix}"
 
 
+def _load_gb10_health() -> Any:
+    health_path = Path(__file__).resolve().parent / "gb10_health.py"
+    spec = importlib.util.spec_from_file_location("xeno_gb10_health", health_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load gb10_health module from {health_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def evaluate_csa2_q2h8_receipt(
     data: Dict[str, Any],
     *,
     ref_kv_data: Optional[Dict[str, Any]] = None,
     ptxas_log_text: Optional[str] = None,
+    health_before: Optional[Dict[str, Any]] = None,
+    health_after: Optional[Dict[str, Any]] = None,
     print_table: bool = True,
 ) -> Dict[str, Any]:
-    """Validate a CSA2 Q2-H8 receipt dict against correctness, baseline, and ptxas invariants."""
+    """Validate a CSA2 Q2-H8 receipt dict against correctness, baseline, ptxas, and health invariants."""
     errors: List[str] = []
     verdicts: List[Dict[str, Any]] = []
     duel_summary: Optional[Dict[str, Any]] = None
     ptxas_summary: Optional[Dict[str, Any]] = None
+    health_summary: Optional[Dict[str, Any]] = None
 
     def _emit_fail(msg: str) -> Dict[str, Any]:
         if print_table:
@@ -283,6 +297,7 @@ def evaluate_csa2_q2h8_receipt(
             "verdicts": verdicts,
             "duel": duel_summary,
             "ptxas": ptxas_summary,
+            "health": health_summary,
             "error": msg,
         }
 
@@ -387,6 +402,32 @@ def evaluate_csa2_q2h8_receipt(
         ptxas_summary = _parse_ptxas_log(ptxas_log_text)
         if not ptxas_summary["ok"]:
             errors.extend(ptxas_summary["failures"])
+
+    if health_before is not None or health_after is not None:
+        if health_before is None or health_after is None:
+            msg = "both health_before and health_after must be supplied together"
+            health_summary = {
+                "ok": False,
+                "roles": [],
+                "checks": {},
+                "errors": [msg],
+            }
+            errors.append(f"health: {msg}")
+        else:
+            try:
+                health_mod = _load_gb10_health()
+                health_summary = health_mod.evaluate_gb10_health(health_before, health_after)
+            except Exception as exc:  # fail-closed on loader or evaluator failure
+                msg = f"gb10_health evaluation failed: {exc}"
+                health_summary = {
+                    "ok": False,
+                    "roles": [],
+                    "checks": {},
+                    "errors": [msg],
+                }
+            if not health_summary.get("ok", False):
+                for h_err in health_summary.get("errors", ["health check failed"]):
+                    errors.append(f"health: {h_err}")
 
     configs = data["configs"]
     go_count = 0
@@ -603,6 +644,13 @@ def evaluate_csa2_q2h8_receipt(
                     f"  - {k['kernel']}: stack={k['stack_frame']}B, "
                     f"spill_stores={k['spill_stores']}B, spill_loads={k['spill_loads']}B"
                 )
+        if health_summary is not None:
+            print("-" * 124)
+            h_status = "PASS" if health_summary.get("ok") else "FAIL"
+            print(
+                f"GB10 health [{h_status}]: roles={health_summary.get('roles', [])} "
+                f"errors={len(health_summary.get('errors', []))}"
+            )
         print("-" * 124)
         print(f"SUMMARY: GO={go_count} NO-GO={nogo_count} FAIL={1 if hard_fail else 0}")
 
@@ -614,6 +662,7 @@ def evaluate_csa2_q2h8_receipt(
         "verdicts": verdicts,
         "duel": duel_summary,
         "ptxas": ptxas_summary,
+        "health": health_summary,
     }
     if errors:
         result["error"] = "; ".join(errors)
@@ -637,6 +686,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Optional nvcc -Xptxas=-v log for xeno_dsv41_csa2_q2h8_cuda.cu",
     )
+    parser.add_argument(
+        "--health-before",
+        type=Path,
+        default=None,
+        help="Optional gb10_health.py before snapshot JSON (requires --health-after)",
+    )
+    parser.add_argument(
+        "--health-after",
+        type=Path,
+        default=None,
+        help="Optional gb10_health.py after snapshot JSON (requires --health-before)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -651,14 +712,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.ptxas_log is not None
             else None
         )
+        health_before = (
+            json.loads(args.health_before.read_text(encoding="utf-8"))
+            if args.health_before is not None
+            else None
+        )
+        health_after = (
+            json.loads(args.health_after.read_text(encoding="utf-8"))
+            if args.health_after is not None
+            else None
+        )
     except (OSError, json.JSONDecodeError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    if (args.health_before is None) != (args.health_after is None):
+        print("FAIL: both --health-before and --health-after must be supplied together", file=sys.stderr)
         return 1
 
     res = evaluate_csa2_q2h8_receipt(
         data,
         ref_kv_data=ref_kv_data,
         ptxas_log_text=ptxas_log_text,
+        health_before=health_before,
+        health_after=health_after,
         print_table=True,
     )
     return 0 if res["ok"] else 1

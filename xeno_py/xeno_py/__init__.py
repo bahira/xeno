@@ -46,10 +46,16 @@ from .fitq2 import (
     Fitq2FormatError,
     Fitq2Reader,
     Fitq2Writer,
+    HotColdVocabPlan,
     logical_weights_sha256_v2,
     quantize_a8_blocks,
     quantize_linear_fitq2,
     heal_s_row_fitq2,
+    compute_cauchy_schwarz_scales,
+    block_ldlq_hessian_quantize,
+    refit_svh_hessian,
+    split_hot_cold_vocab,
+    eval_hot_cold_vocab,
 )
 from .ratio_model import Bf16RatioEstimate, predict_bf16_ratio
 from .hkv_tier import (
@@ -96,6 +102,8 @@ from . import native
 # est installe dans l'environnement.
 _LAZY_TORCH_EXPORTS = ("XenoInfLinear", "replace_linear_with_xeno", "load_spear_lib")
 _LAZY_KV_GAUGE_EXPORTS = (
+    "FP4_G16_BLOCK_BYTES",
+    "FP4_G16_GROUP",
     "Q3_BLOCK_BYTES",
     "Q3_GROUP",
     "XGC1_FLAG_CENTER_MU",
@@ -123,6 +131,12 @@ _LAZY_KV_GAUGE_EXPORTS = (
     "codec_bpe",
     "compose_cartridges",
     "crc32c",
+    "e2m1_dequant",
+    "e2m1_g16_pack",
+    "e2m1_g16_unpack",
+    "e2m1_quant",
+    "e4m3_scale_pack",
+    "e4m3_scale_unpack",
     "f16_bits_to_f32",
     "f32_to_f16_bits",
     "identity_a_restore",
@@ -139,6 +153,16 @@ _LAZY_KV_GAUGE_EXPORTS = (
     "xgv1_deserialize",
     "xgv1_serialize",
 )
+_LAZY_DFLASH_EXPORTS = (
+    "STOP_MAX_POS",
+    "STOP_N_FEAT",
+    "JsonShadowSuffixDrafter",
+    "SurvivalStopModel",
+    "q_age_relax",
+    "regime_draft_temp",
+    "survival_choose_depth",
+    "survival_predict",
+)
 
 
 def __getattr__(name: str):
@@ -150,6 +174,16 @@ def __getattr__(name: str):
         mod = importlib.import_module(".kv_gauge", __name__)
         globals()["kv_gauge"] = mod
         for sym in _LAZY_KV_GAUGE_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    if name == "dflash_tree":
+        mod = importlib.import_module(".dflash_tree", __name__)
+        globals()["dflash_tree"] = mod
+        return mod
+    if name in _LAZY_DFLASH_EXPORTS:
+        mod = importlib.import_module(".dflash_tree", __name__)
+        globals()["dflash_tree"] = mod
+        for sym in _LAZY_DFLASH_EXPORTS:
             globals()[sym] = getattr(mod, sym)
         return globals()[name]
     if name == "xeno_inf":
@@ -224,10 +258,16 @@ __all__ = [
     "Fitq2FormatError",
     "Fitq2Reader",
     "Fitq2Writer",
+    "HotColdVocabPlan",
     "logical_weights_sha256_v2",
     "quantize_a8_blocks",
     "quantize_linear_fitq2",
     "heal_s_row_fitq2",
+    "compute_cauchy_schwarz_scales",
+    "block_ldlq_hessian_quantize",
+    "refit_svh_hessian",
+    "split_hot_cold_vocab",
+    "eval_hot_cold_vocab",
     "Bf16RatioEstimate",
     "predict_bf16_ratio",
     "TomographyAllocator",
@@ -263,6 +303,8 @@ __all__ = [
     "native",
     "kv_gauge",
     *_LAZY_KV_GAUGE_EXPORTS,
+    "dflash_tree",
+    *_LAZY_DFLASH_EXPORTS,
     "XenoInfLinear",
     "replace_linear_with_xeno",
     "load_spear_lib",

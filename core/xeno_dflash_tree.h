@@ -1419,6 +1419,240 @@ static inline uint32_t xeno_df_adaptive_budget_update(
     return ctx->k_current;
 }
 
+/* ============================================================================
+ * Survival-Probability Early-Stop Model + q_age Relaxation + Regime Temp
+ *
+ * Clean-room MIT implementation providing:
+ *   - XenoSurvivalStopModel / xeno_df_stop_model_init_default
+ *   - xeno_df_q_age_relax        (stale EMA relaxation toward q_prior)
+ *   - xeno_df_regime_draft_temp  (greedy-preserving floored draft temp)
+ *   - xeno_df_survival_predict   (12-feature causal logistic survival + blend)
+ *   - xeno_df_survival_choose_depth (E[tokens] / cost optimal draft depth)
+ *
+ * Causal 12-feature layout (bucket pos = min(step_j, XENO_DF_STOP_MAX_POS - 1)):
+ *   f[0]  = logit(conf_j)      (conf_j clamped to [1e-4, 1.0 - 1e-4])
+ *   f[1]  = conf_j             (clamped to [0.0, 1.0], non-finite -> 0.5)
+ *   f[2]  = margin_j           (0.0 if margins == NULL, non-finite, or < 0.0)
+ *   f[3]  = logit(prev_conf)   (0.0 if step_j == 0, else logit(conf[step_j-1]))
+ *   f[4]  = min_conf_prefix    (min of clamped conf[0..step_j])
+ *   f[5]  = mean_conf_prefix   (mean of clamped conf[0..step_j])
+ *   f[6]  = logit(q_ema)       (q_ema clamped to [1e-4, 1.0 - 1e-4])
+ *   f[7]  = logit(q_base)      (q_base clamped to [1e-4, 1.0 - 1e-4])
+ *   f[8]  = temp_clamped       (0.0 if non-finite or <= 0.0, clamped to [0, 5])
+ *   f[9]  = log1p((double)top_k)
+ *   f[10] = top_p_clamped      (1.0 if non-finite, clamped to [0.0, 1.0])
+ *   f[11] = (double)pos / (double)(XENO_DF_STOP_MAX_POS - 1u)
+ * ========================================================================== */
+
+#define XENO_DF_STOP_MAX_POS 5u
+#define XENO_DF_STOP_N_FEAT 12u
+
+typedef struct XenoSurvivalStopModel {
+    double weights[XENO_DF_STOP_MAX_POS][XENO_DF_STOP_N_FEAT];
+    double bias[XENO_DF_STOP_MAX_POS];
+    double blend;
+    double q_prior;
+    double q_decay_tau;
+    double temp_floor;
+    double top_k_scale;
+} XenoSurvivalStopModel;
+
+static inline double xeno_df_stop_clamp_prob01(double p) {
+    if (!isfinite(p)) return 0.5;
+    if (p < 0.0) return 0.0;
+    if (p > 1.0) return 1.0;
+    return p;
+}
+
+static inline double xeno_df_stop_logit_clamped(double p) {
+    double pc = isfinite(p) ? p : 0.5;
+    if (pc < 1e-4) pc = 1e-4;
+    if (pc > 1.0 - 1e-4) pc = 1.0 - 1e-4;
+    return log(pc / (1.0 - pc));
+}
+
+static inline double xeno_df_stop_sigmoid_clamped(double z) {
+    if (!isfinite(z)) {
+        if (isnan(z)) return 0.5;
+        return (z > 0.0) ? (1.0 / (1.0 + exp(-20.0))) : (1.0 / (1.0 + exp(20.0)));
+    }
+    if (z < -20.0) z = -20.0;
+    if (z > 20.0) z = 20.0;
+    return 1.0 / (1.0 + exp(-z));
+}
+
+/*
+ * Initializes an uncalibrated default model with zero weights/bias and
+ * blend=0.0 so survival_predict gracefully equals clamped q_base until
+ * calibrated weights and non-zero blend are loaded.
+ */
+static inline void xeno_df_stop_model_init_default(XenoSurvivalStopModel *m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    m->blend = 0.0;
+    m->q_prior = 0.55;
+    m->q_decay_tau = 16.0;
+    m->temp_floor = 0.70;
+    m->top_k_scale = 1.0;
+}
+
+static inline double xeno_df_q_age_relax(
+    double q_ema,
+    double q_prior,
+    uint32_t rounds_stale,
+    double tau
+) {
+    double qp = xeno_df_stop_clamp_prob01(q_prior);
+    double qe = isfinite(q_ema) ? xeno_df_stop_clamp_prob01(q_ema) : qp;
+    if (tau > 0.0 && isfinite(tau)) {
+        double decay = exp(-(double)rounds_stale / tau);
+        double out = qp + (qe - qp) * decay;
+        if (!isfinite(out)) return qp;
+        if (out < 0.0) return 0.0;
+        if (out > 1.0) return 1.0;
+        return out;
+    }
+    return qe;
+}
+
+static inline double xeno_df_regime_draft_temp(
+    double req_temp,
+    uint32_t top_k,
+    double temp_floor,
+    double top_k_scale
+) {
+    if (!isfinite(req_temp) || req_temp <= 0.0) return 0.0;
+    double tf = (isfinite(temp_floor) && temp_floor > 0.0) ? temp_floor : 0.0;
+    double sc = (isfinite(top_k_scale) && top_k_scale > 0.0) ? top_k_scale : 1.0;
+    double cand = (top_k > 0u) ? (req_temp * sc) : req_temp;
+    return (cand < tf) ? tf : cand;
+}
+
+static inline double xeno_df_survival_predict(
+    const XenoSurvivalStopModel *m,
+    uint32_t step_j,
+    const double *conf,
+    const double *margins,
+    uint32_t n_steps,
+    double q_ema,
+    double q_base,
+    double temp,
+    uint32_t top_k,
+    double top_p
+) {
+    double q_base_c = xeno_df_stop_clamp_prob01(q_base);
+    if (!m || !conf || n_steps == 0u || step_j >= n_steps) {
+        return q_base_c;
+    }
+
+    uint32_t pos = (step_j < XENO_DF_STOP_MAX_POS) ? step_j : (XENO_DF_STOP_MAX_POS - 1u);
+    double conf_j = xeno_df_stop_clamp_prob01(conf[step_j]);
+
+    double margin_j = 0.0;
+    if (margins && isfinite(margins[step_j]) && margins[step_j] > 0.0) {
+        margin_j = margins[step_j];
+    }
+
+    double prev_conf_logit = (step_j == 0u) ? 0.0 : xeno_df_stop_logit_clamped(conf[step_j - 1u]);
+
+    double min_c = conf_j;
+    double sum_c = 0.0;
+    for (uint32_t i = 0u; i <= step_j; ++i) {
+        double ci = xeno_df_stop_clamp_prob01(conf[i]);
+        if (ci < min_c) min_c = ci;
+        sum_c += ci;
+    }
+    double mean_c = sum_c / (double)(step_j + 1u);
+
+    double temp_c = 0.0;
+    if (isfinite(temp) && temp > 0.0) {
+        temp_c = (temp > 5.0) ? 5.0 : temp;
+    }
+
+    double top_p_c = 1.0;
+    if (isfinite(top_p)) {
+        if (top_p < 0.0) top_p_c = 0.0;
+        else if (top_p > 1.0) top_p_c = 1.0;
+        else top_p_c = top_p;
+    }
+
+    double feat[XENO_DF_STOP_N_FEAT];
+    feat[0]  = xeno_df_stop_logit_clamped(conf_j);
+    feat[1]  = conf_j;
+    feat[2]  = margin_j;
+    feat[3]  = prev_conf_logit;
+    feat[4]  = min_c;
+    feat[5]  = mean_c;
+    feat[6]  = xeno_df_stop_logit_clamped(q_ema);
+    feat[7]  = xeno_df_stop_logit_clamped(q_base_c);
+    feat[8]  = temp_c;
+    feat[9]  = log1p((double)top_k);
+    feat[10] = top_p_c;
+    feat[11] = (double)pos / (double)(XENO_DF_STOP_MAX_POS - 1u);
+
+    double z = isfinite(m->bias[pos]) ? m->bias[pos] : 0.0;
+    for (uint32_t fi = 0u; fi < XENO_DF_STOP_N_FEAT; ++fi) {
+        double w = m->weights[pos][fi];
+        if (isfinite(w) && isfinite(feat[fi])) {
+            z += w * feat[fi];
+        }
+    }
+
+    double p_model = xeno_df_stop_sigmoid_clamped(z);
+    double blend = isfinite(m->blend) ? m->blend : 0.0;
+    if (blend < 0.0) blend = 0.0;
+    if (blend > 1.0) blend = 1.0;
+
+    double out = blend * p_model + (1.0 - blend) * q_base_c;
+    return xeno_df_stop_clamp_prob01(out);
+}
+
+static inline uint32_t xeno_df_survival_choose_depth(
+    const XenoSurvivalStopModel *m,
+    const double *conf,
+    const double *margins,
+    uint32_t n_steps,
+    double q_ema,
+    double q_base,
+    double temp,
+    uint32_t top_k,
+    double top_p,
+    double base_cost_us,
+    double step_cost_us,
+    double *out_expected_tok
+) {
+    double bc = (isfinite(base_cost_us) && base_cost_us > 0.0) ? base_cost_us : 1.0;
+    double sc = (isfinite(step_cost_us) && step_cost_us >= 0.0) ? step_cost_us : 0.0;
+
+    double surv = 1.0;
+    double e_tok = 1.0;
+    uint32_t best_k = 0u;
+    double best_e_tok = 1.0;
+    double best_score = e_tok / bc;
+
+    if (conf && n_steps > 0u) {
+        for (uint32_t k = 1u; k <= n_steps; ++k) {
+            double p_j = xeno_df_survival_predict(
+                m, k - 1u, conf, margins, n_steps, q_ema, q_base, temp, top_k, top_p);
+            surv *= p_j;
+            e_tok += surv;
+            double cost = bc + (double)k * sc;
+            if (cost < 1e-9) cost = 1e-9;
+            double score = e_tok / cost;
+            if (score > best_score) {
+                best_score = score;
+                best_k = k;
+                best_e_tok = e_tok;
+            }
+        }
+    }
+
+    if (out_expected_tok) {
+        *out_expected_tok = best_e_tok;
+    }
+    return best_k;
+}
+
 #if defined(__cplusplus)
 }
 #endif

@@ -218,6 +218,88 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(cmd, "e2m1_dequant") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        float *out = (float *)malloc((len > 0 ? len : 1) * sizeof(float));
+        for (size_t i = 0; i < len; ++i) {
+            out[i] = xeno_kv_e2m1_dequant_f32(in[i]);
+        }
+        write_all(argv[3], out, len * sizeof(float));
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "e2m1_quant") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        size_t n = len / 4u;
+        uint8_t *out = (uint8_t *)malloc(n > 0 ? n : 1);
+        for (size_t i = 0; i < n; ++i) {
+            float v;
+            memcpy(&v, in + i * 4u, 4);
+            out[i] = xeno_kv_e2m1_quant_u8(v);
+        }
+        write_all(argv[3], out, n);
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "e4m3_unpack") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        float *out = (float *)malloc((len > 0 ? len : 1) * sizeof(float));
+        for (size_t i = 0; i < len; ++i) {
+            out[i] = xeno_kv_e4m3_scale_unpack_f32(in[i]);
+        }
+        write_all(argv[3], out, len * sizeof(float));
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "e4m3_pack") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        size_t n = len / 4u;
+        uint8_t *out = (uint8_t *)malloc(n > 0 ? n : 1);
+        for (size_t i = 0; i < n; ++i) {
+            float v;
+            memcpy(&v, in + i * 4u, 4);
+            out[i] = xeno_kv_e4m3_scale_pack_u8(v);
+        }
+        write_all(argv[3], out, n);
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "fp4_g16_pack") == 0 && argc == 5) {
+        uint32_t n_blk = (uint32_t)strtoul(argv[2], NULL, 10);
+        size_t len = 0;
+        float *in = (float *)read_all(argv[3], &len);
+        XenoKvFp4G16Block *blks = (XenoKvFp4G16Block *)malloc((n_blk > 0 ? n_blk : 1) * sizeof(XenoKvFp4G16Block));
+        for (uint32_t b = 0; b < n_blk; ++b) {
+            xeno_kv_fp4_g16_pack_block_f32(in + (size_t)b * 16u, &blks[b]);
+        }
+        write_all(argv[4], blks, (size_t)n_blk * sizeof(XenoKvFp4G16Block));
+        free(blks); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "fp4_g16_unpack") == 0 && argc == 5) {
+        uint32_t n_blk = (uint32_t)strtoul(argv[2], NULL, 10);
+        size_t len = 0;
+        uint8_t *in = read_all(argv[3], &len);
+        float *out = (float *)malloc((n_blk > 0 ? n_blk : 1) * 16u * sizeof(float));
+        for (uint32_t b = 0; b < n_blk; ++b) {
+            XenoKvFp4G16Block blk;
+            memcpy(&blk, in + (size_t)b * sizeof(XenoKvFp4G16Block), sizeof(XenoKvFp4G16Block));
+            xeno_kv_fp4_g16_unpack_block_f32(&blk, out + (size_t)b * 16u);
+        }
+        write_all(argv[4], out, (size_t)n_blk * 16u * sizeof(float));
+        free(out); free(in);
+        return 0;
+    }
+
     if (strcmp(cmd, "q4_spear") == 0 && argc == 6) {
         uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
         uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
@@ -673,6 +755,96 @@ def test_q3_gauss_pack_unpack_parity(c99_harness) -> None:
         kv_gauge.q3_gauss_unpack(b"\x00" * 26, shape=(128,))
 
 
+def test_fp4_e2m1_g16_c99_parity(c99_harness) -> None:
+    td, exe = c99_harness
+    assert kv_gauge.FP4_G16_GROUP == 16
+    assert kv_gauge.FP4_G16_BLOCK_BYTES == 9
+    assert kv_gauge.KvCodecId.FP4_E2M1_G16 == 6
+    assert abs(kv_gauge.codec_bpe(kv_gauge.KvCodecId.FP4_E2M1_G16) - 4.50) < 1e-12
+
+    # All 16 E2M1 nibbles (exact bit-for-bit including -0.0f at nibble 8)
+    nibs = np.arange(16, dtype=np.uint8)
+    in_p, out_p = td / "e2m1_n.in", td / "e2m1_n.out"
+    in_p.write_bytes(nibs.tobytes())
+    assert _run_c(exe, "e2m1_dequant", str(in_p), str(out_p)).returncode == 0
+    assert kv_gauge.e2m1_dequant(nibs).astype("<f4").tobytes() == out_p.read_bytes()
+
+    # E2M1 quantize parity across midpoints, specials, NaN, ±0, ±Inf, random values
+    rng = np.random.default_rng(6401)
+    q_vals = np.concatenate([
+        np.array(
+            [
+                0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf,
+                0.2499999, 0.25, -0.2499999, -0.25,
+                0.7499999, 0.75, -0.75, 1.25, -1.25, 1.75, -1.75,
+                2.5, -2.5, 3.5, -3.5, 5.0, -5.0, 6.0, -6.0, 100.0, -100.0,
+            ],
+            dtype=np.float32,
+        ),
+        rng.standard_normal(512).astype(np.float32) * np.float32(3.5),
+    ])
+    in_p.write_bytes(q_vals.astype("<f4").tobytes())
+    assert _run_c(exe, "e2m1_quant", str(in_p), str(out_p)).returncode == 0
+    assert kv_gauge.e2m1_quant(q_vals).tobytes() == out_p.read_bytes()
+
+    # All 128 unsigned 7-bit E4M3 scale codes: finite, non-negative, strictly monotone
+    codes = np.arange(128, dtype=np.uint8)
+    in_p.write_bytes(codes.tobytes())
+    assert _run_c(exe, "e4m3_unpack", str(in_p), str(out_p)).returncode == 0
+    py_sc = kv_gauge.e4m3_scale_unpack(codes)
+    assert py_sc.astype("<f4").tobytes() == out_p.read_bytes()
+    assert bool(np.all(np.isfinite(py_sc)))
+    assert bool(np.all(py_sc >= 0.0))
+    assert bool(np.all(np.diff(py_sc) > 0.0))
+    assert py_sc[0] == 0.0 and py_sc[127] == 480.0
+
+    # E4M3 scale pack parity across all 128 codes, midpoints, subnormals, negatives, NaN, ±Inf
+    mids = ((py_sc[:-1] + py_sc[1:]) * np.float32(0.5)).astype(np.float32)
+    s_vals = np.concatenate([
+        py_sc,
+        mids,
+        np.array([0.0, -0.0, -1.5, np.nan, np.inf, -np.inf, 1e-12, 1e-3, 479.0, 480.0, 1000.0], dtype=np.float32),
+        rng.exponential(25.0, size=256).astype(np.float32),
+    ])
+    in_p.write_bytes(s_vals.astype("<f4").tobytes())
+    assert _run_c(exe, "e4m3_pack", str(in_p), str(out_p)).returncode == 0
+    assert kv_gauge.e4m3_scale_pack(s_vals).tobytes() == out_p.read_bytes()
+
+    # Block pack/unpack byte-exact parity on edge cases + random blocks
+    blocks = [
+        np.zeros(16, dtype=np.float32),
+        np.full(16, -0.0, dtype=np.float32),
+        np.full(16, np.nan, dtype=np.float32),
+        np.full(16, 1e-40, dtype=np.float32),
+        np.array([2880.0, -2880.0, np.nan, np.inf, -np.inf, 0.0, -0.0, 1e-38, 0.5, -0.5, 1.0, 2.0, 3.0, 4.0, 6.0, -6.0], dtype=np.float32),
+        np.array([1e6 if i == 0 else float(i - 8) for i in range(16)], dtype=np.float32),
+        *[rng.standard_normal(16).astype(np.float32) * np.float32(0.01 * (2.0 ** k)) for k in range(16)],
+        *[rng.standard_normal(16).astype(np.float32) * np.float32(10.0) for _ in range(16)],
+    ]
+    mat = np.stack(blocks, axis=0)
+    n_blk = mat.shape[0]
+    py_packed = kv_gauge.e2m1_g16_pack(mat)
+    assert len(py_packed) == n_blk * 9
+    pk_p, up_p = td / "fp4.pk", td / "fp4.up"
+    in_p.write_bytes(mat.astype("<f4").tobytes())
+    assert _run_c(exe, "fp4_g16_pack", str(n_blk), str(in_p), str(pk_p)).returncode == 0
+    assert py_packed == pk_p.read_bytes()
+
+    py_unpacked = kv_gauge.e2m1_g16_unpack(py_packed, shape=mat.shape)
+    assert _run_c(exe, "fp4_g16_unpack", str(n_blk), str(pk_p), str(up_p)).returncode == 0
+    assert py_unpacked.astype("<f4").tobytes() == up_p.read_bytes()
+    assert bool(np.all(np.isfinite(py_unpacked)))
+
+    assert kv_gauge.e2m1_g16_pack(np.empty((0, 16), dtype=np.float32)) == b""
+    assert kv_gauge.e2m1_g16_unpack(b"", shape=(0, 16)).shape == (0, 16)
+    with pytest.raises(ValueError):
+        kv_gauge.e2m1_g16_pack(np.zeros((2, 20), dtype=np.float32))
+    with pytest.raises(ValueError):
+        kv_gauge.e2m1_g16_unpack(b"\x00" * 8)
+    with pytest.raises(ValueError):
+        kv_gauge.e2m1_g16_unpack(b"\x00" * 9, shape=(32,))
+
+
 def test_q4_and_q2_spear_parity(c99_harness) -> None:
     td, exe = c99_harness
     rng = np.random.default_rng(5150)
@@ -889,6 +1061,7 @@ def _make_xgc1_fixture(
         kv_gauge.KvCodecId.Q3_GAUSS,
         kv_gauge.KvCodecId.Q2_SPEAR,
         kv_gauge.KvCodecId.Q2_SPEAR_LSQ,
+        kv_gauge.KvCodecId.FP4_E2M1_G16,
     ],
 )
 @pytest.mark.parametrize("center_mu", [True, False])
@@ -916,6 +1089,7 @@ def test_xgc1_roundtrip_all_codecs_and_compact_sizes(
         kv_gauge.KvCodecId.Q3_GAUSS: n_blk * 26,
         kv_gauge.KvCodecId.Q2_SPEAR: n_blk * 18,
         kv_gauge.KvCodecId.Q2_SPEAR_LSQ: n_blk * 18,
+        kv_gauge.KvCodecId.FP4_E2M1_G16: (n_elems // 16) * 9,
     }[codec]
     expected_pay_len = meta.n_layers * (2 * mu_bytes + 2 * expected_ten_bytes)
     assert pay_len == expected_pay_len
@@ -926,6 +1100,7 @@ def test_xgc1_roundtrip_all_codecs_and_compact_sizes(
         kv_gauge.KvCodecId.Q3_GAUSS,
         kv_gauge.KvCodecId.Q2_SPEAR,
         kv_gauge.KvCodecId.Q2_SPEAR_LSQ,
+        kv_gauge.KvCodecId.FP4_E2M1_G16,
     ):
         assert pay_len < raw_fp32_bytes
         assert len(blob) < raw_fp32_bytes
@@ -968,6 +1143,8 @@ def test_xgc1_roundtrip_all_codecs_and_compact_sizes(
                 mat = kv_gauge.q2_spear_quant_dequant(mat, lsq=False)
             elif codec == kv_gauge.KvCodecId.Q2_SPEAR_LSQ:
                 mat = kv_gauge.q2_spear_quant_dequant(mat, lsq=True)
+            elif codec == kv_gauge.KvCodecId.FP4_E2M1_G16:
+                mat = kv_gauge.e2m1_g16_unpack(kv_gauge.e2m1_g16_pack(mat), shape=mat.shape)
             if apply_rot:
                 mat = kv_gauge.block_rot_inv(mat, meta.rot_block, meta.rot_seed)
             return mat.reshape(src.k_pre.shape)
@@ -981,6 +1158,37 @@ def test_xgc1_roundtrip_all_codecs_and_compact_sizes(
 
         assert dst.k_pre.tobytes() == ref_k.tobytes()
         assert dst.v.tobytes() == ref_v.tobytes()
+
+
+def test_xgc1_fp4_e2m1_g16_dims_and_tamper() -> None:
+    meta48, layers48 = _make_xgc1_fixture(
+        kv_gauge.KvCodecId.FP4_E2M1_G16, head_dim=48, rot_dim=32, rope_dim_full=32, rot_block=0
+    )
+    blob = kv_gauge.pack_cartridge(meta48, layers48)
+    out_meta, out_layers = kv_gauge.unpack_cartridge(blob)
+    assert out_meta == meta48
+    assert len(out_layers) == len(layers48)
+    _, _, _, _, pay_len, _, _ = struct.unpack_from("<IIIIII32s", blob, 0)
+    n_elems = meta48.n_kv * meta48.n_tokens * 48
+    assert pay_len == meta48.n_layers * (2 * meta48.n_kv * 48 * 4 + 2 * (n_elems // 16) * 9)
+
+    bad_blob = bytearray(blob)
+    bad_blob[-1] ^= 0x01
+    with pytest.raises(ValueError):
+        kv_gauge.unpack_cartridge(bad_blob)
+
+    meta20, layers20 = _make_xgc1_fixture(
+        kv_gauge.KvCodecId.FP4_E2M1_G16, head_dim=20, rot_dim=16, rope_dim_full=16, rot_block=0
+    )
+    with pytest.raises(ValueError):
+        kv_gauge.pack_cartridge(meta20, layers20)
+
+    # rot_block must still divide head_dim if non-zero
+    meta48_bad_rot, layers48_bad_rot = _make_xgc1_fixture(
+        kv_gauge.KvCodecId.FP4_E2M1_G16, head_dim=48, rot_dim=32, rope_dim_full=32, rot_block=64
+    )
+    with pytest.raises(ValueError):
+        kv_gauge.pack_cartridge(meta48_bad_rot, layers48_bad_rot)
 
 
 def test_xgc1_fp16_rot_block_does_not_apply_h64() -> None:

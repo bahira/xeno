@@ -53,6 +53,26 @@ __device__ __forceinline__ float xeno_csa2_h8_bf16_to_f32(uint16_t bits) {
     return __uint_as_float(((uint32_t)bits) << 16);
 }
 
+__device__ __forceinline__ uint16_t xeno_csa2_ld_evict_first_u16(const uint16_t *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t v;
+    asm volatile("ld.global.nc.L1::evict_first.b16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ float xeno_csa2_ld_evict_last_f32(const float *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float v;
+    asm volatile("ld.global.nc.L1::evict_last.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
 __device__ __forceinline__ float xeno_csa2_h8_sign(uint32_t j, uint64_t seed) {
     uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -448,8 +468,8 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
     for (uint32_t g = 0u; g < XENO_CSA2_H8_GTILE; ++g) {
         if (g < g_count) {
             const float *qg = d_q_rot + ((size_t)b * (size_t)Hq + (size_t)(h_base + g)) * XENO_CSA2_H8_NOPE + dim0;
-            qn[g][0] = qg[0];
-            qn[g][1] = qg[1];
+            qn[g][0] = xeno_csa2_ld_evict_last_f32(&qg[0]);
+            qn[g][1] = xeno_csa2_ld_evict_last_f32(&qg[1]);
         } else {
             qn[g][0] = 0.0f;
             qn[g][1] = 0.0f;
@@ -486,13 +506,13 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
             if (t >= max_seq) continue;
         }
 
-        uint16_t code = b_cd[(size_t)t * XENO_CSA2_H8_BLOCKS + wid * 8u + blk_local];
+        uint16_t code = xeno_csa2_ld_evict_first_u16(&b_cd[(size_t)t * XENO_CSA2_H8_BLOCKS + wid * 8u + blk_local]);
         float gsc = __half2float(b_sc[(size_t)t * XENO_CSA2_H8_SC_HALF + wid]);
         float c0 = 0.0f, c1 = 0.0f;
         xeno_csa2_h8_decode_pair(s_lut, code, gsc, sub2, c0, c1);
 
         float kpe_val = (tid < XENO_CSA2_H8_DROPE)
-            ? xeno_csa2_h8_bf16_to_f32(b_kp[(size_t)t * XENO_CSA2_H8_DROPE + tid])
+            ? xeno_csa2_h8_bf16_to_f32(xeno_csa2_ld_evict_first_u16(&b_kp[(size_t)t * XENO_CSA2_H8_DROPE + tid]))
             : 0.0f;
 
         #pragma unroll

@@ -126,6 +126,22 @@ python3 recipes/fitq2-dgx-spark/eval_csa2_q2h8_receipt.py \
 
 ---
 
+## Lancement rapide tout-en-un (1 commande DGX Spark)
+
+Pour exécuter en une seule commande la porte santé hôte/cluster (`gb10_health.py` : `Δpswpout == 0`, `ΔXid == 0`, tolérance rotation de logs), les exports d'hygiène UMA `v1.5.2` (`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072`, et bornes NCCL conservatrices si `WORKER` est défini), le Chantier P4 (`ptxas` 0-spill + `nm -u` + duel 3 voies SoA + `eval_csa2_q2h8_receipt.py` avec `--health-before/--health-after`) et les tests C99 Grace ARM64 (`test_engram_async`, `test_kv_gauge`, `test_dyadic_kv`, `test_dflash_tree`) :
+
+```bash
+# Mono-nœud DGX Spark GB10 (sm_121, zero_copy=0 strict) :
+ARCH=sm_121 bash recipes/dgx-spark/run_all_gb10_validations.sh
+
+# Bi-nœud avec sonde SSH sur spark2 (active aussi NCCL_MAX_NCHANNELS=4, NCCL_BUFFSIZE=2097152, NCCL_PROTO=Simple) :
+ARCH=sm_121 WORKER=spark2 bash recipes/dgx-spark/run_all_gb10_validations.sh
+```
+
+> **Statut honnête maintenu :** `csa2_q2h8_cuda_sm75: unverified_no_gpu` et `csa2_q2h8_cuda_sm121: unverified_no_gpu` restent inchangés tant qu'aucun receipt GPU réel signé `SHA-256` n'est produit sur matériel NVIDIA (`nvcc`/`ptxas`, `io_uring`, et sonde SSH bi-nœud non vérifiés hors DGX Spark Linux).
+
+---
+
 ## 7. Règles de rigueur, invariants XENO & livrables
 
 - **Vérité absolue** : tout `NO-GO` ou régression doit être rapporté tel quel (comme PR `#113` `Q2-H8`). Marquer `unverified` tout résultat non mesuré directement.
