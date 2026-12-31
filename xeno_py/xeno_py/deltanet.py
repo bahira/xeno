@@ -578,6 +578,19 @@ class DeltaNetStateEdit:
         self.preserve_row_norm = bool(preserve_row_norm)
         self.metadata = dict(metadata) if metadata else {}
 
+    def has_layer(self, layer_idx: int) -> bool:
+        """Return True when this adapter covers ``layer_idx``."""
+        return int(layer_idx) in self._layer_to_slot
+
+    def layer_params(self, layer_idx: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Return ``(bias_slice, gate_slice)`` for ``layer_idx`` or raise KeyError."""
+        slot = self._layer_to_slot.get(int(layer_idx))
+        if slot is None:
+            raise KeyError(f"Layer {layer_idx} not covered by DeltaNetStateEdit")
+        b = self.bias[slot] if self.bias is not None else None
+        g = self.gate[slot] if self.gate is not None else None
+        return b, g
+
     def apply_layer(
         self,
         layer_idx: int,
@@ -586,11 +599,9 @@ class DeltaNetStateEdit:
         strength: Optional[float] = None,
     ) -> bool:
         """Edit ``rec_state`` in-place if ``layer_idx`` is covered by this adapter."""
-        slot = self._layer_to_slot.get(int(layer_idx))
-        if slot is None:
+        if not self.has_layer(layer_idx):
             return False
-        b = self.bias[slot] if self.bias is not None else None
-        g = self.gate[slot] if self.gate is not None else None
+        b, g = self.layer_params(layer_idx)
         deltanet_state_edit(
             rec_state,
             bias=b,
@@ -737,8 +748,21 @@ class DeltaNetStateVault:
         return self._stored_bytes_total / self._raw_bytes_total if self._raw_bytes_total else 1.0
 
 
-def patch_qwen35_deltanet(model) -> tuple[int, int]:
+def patch_qwen35_deltanet(
+    model,
+    *,
+    state_edit: Optional[DeltaNetStateEdit] = None,
+    edit_strength: Optional[float] = None,
+    vault_rollback: bool = False,
+    edit_branch: str = "post_prefill",
+) -> tuple[int, int]:
     """Patch Qwen3.5 GatedDeltaNet decode (seq_len==1) and RMSNorm(1+w) with C99 kernels.
+
+    Optionally accepts a ``DeltaNetStateEdit`` adapter applied **once** right after
+    prefill (``seq_len > 1``) on covered layers — zero overhead on ``seq_len == 1``
+    decode steps. When ``state_edit`` is supplied, attaches a controller at
+    ``model._xeno_deltanet_edit`` exposing ``applied_layers``, ``vaults``,
+    ``reset()``, and ``rollback(cache, layer_idx=None)``.
 
     Imports torch lazily inside this function so `import xeno_py` stays zero-PyTorch.
     Returns `(n_deltanet_patched, n_rmsnorm_patched)`.
@@ -750,6 +774,50 @@ def patch_qwen35_deltanet(model) -> tuple[int, int]:
     if lib is None:
         raise RuntimeError("Native libxeno_deltanet library could not be loaded or compiled")
     pf = ctypes.POINTER(ctypes.c_float)
+
+    class _StateEditController:
+        def __init__(self) -> None:
+            self._applied: set[tuple[int, int]] = set()
+            self.applied_layers: set[int] = set()
+            self.vaults: Dict[int, DeltaNetStateVault] = {}
+
+        def reset(self) -> None:
+            self._applied.clear()
+            self.applied_layers.clear()
+            self.vaults.clear()
+
+        def rollback(self, cache, layer_idx: Optional[int] = None) -> int:
+            targets = [int(layer_idx)] if layer_idx is not None else sorted(self.vaults)
+            restored = 0
+            for li in targets:
+                vault = self.vaults.get(li)
+                if vault is None:
+                    continue
+                rec = cache.get_recurrent_state(li, state_idx=0)
+                if rec is None:
+                    continue
+                cst = cache.get_conv_state(li, state_idx=0) if hasattr(cache, "get_conv_state") else None
+                rec_np = rec.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+                had_batch = rec_np.ndim == 4 and rec_np.shape[0] == 1
+                rec_3d = rec_np[0].copy() if had_batch else rec_np.copy()
+                conv_np = (
+                    cst.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().copy()
+                    if cst is not None
+                    else np.zeros((0,), dtype=np.float32)
+                )
+                vault.rollback_edit(edit_branch, rec_3d, conv_np)
+                restored_t = torch.from_numpy(rec_3d[None, ...] if had_batch else rec_3d).to(
+                    device=rec.device, dtype=rec.dtype
+                )
+                rec.copy_(restored_t)
+                if cst is not None and conv_np.size > 0:
+                    cst.copy_(torch.from_numpy(conv_np).to(device=cst.device, dtype=cst.dtype))
+                restored += 1
+            return restored
+
+    ctrl = _StateEditController() if state_edit is not None else None
+    if ctrl is not None:
+        model._xeno_deltanet_edit = ctrl
 
     n_rms = 0
     n_dn = 0
@@ -786,11 +854,16 @@ def patch_qwen35_deltanet(model) -> tuple[int, int]:
             Dk = int(mod.head_k_dim)
             Dv = int(mod.head_v_dim)
             Lc = int(conv_w.shape[-1])
+            has_edit = bool(
+                state_edit is not None
+                and hasattr(mod, "layer_idx")
+                and state_edit.has_layer(int(mod.layer_idx))
+            )
 
             def _dn_fwd(
                 self, hidden_states, cache_params=None, cache_position=None, attention_mask=None,
                 _orig=orig_fwd, _cw=conv_w, _al=a_log, _dtb=dt_bias, _nw=norm_w, _eps=norm_eps,
-                _Hk=Hk, _Hv=Hv, _Dk=Dk, _Dv=Dv, _Lc=Lc, **kwargs
+                _Hk=Hk, _Hv=Hv, _Dk=Dk, _Dv=Dv, _Lc=Lc, _has_edit=has_edit, **kwargs
             ):
                 cache = cache_params if cache_params is not None else kwargs.get("cache", None)
                 if cache is not None and hidden_states.device.type == "cpu" and hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1:
@@ -819,7 +892,64 @@ def patch_qwen35_deltanet(model) -> tuple[int, int]:
                         )
                         if rc == 0:
                             return self.out_proj(out_buf.view(1, 1, _Hv * _Dv).type_as(hidden_states))
-                return _orig(hidden_states, cache_params=cache_params, cache_position=cache_position, attention_mask=attention_mask, **kwargs)
+                out = _orig(hidden_states, cache_params=cache_params, cache_position=cache_position, attention_mask=attention_mask, **kwargs)
+                if _has_edit and ctrl is not None and state_edit is not None and cache is not None and hidden_states.shape[1] > 1:
+                    li = int(self.layer_idx)
+                    key = (id(cache), li)
+                    if key not in ctrl._applied:
+                        rec = cache.get_recurrent_state(li, state_idx=0)
+                        if rec is not None:
+                            eff_str = state_edit.strength if edit_strength is None else float(edit_strength)
+                            b_sl, g_sl = state_edit.layer_params(li)
+                            is_inplace = rec.device.type == "cpu" and rec.dtype == torch.float32 and rec.is_contiguous() and rec.ndim == 3
+                            if is_inplace and not vault_rollback:
+                                deltanet_state_edit(
+                                    rec.detach().numpy(),
+                                    bias=b_sl,
+                                    gate=g_sl,
+                                    strength=eff_str,
+                                    scale=state_edit.scale,
+                                    eps=state_edit.eps,
+                                    preserve_row_norm=state_edit.preserve_row_norm,
+                                )
+                            else:
+                                rec_cpu = rec.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+                                had_batch = rec_cpu.ndim == 4 and rec_cpu.shape[0] == 1
+                                rec_3d = rec_cpu[0].copy() if had_batch else rec_cpu.copy()
+                                if vault_rollback:
+                                    cst = cache.get_conv_state(li, state_idx=0) if hasattr(cache, "get_conv_state") else None
+                                    conv_cpu = (
+                                        cst.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().copy()
+                                        if cst is not None
+                                        else np.zeros((0,), dtype=np.float32)
+                                    )
+                                    vault = DeltaNetStateVault(rec_3d, conv_cpu)
+                                    vault.apply_reversible_edit(
+                                        edit_branch,
+                                        rec_3d,
+                                        conv_cpu,
+                                        bias=b_sl,
+                                        gate=g_sl,
+                                        strength=eff_str,
+                                        scale=state_edit.scale,
+                                        eps=state_edit.eps,
+                                        preserve_row_norm=state_edit.preserve_row_norm,
+                                    )
+                                    ctrl.vaults[li] = vault
+                                else:
+                                    deltanet_state_edit(
+                                        rec_3d,
+                                        bias=b_sl,
+                                        gate=g_sl,
+                                        strength=eff_str,
+                                        scale=state_edit.scale,
+                                        eps=state_edit.eps,
+                                        preserve_row_norm=state_edit.preserve_row_norm,
+                                    )
+                                rec.copy_(torch.from_numpy(rec_3d[None, ...] if had_batch else rec_3d).to(device=rec.device, dtype=rec.dtype))
+                            ctrl._applied.add(key)
+                            ctrl.applied_layers.add(li)
+                return out
 
             mod.forward = types.MethodType(_dn_fwd, mod)
             n_dn += 1

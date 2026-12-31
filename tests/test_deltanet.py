@@ -284,6 +284,92 @@ def test_deltanet_state_edit_safetensors_and_reversible_vault(tmp_path):
     assert np.array_equal(conv, conv_orig)
 
 
+def test_patch_qwen35_deltanet_state_edit_hook_and_rollback():
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from xeno_py.deltanet import DeltaNetStateEdit, patch_qwen35_deltanet
+
+    torch.manual_seed(0)
+    Hk, Hv, Dk, Dv, Lc = 2, 2, 8, 8, 4
+    d_conv = 2 * Hk * Dk + Hv * Dv
+
+    class _FakeCache:
+        def __init__(self):
+            self.rec = torch.randn((Hv, Dk, Dv), dtype=torch.float32) * 0.1
+            self.conv = torch.randn((d_conv, Lc), dtype=torch.float32) * 0.1
+
+        def get_recurrent_state(self, layer_idx, state_idx=0):
+            return self.rec if layer_idx == 2 else None
+
+        def get_conv_state(self, layer_idx, state_idx=0):
+            return self.conv if layer_idx == 2 else None
+
+    class _FakeConv:
+        def __init__(self):
+            self.weight = torch.randn((d_conv, 1, Lc), dtype=torch.float32) * 0.05
+
+    class _FakeNorm:
+        def __init__(self):
+            self.weight = torch.ones((Dv,), dtype=torch.float32)
+            self.variance_epsilon = 1e-6
+
+    class Qwen3_5GatedDeltaNet(torch.nn.Module):
+        def __init__(self, layer_idx: int):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.num_k_heads = Hk
+            self.num_v_heads = Hv
+            self.head_k_dim = Dk
+            self.head_v_dim = Dv
+            self.conv1d = _FakeConv()
+            self.A_log = torch.zeros((Hv,), dtype=torch.float32)
+            self.dt_bias = torch.zeros((Hv,), dtype=torch.float32)
+            self.norm = _FakeNorm()
+            self.in_proj_qkv = torch.nn.Linear(Hv * Dv, d_conv, bias=False)
+            self.in_proj_z = torch.nn.Linear(Hv * Dv, Hv * Dv, bias=False)
+            self.in_proj_b = torch.nn.Linear(Hv * Dv, Hv, bias=False)
+            self.in_proj_a = torch.nn.Linear(Hv * Dv, Hv, bias=False)
+            self.out_proj = torch.nn.Linear(Hv * Dv, Hv * Dv, bias=False)
+
+        def forward(self, hidden_states, cache_params=None, cache_position=None, attention_mask=None, **kwargs):
+            return hidden_states
+
+    model = torch.nn.Sequential(Qwen3_5GatedDeltaNet(2))
+    rng = np.random.default_rng(9)
+    B = rng.normal(0.0, 0.3, (1, Hv, Dk, Dv)).astype(np.float32)
+    G = rng.normal(0.0, 0.2, (1, Hv, Dk)).astype(np.float32)
+    adapter = DeltaNetStateEdit([2], bias=B, gate=G, scale=0.07, strength=1.0)
+    n_dn, n_rms = patch_qwen35_deltanet(model, state_edit=adapter, vault_rollback=True)
+    assert (n_dn, n_rms) == (1, 0)
+
+    cache = _FakeCache()
+    rec_pre = cache.rec.numpy().copy()
+    conv_pre = cache.conv.numpy().copy()
+
+    # Prefill (seq_len=4) triggers one-shot edit once
+    _ = model[0](torch.randn((1, 4, Hv * Dv)), cache_params=cache)
+    rec_after_first = cache.rec.numpy().copy()
+    assert not np.array_equal(rec_after_first, rec_pre)
+    assert np.array_equal(cache.conv.numpy(), conv_pre)
+
+    # Second prefill on same cache is a no-op (already edited once)
+    _ = model[0](torch.randn((1, 4, Hv * Dv)), cache_params=cache)
+    assert np.array_equal(cache.rec.numpy(), rec_after_first)
+
+    # Rollback restores exact pre-edit state bit-identically
+    ctrl = model._xeno_deltanet_edit
+    restored = ctrl.rollback(cache)
+    assert restored == 1
+    assert np.array_equal(cache.rec.numpy(), rec_pre)
+    assert np.array_equal(cache.conv.numpy(), conv_pre)
+
+    # reset() re-arms the one-shot hook
+    ctrl.reset()
+    _ = model[0](torch.randn((1, 3, Hv * Dv)), cache_params=cache)
+    assert np.array_equal(cache.rec.numpy(), rec_after_first)
+
+
 def test_zero_pytorch_import():
     code = (
         "import sys; sys.modules['torch'] = None; "

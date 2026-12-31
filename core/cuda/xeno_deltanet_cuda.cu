@@ -20,6 +20,8 @@
  *     K=1 14.330 us (1.001x, 292.7 GB/s), K=4 22.546 us (2.546x, 744.1 GB/s),
  *     K=8 34.836 us (3.292x, 963.2 GB/s), K=16 57.183 us (4.021x, 1173.6 GB/s);
  *     err_out <= 3.576e-07, err_state <= 1.118e-08, state_xor_rc == 0, state_xor_diffs == 0.
+ *   - state_edit_cuda: unverified_no_gpu (sm_75/sm_121 parity harness wired in
+ *     XENO_DN_CUDA_MAIN for xeno_cuda_deltanet_state_edit_f32; not yet run on GPU).
  *   - Reproduce via notebooks/XENO_T4_BREAKTHROUGH_COLAB.ipynb (Cell 4c) or:
  *       nvcc -O3 -std=c++17 -arch=sm_75 -DXENO_DN_CUDA_MAIN -Icore \
  *            core/cuda/xeno_deltanet_cuda.cu -o /tmp/bench_deltanet_t4
@@ -601,6 +603,113 @@ extern "C" int xeno_cuda_deltanet_state_xor_u32(
     return (int)cudaGetLastError();
 }
 
+#ifndef XENO_DN_EDIT_AFFINE
+#define XENO_DN_EDIT_AFFINE         0
+#endif
+#ifndef XENO_DN_EDIT_NORM_PRESERVED
+#define XENO_DN_EDIT_NORM_PRESERVED 1
+#endif
+
+static __device__ __forceinline__ double xeno_dn_cuda_warp_sum_f64(double v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+extern "C" __global__ void xeno_dn_state_edit_f32_kernel(
+    float       *__restrict__ d_rec_state,
+    const float *__restrict__ d_bias,
+    const float *__restrict__ d_gate,
+    uint32_t                  Hv,
+    uint32_t                  Dk,
+    uint32_t                  Dv,
+    float                     strength,
+    float                     scale,
+    float                     eps,
+    int                       mode
+) {
+    const uint32_t row_idx = blockIdx.x;
+    if (row_idx >= Hv * Dk) return;
+    const size_t row_off = (size_t)row_idx * (size_t)Dv;
+    float *row = d_rec_state + row_off;
+    const float *b_row = d_bias ? (d_bias + row_off) : nullptr;
+    const float g = d_gate ? (1.0f + strength * d_gate[row_idx]) : 1.0f;
+    const float b_coeff = strength * scale;
+
+    __shared__ double s_warp[4];
+    __shared__ double s_norm0_sq;
+    __shared__ double s_norm1_sq;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    if (mode == XENO_DN_EDIT_NORM_PRESERVED) {
+        double p0 = 0.0;
+        for (uint32_t v = tid; v < Dv; v += blockDim.x) {
+            const double val = (double)row[v];
+            p0 += val * val;
+        }
+        p0 = xeno_dn_cuda_warp_sum_f64(p0);
+        if (lane == 0u) s_warp[warp] = p0;
+        __syncthreads();
+        if (tid == 0u) s_norm0_sq = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
+        __syncthreads();
+    }
+
+    double p1 = 0.0;
+    for (uint32_t v = tid; v < Dv; v += blockDim.x) {
+        const float nv = b_row ? fmaf(b_coeff, b_row[v], g * row[v]) : (g * row[v]);
+        row[v] = nv;
+        if (mode == XENO_DN_EDIT_NORM_PRESERVED) {
+            const double dn = (double)nv;
+            p1 += dn * dn;
+        }
+    }
+
+    if (mode == XENO_DN_EDIT_NORM_PRESERVED) {
+        p1 = xeno_dn_cuda_warp_sum_f64(p1);
+        if (lane == 0u) s_warp[warp] = p1;
+        __syncthreads();
+        if (tid == 0u) s_norm1_sq = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
+        __syncthreads();
+        const double eps_sq = (double)eps * (double)eps;
+        if (s_norm0_sq > eps_sq && s_norm1_sq > eps_sq) {
+            const float rescale = (float)sqrt(s_norm0_sq / s_norm1_sq);
+            for (uint32_t v = tid; v < Dv; v += blockDim.x) {
+                row[v] *= rescale;
+            }
+        }
+    }
+}
+
+extern "C" int xeno_cuda_deltanet_state_edit_f32(
+    float       *d_rec_state,
+    const float *d_bias,
+    const float *d_gate,
+    uint32_t     Hv,
+    uint32_t     Dk,
+    uint32_t     Dv,
+    float        strength,
+    float        scale,
+    float        eps,
+    int          mode,
+    void        *stream_ptr
+) {
+    if (!d_rec_state || Hv == 0u || Dk == 0u || Dv == 0u) return -1;
+    if (mode != XENO_DN_EDIT_AFFINE && mode != XENO_DN_EDIT_NORM_PRESERVED) return -1;
+    if (!isfinite(strength) || !isfinite(scale) || !isfinite(eps) || eps < 0.0f) return -1;
+    if (strength == 0.0f) return 0;
+    if (!d_bias && !d_gate) return 0;
+    const size_t rows = (size_t)Hv * (size_t)Dk;
+    if (rows > 2147483647u) return -1;
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    xeno_dn_state_edit_f32_kernel<<<(unsigned int)rows, 128u, 0, stream>>>(
+        d_rec_state, d_bias, d_gate, Hv, Dk, Dv, strength, scale, eps, mode
+    );
+    return (int)cudaGetLastError();
+}
+
 /* ============================================================================
  * 7. Standalone T4/GB10 Verification & Benchmark Harness (-DXENO_DN_CUDA_MAIN)
  * ========================================================================== */
@@ -853,7 +962,44 @@ int main(void) {
         cudaFree(d_ws);
     }
 
-    printf("  ]\n}\n");
+    printf("  ],\n");
+
+    /* One-shot state_edit GPU vs CPU parity (affine + norm-preserved) */
+    {
+        std::vector<float> h_b(state_n), h_g((size_t)Hv * Dk);
+        for (size_t i = 0; i < state_n; ++i) h_b[i] = dn_randf(&rng, 0.4f);
+        for (size_t i = 0; i < h_g.size(); ++i) h_g[i] = dn_randf(&rng, 0.3f);
+        float *d_eb = nullptr, *d_eg = nullptr;
+        DN_CHECK(cudaMalloc(&d_eb, state_n * sizeof(float)));
+        DN_CHECK(cudaMalloc(&d_eg, h_g.size() * sizeof(float)));
+        DN_CHECK(cudaMemcpy(d_eb, h_b.data(), state_n * sizeof(float), cudaMemcpyHostToDevice));
+        DN_CHECK(cudaMemcpy(d_eg, h_g.data(), h_g.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        double max_aff_err = 0.0, max_nrm_err = 0.0;
+        for (int mode = 0; mode <= 1; ++mode) {
+            std::vector<float> cpu_s = h_state_init;
+            std::vector<float> gpu_s(state_n);
+            (void)xeno_deltanet_state_edit_f32(cpu_s.data(), h_b.data(), h_g.data(), Hv, Dk, Dv, 0.75f, 0.07f, 1e-12f, mode);
+            DN_CHECK(cudaMemcpy(d_state, h_state_init.data(), state_n * sizeof(float), cudaMemcpyHostToDevice));
+            int erc = xeno_cuda_deltanet_state_edit_f32(d_state, d_eb, d_eg, Hv, Dk, Dv, 0.75f, 0.07f, 1e-12f, mode, stream);
+            DN_CHECK(cudaStreamSynchronize(stream));
+            DN_CHECK(cudaMemcpy(gpu_s.data(), d_state, state_n * sizeof(float), cudaMemcpyDeviceToHost));
+            double em = 0.0;
+            if (erc == 0) {
+                for (size_t i = 0; i < state_n; ++i) {
+                    double d = fabs((double)gpu_s[i] - (double)cpu_s[i]);
+                    if (d > em) em = d;
+                }
+            } else {
+                em = -1.0;
+            }
+            if (mode == 0) max_aff_err = em; else max_nrm_err = em;
+        }
+        printf("  \"state_edit_max_err_affine\": %.3e,\n  \"state_edit_max_err_norm_preserved\": %.3e\n}\n",
+               max_aff_err, max_nrm_err);
+        cudaFree(d_eb);
+        cudaFree(d_eg);
+    }
 
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
