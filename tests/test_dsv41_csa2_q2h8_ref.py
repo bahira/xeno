@@ -15,12 +15,16 @@ Compiles core/xeno_kv_gauge.h via gcc (no GPU / PyTorch required) and verifies:
 """
 from __future__ import annotations
 
+import copy
 import ctypes
+import importlib.util
+import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -31,6 +35,8 @@ E8_HDR = REPO / "core" / "xeno_e8_codec.h"
 CUDA_SRC = REPO / "core" / "cuda" / "xeno_dsv41_csa2_q2h8_cuda.cu"
 BENCH_SRC = REPO / "core" / "cuda" / "bench_dsv41_csa2_q2h8_cuda.cu"
 CUDA_MAKEFILE = REPO / "core" / "cuda" / "Makefile"
+P4_EVAL_SCRIPT = REPO / "recipes" / "fitq2-dgx-spark" / "eval_csa2_q2h8_receipt.py"
+P4_RUN_SCRIPT = REPO / "recipes" / "dgx-spark" / "run_p4_csa2_q2h8.sh"
 
 NOPE = 448
 DROPE = 64
@@ -516,6 +522,359 @@ def test_csa2_q2h8_bench_and_makefile_invariants() -> None:
         assert token in bench_code, f"Missing duel benchmark token {token}"
 
 
+def _load_p4_evaluator():
+    spec = importlib.util.spec_from_file_location("eval_csa2_q2h8_receipt", P4_EVAL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sample_q2h8_receipt() -> dict:
+    return {
+        "status": "measured",
+        "device": "NVIDIA GB10",
+        "compute_cap": "12.1",
+        "zero_copy": 0,
+        "layout": "TensorFold DeepSeek-V4.1-Flash CSA2 (NOPE=448 + RoPE=64) Q2-H8 + Identity A",
+        "bytes_per_tok": 256,
+        "ratio_vs_fp8_584b": 0.43836,
+        "ratio_vs_q4_368b": 0.69565,
+        "parity_with_mu_attn_cos": 0.999312,
+        "parity_no_mu_attn_cos": 0.994120,
+        "parity_pass": True,
+        "configs": [
+            {
+                "Hq": 32,
+                "T": 4096,
+                "splits": 32,
+                "sparse": False,
+                "n_active": 4096,
+                "q2h8_256b_us": 120.0,
+                "q2h8_256b_eff_gbs": 19.934,
+                "q2h8_256b_raw_gbs": 8.738,
+            },
+            {
+                "Hq": 128,
+                "T": 16384,
+                "splits": 64,
+                "sparse": False,
+                "n_active": 16384,
+                "q2h8_256b_us": 800.0,
+                "q2h8_256b_eff_gbs": 11.960,
+                "q2h8_256b_raw_gbs": 5.243,
+            },
+            {
+                "Hq": 128,
+                "T": 16384,
+                "splits": 32,
+                "sparse": True,
+                "n_active": 2048,
+                "q2h8_256b_us": 110.0,
+                "q2h8_256b_eff_gbs": 10.873,
+                "q2h8_256b_raw_gbs": 4.766,
+            },
+        ],
+        "lut_vs_analytical_duel": {
+            "layout": "soa_coalesced",
+            "n_tokens": 16384,
+            "n_blocks_8d": 917504,
+            "parity_tokens_checked": 64,
+            "duel_h8_max_abs_err": 1.2e-5,
+            "duel_q2_max_abs_err": 1.0e-5,
+            "duel_e8_max_abs_err": 1.5e-5,
+            "duel_parity_pass": True,
+            "h8_lut_2kib_us": 18.0,
+            "q2_lut256_half2_us": 21.0,
+            "e8_branchless_analytical_us": 36.0,
+            "h8_vs_q2_lut256_speedup_x": 1.1667,
+            "lut_speedup_vs_analytical_x": 2.0,
+        },
+    }
+
+
+def _sample_ref_kv_receipt() -> dict:
+    return {
+        "status": "measured",
+        "device": "NVIDIA GB10",
+        "compute_cap": "12.1",
+        "zero_copy": 0,
+        "configs": [
+            {
+                "Hq": 32,
+                "T": 4096,
+                "splits": 32,
+                "sparse": False,
+                "n_active": 4096,
+                "fp8_584b_us": 180.0,
+                "q4_spear_368b_us": 150.0,
+            },
+            {
+                "Hq": 128,
+                "T": 16384,
+                "splits": 64,
+                "sparse": False,
+                "n_active": 16384,
+                "fp8_584b_us": 1200.0,
+                "q4_spear_368b_us": 950.0,
+            },
+            {
+                "Hq": 128,
+                "T": 16384,
+                "splits": 32,
+                "sparse": True,
+                "n_active": 2048,
+                "fp8_584b_us": 160.0,
+                "q4_spear_368b_us": 130.0,
+            },
+        ],
+    }
+
+
+_CLEAN_PTXAS_LOG = """\
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'xeno_csa2_q2h8_prepare_q_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_prepare_q_kernel
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 360 bytes cmem[0]
+ptxas info    : Compiling entry function 'xeno_csa2_q2h8_append_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_append_kernel
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, 6144 bytes smem, 440 bytes cmem[0]
+ptxas info    : Compiling entry function 'xeno_csa2_q2h8_attend_splitk_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_attend_splitk_kernel
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, 4608 bytes smem, 472 bytes cmem[0]
+ptxas info    : Compiling entry function 'xeno_csa2_q2h8_merge_inv_fwht_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_merge_inv_fwht_kernel
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, 408 bytes cmem[0]
+ptxas info    : Compiling entry function 'unrelated_other_kernel' for 'sm_121'
+ptxas info    : Function properties for unrelated_other_kernel
+    64 bytes stack frame, 32 bytes spill stores, 32 bytes spill loads
+"""
+
+
+def test_p4_eval_valid_go_and_nogo_classification() -> None:
+    mod = _load_p4_evaluator()
+    data = _sample_q2h8_receipt()
+    ref = _sample_ref_kv_receipt()
+
+    res = mod.evaluate_csa2_q2h8_receipt(
+        data, ref_kv_data=ref, ptxas_log_text=_CLEAN_PTXAS_LOG, print_table=False
+    )
+    assert res["ok"] is True
+    assert res["go"] == 3
+    assert res["nogo"] == 0
+    assert res["fail"] == 0
+    assert res["ptxas"]["ok"] is True
+    assert res["ptxas"]["kernel_count"] == 4
+    assert res["ptxas"]["ignored_kernel_count"] == 1
+    assert abs(res["duel"]["computed_h8_vs_q2_lut256_x"] - (21.0 / 18.0)) < 1e-6
+    assert abs(res["duel"]["e8_vs_q2_lut256_ratio_x"] - (36.0 / 21.0)) < 1e-6
+
+    # L2-warm regression: config 0 slower than Q4-SPEAR (160 us > 150 us), config 2 slower than both (200 us > 160 us)
+    nogo_data = copy.deepcopy(data)
+    nogo_data["configs"][0]["q2h8_256b_us"] = 160.0
+    nogo_data["configs"][2]["q2h8_256b_us"] = 200.0
+    res_nogo = mod.evaluate_csa2_q2h8_receipt(
+        nogo_data, ref_kv_data=ref, ptxas_log_text=_CLEAN_PTXAS_LOG, print_table=False
+    )
+    assert res_nogo["ok"] is True
+    assert res_nogo["go"] == 1
+    assert res_nogo["nogo"] == 2
+    assert res_nogo["fail"] == 0
+    assert res_nogo["verdicts"][0]["verdict"] == "NO-GO"
+    assert res_nogo["verdicts"][0]["reason"] == "slower_than_q4_spear"
+    assert res_nogo["verdicts"][1]["verdict"] == "GO"
+    assert res_nogo["verdicts"][2]["verdict"] == "NO-GO"
+    assert res_nogo["verdicts"][2]["reason"] == "slower_than_fp8_and_q4_spear"
+
+    # Inline speedup fields without ref_kv_data also flag slower_than_fp8 as NO-GO
+    inline_data = copy.deepcopy(data)
+    inline_data["configs"][0]["speedup_vs_fp8_x"] = 0.92
+    inline_data["configs"][0]["speedup_vs_q4_x"] = 1.05
+    inline_data["configs"][1]["speedup_vs_fp8_x"] = 1.25
+    inline_data["configs"][1]["speedup_vs_q4_x"] = 1.10
+    res_inline = mod.evaluate_csa2_q2h8_receipt(inline_data, print_table=False)
+    assert res_inline["ok"] is True
+    assert res_inline["go"] == 1
+    assert res_inline["nogo"] == 2
+    assert res_inline["verdicts"][0]["verdict"] == "NO-GO"
+    assert res_inline["verdicts"][0]["reason"] == "slower_than_fp8"
+    assert res_inline["verdicts"][1]["verdict"] == "GO"
+    assert res_inline["verdicts"][2]["verdict"] == "NO-GO"
+    assert res_inline["verdicts"][2]["reason"] == "no_baseline_ref"
+
+
+def test_p4_eval_hard_failures_and_ptxas() -> None:
+    mod = _load_p4_evaluator()
+    base = _sample_q2h8_receipt()
+    ref = _sample_ref_kv_receipt()
+
+    # zero_copy != 0 (int and bool)
+    for bad_zc in (1, False):
+        d = copy.deepcopy(base)
+        d["zero_copy"] = bad_zc
+        r = mod.evaluate_csa2_q2h8_receipt(d, ref_kv_data=ref, print_table=False)
+        assert r["ok"] is False and r["fail"] == 1
+
+    # parity_pass != True
+    d = copy.deepcopy(base)
+    d["parity_pass"] = False
+    assert mod.evaluate_csa2_q2h8_receipt(d, ref_kv_data=ref, print_table=False)["ok"] is False
+
+    # parity_with_mu_attn_cos < 0.99
+    d = copy.deepcopy(base)
+    d["parity_with_mu_attn_cos"] = 0.985
+    d["parity_no_mu_attn_cos"] = 0.970
+    assert mod.evaluate_csa2_q2h8_receipt(d, ref_kv_data=ref, print_table=False)["ok"] is False
+
+    # parity_with_mu_attn_cos <= parity_no_mu_attn_cos
+    d = copy.deepcopy(base)
+    d["parity_with_mu_attn_cos"] = 0.995
+    d["parity_no_mu_attn_cos"] = 0.995
+    assert mod.evaluate_csa2_q2h8_receipt(d, ref_kv_data=ref, print_table=False)["ok"] is False
+
+    # duel_parity_pass = False
+    d = copy.deepcopy(base)
+    d["lut_vs_analytical_duel"]["duel_parity_pass"] = False
+    assert mod.evaluate_csa2_q2h8_receipt(d, ref_kv_data=ref, print_table=False)["ok"] is False
+
+    # non-finite timings (config and duel)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        d1 = copy.deepcopy(base)
+        d1["configs"][0]["q2h8_256b_us"] = bad_val
+        assert mod.evaluate_csa2_q2h8_receipt(d1, ref_kv_data=ref, print_table=False)["ok"] is False
+        d2 = copy.deepcopy(base)
+        d2["lut_vs_analytical_duel"]["h8_lut_2kib_us"] = bad_val
+        assert mod.evaluate_csa2_q2h8_receipt(d2, ref_kv_data=ref, print_table=False)["ok"] is False
+
+    # missing required top-level / nested fields
+    d = copy.deepcopy(base)
+    del d["lut_vs_analytical_duel"]["q2_lut256_half2_us"]
+    assert mod.evaluate_csa2_q2h8_receipt(d, print_table=False)["ok"] is False
+    d = copy.deepcopy(base)
+    del d["bytes_per_tok"]
+    assert mod.evaluate_csa2_q2h8_receipt(d, print_table=False)["ok"] is False
+
+    # ptxas failure modes: stack frame, spill stores, spill loads, and 0-kernel log
+    bad_logs = (
+        """ptxas info    : Compiling entry function 'xeno_csa2_q2h8_append_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_append_kernel
+    16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+""",
+        """ptxas info    : Compiling entry function 'xeno_csa2_q2h8_attend_splitk_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_attend_splitk_kernel
+    0 bytes stack frame, 8 bytes spill stores, 0 bytes spill loads
+""",
+        """ptxas info    : Compiling entry function 'xeno_csa2_q2h8_attend_splitk_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_attend_splitk_kernel
+    0 bytes stack frame, 0 bytes spill stores, 12 bytes spill loads
+""",
+        "ptxas info    : Compiling entry function 'unrelated_kernel' for 'sm_121'\n"
+        "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n",
+        "",
+    )
+    for bad_log in bad_logs:
+        r = mod.evaluate_csa2_q2h8_receipt(
+            base, ref_kv_data=ref, ptxas_log_text=bad_log, print_table=False
+        )
+        assert r["ok"] is False and r["fail"] == 1
+        assert r["ptxas"]["ok"] is False
+
+
+def test_p4_eval_cli_exit_codes() -> None:
+    with tempfile.TemporaryDirectory(prefix="xeno_p4_cli_") as td_str:
+        td = Path(td_str)
+        good_json = td / "good.json"
+        bad_json = td / "bad.json"
+        ref_json = td / "ref.json"
+        good_log = td / "good.ptxas.log"
+        bad_log = td / "bad.ptxas.log"
+
+        good_json.write_text(json.dumps(_sample_q2h8_receipt()), encoding="utf-8", newline="\n")
+        bad_data = _sample_q2h8_receipt()
+        bad_data["zero_copy"] = 1
+        bad_json.write_text(json.dumps(bad_data), encoding="utf-8", newline="\n")
+        ref_json.write_text(json.dumps(_sample_ref_kv_receipt()), encoding="utf-8", newline="\n")
+        good_log.write_text(_CLEAN_PTXAS_LOG, encoding="utf-8", newline="\n")
+        bad_log.write_text(
+            "ptxas info : Compiling entry function 'xeno_csa2_q2h8_append_kernel' for 'sm_121'\n"
+            "    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        p_ok = subprocess.run(
+            [
+                sys.executable,
+                str(P4_EVAL_SCRIPT),
+                str(good_json),
+                "--ref-kv",
+                str(ref_json),
+                "--ptxas-log",
+                str(good_log),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_ok.returncode == 0, f"stderr={p_ok.stderr}\nstdout={p_ok.stdout}"
+        assert "SUMMARY: GO=3 NO-GO=0 FAIL=0" in p_ok.stdout
+
+        p_bad_zc = subprocess.run(
+            [sys.executable, str(P4_EVAL_SCRIPT), str(bad_json), "--ref-kv", str(ref_json)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_bad_zc.returncode == 1
+
+        p_bad_ptx = subprocess.run(
+            [
+                sys.executable,
+                str(P4_EVAL_SCRIPT),
+                str(good_json),
+                "--ref-kv",
+                str(ref_json),
+                "--ptxas-log",
+                str(bad_log),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_bad_ptx.returncode == 1
+
+
+def test_p4_makefile_and_runner_static_invariants() -> None:
+    makefile = CUDA_MAKEFILE.read_text(encoding="utf-8")
+    assert re.search(r"^\.PHONY:.*\bptxas-csa2-q2h8\b", makefile, flags=re.MULTILINE)
+    assert "ptxas-csa2-q2h8:" in makefile
+    assert "-Xptxas=-v" in makefile
+    assert "-c xeno_dsv41_csa2_q2h8_cuda.cu" in makefile
+    assert "$$tmp_o" in makefile
+    assert "trap 'rm -f \"$$tmp_o\"'" in makefile
+
+    eval_raw = P4_EVAL_SCRIPT.read_bytes()
+    assert b"\r" not in eval_raw, "eval_csa2_q2h8_receipt.py must use LF-only endings"
+
+    raw = P4_RUN_SCRIPT.read_bytes()
+    assert b"\r" not in raw, "run_p4_csa2_q2h8.sh must use strict LF-only endings"
+    sh = raw.decode("utf-8")
+    assert sh.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in sh
+    assert "trap " in sh
+    assert "ptxas-csa2-q2h8" in sh
+    assert "nm -u core/cuda/libxeno_dsv41_csa2_q2h8_cuda.so" in sh
+    for sym in ("cudaMalloc", "cudaDeviceSynchronize", "cudaHostRegisterMapped"):
+        assert sym in sh, f"Missing nm -u audit symbol {sym}"
+    assert "eval_csa2_q2h8_receipt.py" in sh
+    assert "--ref-kv" in sh
+    assert "--ptxas-log" in sh
+
+
 if __name__ == "__main__":
     test_csa2_q2h8_bytes_budget()
     test_csa2_q2h8_identity_a_and_quality()
@@ -524,4 +883,8 @@ if __name__ == "__main__":
     test_csa2_q2h8_cuda_static_invariants()
     test_csa2_q2h8_p0_p3_hardening_invariants()
     test_csa2_q2h8_bench_and_makefile_invariants()
+    test_p4_eval_valid_go_and_nogo_classification()
+    test_p4_eval_hard_failures_and_ptxas()
+    test_p4_eval_cli_exit_codes()
+    test_p4_makefile_and_runner_static_invariants()
     print("ALL CSA2 Q2-H8 REFERENCE TESTS PASS")

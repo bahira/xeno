@@ -20,15 +20,21 @@ bit-for-bit / byte-for-byte against strict C99 compiled with ``-ffp-contract=off
   ``xeno_spear_policy.h`` Q4-SPEAR and Q2-SPEAR (RMS / LSQ) codecs.
 - ``xgv1_serialize`` / ``xgv1_deserialize``: hostile-input-safe ``XGV1`` binary
   calibration format with CRC32C verification and finite-value checks.
+- ``pack_cartridge`` / ``unpack_cartridge`` / ``compose_cartridges``: tamper-proof
+  ``XGC1`` KV cartridge format (dual CRC-32C + SHA-256 over header prefix, canonical
+  JSON metadata, and compact quantized payload) and strict RoPE-gauge composition.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+import hashlib
+import hmac
+import json
 import math
 import struct
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -46,8 +52,20 @@ XGV1_REC_HDR_SIZE = 12
 XGV1_MAX_RECORDS = 4096
 XGV1_MAX_DIM = 16384
 
+XGC1_MAGIC = 0x31434758  # "XGC1" little-endian
+XGC1_VERSION = 1
+XGC1_HDR_SIZE = 56
+XGC1_FLAG_CENTER_MU = 1
+XGC1_FLAG_HAS_BOS = 2
+XGC1_KNOWN_FLAGS = XGC1_FLAG_CENTER_MU | XGC1_FLAG_HAS_BOS
+_XGC1_PREFIX_FMT = "<IIIII"
+_XGC1_HDR_FMT = "<IIIIII32s"
+_XGC1_PREFIX_SIZE = 20
+
 Q3_GROUP = 64
 Q3_BLOCK_BYTES = 26
+_Q4_SPEAR_BLOCK_BYTES = 34  # 2 B <u2 FP16 scale + 32 B packed nibbles (4.25 bpe)
+_Q2_SPEAR_BLOCK_BYTES = 18  # 2 B <u2 FP16 scale + 16 B packed 2-bit codes (2.25 bpe)
 
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
 _CRC32C_POLY = 0x82F63B78
@@ -729,18 +747,12 @@ def q3_gauss_unpack(
 # 6. Q4-SPEAR & Q2-SPEAR Round-Trip Helpers (core/xeno_spear_policy.h)
 # ============================================================================
 
-def q4_spear_quant_dequant(x: np.ndarray) -> np.ndarray:
-    """Round-trip ``float32`` blocks (G=64) through Q4-SPEAR matching ``xeno_kv_gauge_quant_dequant_f32``."""
-    arr = np.ascontiguousarray(x, dtype=np.float32)
-    if arr.ndim == 0 or (arr.shape[-1] % Q3_GROUP) != 0:
-        raise ValueError(f"Last dimension must be a multiple of {Q3_GROUP}, got shape {arr.shape}")
-    if arr.size == 0:
-        return arr.copy()
-
+def _q4_spear_quant_core(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     n_blocks = arr.size // Q3_GROUP
     blk = arr.reshape(n_blocks, Q3_GROUP)
     amax = np.max(np.abs(blk), axis=1)
-    sc = f16_bits_to_f32(f32_to_f16_bits(amax))
+    sc_f16 = f32_to_f16_bits(amax)
+    sc = f16_bits_to_f32(sc_f16)
     sc_ok = sc > np.float32(1e-12)
     safe_sc = np.where(sc_ok, sc, np.float32(1.0))
     inv = np.where(sc_ok, np.float32(1.0) / safe_sc, np.float32(0.0))
@@ -759,19 +771,45 @@ def q4_spear_quant_dequant(x: np.ndarray) -> np.ndarray:
         bad_in,
         np.uint8(7),
         np.where(v <= np.float32(-1.0), np.uint8(0), np.where(v >= np.float32(1.0), np.uint8(15), best_k)),
-    )
-    out = (sc[:, None] * _SPEAR_Q4_GRID[nib]).astype(np.float32)
-    return out.reshape(arr.shape)
+    ).astype(np.uint8)
+    return sc_f16, nib
 
 
-def q2_spear_quant_dequant(x: np.ndarray, lsq: bool = False) -> np.ndarray:
-    """Round-trip ``float32`` blocks (G=64) through Q2-SPEAR (RMS or LSQ) matching C99."""
-    arr = np.ascontiguousarray(x, dtype=np.float32)
-    if arr.ndim == 0 or (arr.shape[-1] % Q3_GROUP) != 0:
-        raise ValueError(f"Last dimension must be a multiple of {Q3_GROUP}, got shape {arr.shape}")
+def _q4_spear_pack(arr: np.ndarray) -> bytes:
     if arr.size == 0:
-        return arr.copy()
+        return b""
+    sc_f16, nib = _q4_spear_quant_core(arr)
+    n_blocks = sc_f16.shape[0]
+    packed = (nib[:, 0::2] | (nib[:, 1::2] << np.uint8(4))).astype(np.uint8)
+    out = np.empty((n_blocks, _Q4_SPEAR_BLOCK_BYTES), dtype=np.uint8)
+    out[:, 0:2] = sc_f16.astype("<u2").view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:_Q4_SPEAR_BLOCK_BYTES] = packed
+    return out.tobytes()
 
+
+def _q4_spear_unpack(raw: memoryview, shape: Tuple[int, ...]) -> np.ndarray:
+    if (len(raw) % _Q4_SPEAR_BLOCK_BYTES) != 0:
+        raise ValueError(
+            f"Q4-SPEAR buffer length must be a multiple of {_Q4_SPEAR_BLOCK_BYTES}, got {len(raw)}"
+        )
+    n_blocks = len(raw) // _Q4_SPEAR_BLOCK_BYTES
+    n_elems = n_blocks * Q3_GROUP
+    if int(np.prod(shape, dtype=np.int64)) != n_elems:
+        raise ValueError(f"Q4-SPEAR shape {shape} does not match {n_elems} unpacked elements")
+    if n_blocks == 0:
+        return np.empty(shape, dtype=np.float32)
+    blk_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, _Q4_SPEAR_BLOCK_BYTES)
+    sc_f16 = blk_u8[:, 0:2].copy().view("<u2").reshape(n_blocks)
+    sc = f16_bits_to_f32(sc_f16)
+    packed = blk_u8[:, 2:_Q4_SPEAR_BLOCK_BYTES]
+    nib = np.empty((n_blocks, Q3_GROUP), dtype=np.uint8)
+    nib[:, 0::2] = packed & np.uint8(0x0F)
+    nib[:, 1::2] = (packed >> np.uint8(4)) & np.uint8(0x0F)
+    out = (sc[:, None] * _SPEAR_Q4_GRID[nib]).astype(np.float32, copy=False)
+    return out.reshape(shape)
+
+
+def _q2_spear_quant_core(arr: np.ndarray, lsq: bool = False) -> Tuple[np.ndarray, np.ndarray]:
     n_blocks = arr.size // Q3_GROUP
     blk = arr.reshape(n_blocks, Q3_GROUP)
     s2 = np.zeros(n_blocks, dtype=np.float32)
@@ -793,12 +831,10 @@ def q2_spear_quant_dequant(x: np.ndarray, lsq: bool = False) -> np.ndarray:
             np.uint8(0),
             np.where(v < np.float32(0.0), np.uint8(1), np.where(v < _SPEAR_Q2_THR, np.uint8(2), np.uint8(3))),
         ),
-    )
+    ).astype(np.uint8)
 
     if not lsq:
-        sc = f16_bits_to_f32(f32_to_f16_bits(rms))
-        out = (sc[:, None] * _SPEAR_Q2_LEVELS[q]).astype(np.float32)
-        return out.reshape(arr.shape)
+        return f32_to_f16_bits(rms), q
 
     lv = _SPEAR_Q2_LEVELS[q]
     sxq = np.zeros(n_blocks, dtype=np.float32)
@@ -810,8 +846,75 @@ def q2_spear_quant_dequant(x: np.ndarray, lsq: bool = False) -> np.ndarray:
     sq2_ok = sq2 > np.float32(1e-12)
     safe_sq2 = np.where(sq2_ok, sq2, np.float32(1.0))
     raw_d = np.where(sq2_ok, sxq / safe_sq2, np.float32(0.0)).astype(np.float32)
-    d = f16_bits_to_f32(f32_to_f16_bits(raw_d))
-    out = (d[:, None] * lv).astype(np.float32)
+    return f32_to_f16_bits(raw_d), q
+
+
+def _q2_spear_pack(arr: np.ndarray, lsq: bool = False) -> bytes:
+    if arr.size == 0:
+        return b""
+    d_f16, q = _q2_spear_quant_core(arr, lsq=lsq)
+    n_blocks = d_f16.shape[0]
+    q4 = q.reshape(n_blocks, 16, 4)
+    packed = (
+        q4[:, :, 0]
+        | (q4[:, :, 1] << np.uint8(2))
+        | (q4[:, :, 2] << np.uint8(4))
+        | (q4[:, :, 3] << np.uint8(6))
+    ).astype(np.uint8)
+    out = np.empty((n_blocks, _Q2_SPEAR_BLOCK_BYTES), dtype=np.uint8)
+    out[:, 0:2] = d_f16.astype("<u2").view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:_Q2_SPEAR_BLOCK_BYTES] = packed
+    return out.tobytes()
+
+
+def _q2_spear_unpack(raw: memoryview, shape: Tuple[int, ...]) -> np.ndarray:
+    if (len(raw) % _Q2_SPEAR_BLOCK_BYTES) != 0:
+        raise ValueError(
+            f"Q2-SPEAR buffer length must be a multiple of {_Q2_SPEAR_BLOCK_BYTES}, got {len(raw)}"
+        )
+    n_blocks = len(raw) // _Q2_SPEAR_BLOCK_BYTES
+    n_elems = n_blocks * Q3_GROUP
+    if int(np.prod(shape, dtype=np.int64)) != n_elems:
+        raise ValueError(f"Q2-SPEAR shape {shape} does not match {n_elems} unpacked elements")
+    if n_blocks == 0:
+        return np.empty(shape, dtype=np.float32)
+    blk_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, _Q2_SPEAR_BLOCK_BYTES)
+    d_f16 = blk_u8[:, 0:2].copy().view("<u2").reshape(n_blocks)
+    d = f16_bits_to_f32(d_f16)
+    packed = blk_u8[:, 2:_Q2_SPEAR_BLOCK_BYTES]
+    q4 = np.empty((n_blocks, 16, 4), dtype=np.uint8)
+    for k in range(4):
+        q4[:, :, k] = (packed >> np.uint8(k * 2)) & np.uint8(3)
+    q = q4.reshape(n_blocks, Q3_GROUP)
+    out = (d[:, None] * _SPEAR_Q2_LEVELS[q]).astype(np.float32, copy=False)
+    return out.reshape(shape)
+
+
+def q4_spear_quant_dequant(x: np.ndarray) -> np.ndarray:
+    """Round-trip ``float32`` blocks (G=64) through Q4-SPEAR matching ``xeno_kv_gauge_quant_dequant_f32``."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if arr.ndim == 0 or (arr.shape[-1] % Q3_GROUP) != 0:
+        raise ValueError(f"Last dimension must be a multiple of {Q3_GROUP}, got shape {arr.shape}")
+    if arr.size == 0:
+        return arr.copy()
+
+    sc_f16, nib = _q4_spear_quant_core(arr)
+    sc = f16_bits_to_f32(sc_f16)
+    out = (sc[:, None] * _SPEAR_Q4_GRID[nib]).astype(np.float32)
+    return out.reshape(arr.shape)
+
+
+def q2_spear_quant_dequant(x: np.ndarray, lsq: bool = False) -> np.ndarray:
+    """Round-trip ``float32`` blocks (G=64) through Q2-SPEAR (RMS or LSQ) matching C99."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if arr.ndim == 0 or (arr.shape[-1] % Q3_GROUP) != 0:
+        raise ValueError(f"Last dimension must be a multiple of {Q3_GROUP}, got shape {arr.shape}")
+    if arr.size == 0:
+        return arr.copy()
+
+    d_f16, q = _q2_spear_quant_core(arr, lsq=lsq)
+    d = f16_bits_to_f32(d_f16)
+    out = (d[:, None] * _SPEAR_Q2_LEVELS[q]).astype(np.float32)
     return out.reshape(arr.shape)
 
 
@@ -1005,9 +1108,738 @@ def xgv1_deserialize(data: Union[bytes, bytearray, memoryview]) -> Xgv1Table:
     return Xgv1Table(flags=flags, records=records)
 
 
+# ============================================================================
+# 8. Tamper-Proof XGC1 KV Cartridge Format (CRC-32C + SHA-256) & Composition
+# ============================================================================
+
+_XGC1_ALLOWED_CODECS = (
+    KvCodecId.FP16,
+    KvCodecId.Q4_SPEAR,
+    KvCodecId.Q3_GAUSS,
+    KvCodecId.Q2_SPEAR,
+    KvCodecId.Q2_SPEAR_LSQ,
+)
+
+_XGC1_META_KEYS = frozenset(
+    {
+        "model_id",
+        "n_layers",
+        "n_kv",
+        "head_dim",
+        "rot_dim",
+        "rope_dim_full",
+        "rope_base",
+        "rot_block",
+        "rot_seed",
+        "codec",
+        "has_bos",
+        "n_tokens",
+        "layer_ids",
+        "center_mu",
+        "swa_window",
+    }
+)
+
+
+@dataclass
+class CartridgeMeta:
+    """Metadata header describing an ``XGC1`` tamper-proof KV cartridge."""
+
+    model_id: str
+    n_layers: int
+    n_kv: int
+    head_dim: int
+    rot_dim: int
+    rope_dim_full: int
+    rope_base: float
+    rot_block: int
+    rot_seed: int
+    codec: KvCodecId
+    has_bos: bool
+    n_tokens: int
+    layer_ids: Tuple[int, ...]
+    center_mu: bool = True
+    swa_window: int = 0
+
+
+@dataclass
+class CartridgeLayer:
+    """Per-layer pre-RoPE K/V tensors (and optional cartridge-local FP32 means)."""
+
+    layer_id: int
+    k_pre: np.ndarray
+    v: np.ndarray
+    mu_k_pre: Optional[np.ndarray] = None
+    mu_v: Optional[np.ndarray] = None
+
+
+@dataclass
+class ComposedCartridge:
+    """Post-RoPE attention-space result of composing two ``XGC1`` cartridges."""
+
+    meta: CartridgeMeta
+    layers: List[Tuple[int, np.ndarray, np.ndarray]]
+    delta_b: int
+    skip_b_prefix: int
+    swa_state: Optional[Any]
+
+
+def _validate_cartridge_meta(meta: CartridgeMeta) -> CartridgeMeta:
+    if not isinstance(meta, CartridgeMeta):
+        raise ValueError(f"meta must be a CartridgeMeta, got {type(meta).__name__}")
+    if not isinstance(meta.model_id, str) or len(meta.model_id.strip()) == 0:
+        raise ValueError("model_id must be a non-empty string")
+    if not _is_int(meta.n_layers) or int(meta.n_layers) < 1:
+        raise ValueError(f"n_layers must be an integer >= 1, got {meta.n_layers!r}")
+    if not _is_int(meta.n_kv) or int(meta.n_kv) < 1:
+        raise ValueError(f"n_kv must be an integer >= 1, got {meta.n_kv!r}")
+    if not _is_int(meta.head_dim) or int(meta.head_dim) < 1:
+        raise ValueError(f"head_dim must be an integer >= 1, got {meta.head_dim!r}")
+    if not _is_int(meta.n_tokens) or int(meta.n_tokens) < 1:
+        raise ValueError(f"n_tokens must be an integer >= 1, got {meta.n_tokens!r}")
+
+    n_layers = int(meta.n_layers)
+    n_kv = int(meta.n_kv)
+    head_dim = int(meta.head_dim)
+    n_tokens = int(meta.n_tokens)
+
+    if not _is_int(meta.rot_dim):
+        raise ValueError(f"rot_dim must be an integer, got {meta.rot_dim!r}")
+    rot_dim = int(meta.rot_dim)
+    if rot_dim < 0 or rot_dim > head_dim or (rot_dim & 1) != 0:
+        raise ValueError(f"rot_dim must be even in [0, {head_dim}], got {rot_dim}")
+
+    if not _is_int(meta.rope_dim_full) or int(meta.rope_dim_full) < 0:
+        raise ValueError(f"rope_dim_full must be an integer >= 0, got {meta.rope_dim_full!r}")
+    rope_dim_full = int(meta.rope_dim_full)
+    if rot_dim > 0 and rope_dim_full < rot_dim:
+        raise ValueError(f"rope_dim_full={rope_dim_full} must be >= rot_dim={rot_dim} when rot_dim > 0")
+
+    if isinstance(meta.rope_base, bool) or not isinstance(meta.rope_base, (int, float, np.integer, np.floating)):
+        raise ValueError(f"rope_base must be a finite float > 0, got {meta.rope_base!r}")
+    rope_base = float(meta.rope_base)
+    if not math.isfinite(rope_base) or rope_base <= 0.0:
+        raise ValueError(f"rope_base must be finite and > 0, got {meta.rope_base!r}")
+
+    if not _is_int(meta.rot_block) or int(meta.rot_block) < 0:
+        raise ValueError(f"rot_block must be an integer >= 0, got {meta.rot_block!r}")
+    rot_block = int(meta.rot_block)
+    rot_seed = _validate_u64(meta.rot_seed, "rot_seed")
+
+    if not _is_int(meta.swa_window) or int(meta.swa_window) < 0:
+        raise ValueError(f"swa_window must be an integer >= 0, got {meta.swa_window!r}")
+    swa_window = int(meta.swa_window)
+
+    if isinstance(meta.codec, bool) or not _is_int(meta.codec):
+        raise ValueError(f"codec must be a valid KvCodecId, got {meta.codec!r}")
+    try:
+        codec = KvCodecId(int(meta.codec))
+    except ValueError as exc:
+        raise ValueError(f"Unknown XGC1 codec id: {meta.codec!r}") from exc
+    if codec not in _XGC1_ALLOWED_CODECS:
+        raise ValueError(f"Unsupported XGC1 codec: {codec.name} ({int(codec)})")
+
+    if codec != KvCodecId.FP16:
+        if (head_dim % Q3_GROUP) != 0:
+            raise ValueError(
+                f"{codec.name} requires head_dim to be a multiple of {Q3_GROUP}, got {head_dim}"
+            )
+        if rot_block > 0:
+            if not _is_power_of_two(rot_block) or (head_dim % rot_block) != 0:
+                raise ValueError(
+                    f"rot_block={rot_block} must be a power of 2 dividing head_dim={head_dim}"
+                )
+
+    if not isinstance(meta.has_bos, bool):
+        raise ValueError(f"has_bos must be a bool, got {type(meta.has_bos).__name__}")
+    if not isinstance(meta.center_mu, bool):
+        raise ValueError(f"center_mu must be a bool, got {type(meta.center_mu).__name__}")
+
+    if not isinstance(meta.layer_ids, (tuple, list)):
+        raise ValueError(f"layer_ids must be a tuple or list of ints, got {type(meta.layer_ids).__name__}")
+    layer_ids_list: List[int] = []
+    for lid in meta.layer_ids:
+        if not _is_int(lid):
+            raise ValueError(f"layer_id must be an integer, got {type(lid).__name__}")
+        li = int(lid)
+        if li < _INT32_MIN or li > _INT32_MAX:
+            raise ValueError(f"layer_id={li} out of signed int32 range")
+        layer_ids_list.append(li)
+    if len(layer_ids_list) != n_layers:
+        raise ValueError(f"len(layer_ids)={len(layer_ids_list)} must equal n_layers={n_layers}")
+    if len(set(layer_ids_list)) != n_layers:
+        raise ValueError(f"Duplicate entries in layer_ids: {layer_ids_list}")
+
+    return CartridgeMeta(
+        model_id=meta.model_id,
+        n_layers=n_layers,
+        n_kv=n_kv,
+        head_dim=head_dim,
+        rot_dim=rot_dim,
+        rope_dim_full=rope_dim_full,
+        rope_base=rope_base,
+        rot_block=rot_block,
+        rot_seed=rot_seed,
+        codec=codec,
+        has_bos=meta.has_bos,
+        n_tokens=n_tokens,
+        layer_ids=tuple(layer_ids_list),
+        center_mu=meta.center_mu,
+        swa_window=swa_window,
+    )
+
+
+def _xgc1_tensor_nbytes(n_elems: int, codec: KvCodecId) -> int:
+    if codec == KvCodecId.FP16:
+        return n_elems * 2
+    if (n_elems % Q3_GROUP) != 0:
+        raise ValueError(f"{codec.name} element count {n_elems} is not a multiple of {Q3_GROUP}")
+    n_blocks = n_elems // Q3_GROUP
+    if codec == KvCodecId.Q3_GAUSS:
+        return n_blocks * Q3_BLOCK_BYTES
+    if codec == KvCodecId.Q4_SPEAR:
+        return n_blocks * _Q4_SPEAR_BLOCK_BYTES
+    if codec in (KvCodecId.Q2_SPEAR, KvCodecId.Q2_SPEAR_LSQ):
+        return n_blocks * _Q2_SPEAR_BLOCK_BYTES
+    raise ValueError(f"Unsupported XGC1 codec: {codec!r}")
+
+
+def _xgc1_encode_tensor(arr: np.ndarray, codec: KvCodecId) -> bytes:
+    if codec == KvCodecId.FP16:
+        return f32_to_f16_bits(arr).astype("<u2", copy=False).tobytes()
+    if codec == KvCodecId.Q3_GAUSS:
+        return q3_gauss_pack(arr)
+    if codec == KvCodecId.Q4_SPEAR:
+        return _q4_spear_pack(arr)
+    if codec == KvCodecId.Q2_SPEAR:
+        return _q2_spear_pack(arr, lsq=False)
+    if codec == KvCodecId.Q2_SPEAR_LSQ:
+        return _q2_spear_pack(arr, lsq=True)
+    raise ValueError(f"Unsupported XGC1 codec: {codec!r}")
+
+
+def _xgc1_decode_tensor(raw: memoryview, shape: Tuple[int, ...], codec: KvCodecId) -> np.ndarray:
+    if codec == KvCodecId.FP16:
+        n_elems = int(np.prod(shape, dtype=np.int64))
+        if len(raw) != n_elems * 2:
+            raise ValueError(f"FP16 buffer length mismatch: expected {n_elems * 2}, got {len(raw)}")
+        half_u16 = np.frombuffer(raw, dtype="<u2").copy()
+        return f16_bits_to_f32(half_u16).reshape(shape)
+    if codec == KvCodecId.Q3_GAUSS:
+        return q3_gauss_unpack(raw, shape=shape)
+    if codec == KvCodecId.Q4_SPEAR:
+        return _q4_spear_unpack(raw, shape=shape)
+    if codec in (KvCodecId.Q2_SPEAR, KvCodecId.Q2_SPEAR_LSQ):
+        return _q2_spear_unpack(raw, shape=shape)
+    raise ValueError(f"Unsupported XGC1 codec: {codec!r}")
+
+
+def _xgc1_meta_to_json(meta: CartridgeMeta) -> bytes:
+    obj = {
+        "center_mu": meta.center_mu,
+        "codec": int(meta.codec),
+        "has_bos": meta.has_bos,
+        "head_dim": meta.head_dim,
+        "layer_ids": list(meta.layer_ids),
+        "model_id": meta.model_id,
+        "n_kv": meta.n_kv,
+        "n_layers": meta.n_layers,
+        "n_tokens": meta.n_tokens,
+        "rope_base": meta.rope_base,
+        "rope_dim_full": meta.rope_dim_full,
+        "rot_block": meta.rot_block,
+        "rot_dim": meta.rot_dim,
+        "rot_seed": meta.rot_seed,
+        "swa_window": meta.swa_window,
+    }
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _xgc1_parse_meta_json(meta_bytes: memoryview) -> CartridgeMeta:
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"Invalid non-finite JSON constant in XGC1 metadata: {token!r}")
+
+    try:
+        text = bytes(meta_bytes).decode("utf-8")
+        obj = json.loads(text, parse_constant=_reject_const)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed XGC1 metadata JSON: {exc}") from exc
+
+    if not isinstance(obj, dict):
+        raise ValueError("XGC1 metadata JSON must be an object")
+    keys = set(obj.keys())
+    if keys != _XGC1_META_KEYS:
+        missing = sorted(_XGC1_META_KEYS - keys)
+        extra = sorted(keys - _XGC1_META_KEYS)
+        raise ValueError(f"XGC1 metadata keys mismatch: missing={missing}, extra={extra}")
+
+    int_fields = (
+        "n_layers",
+        "n_kv",
+        "head_dim",
+        "rot_dim",
+        "rope_dim_full",
+        "rot_block",
+        "rot_seed",
+        "codec",
+        "n_tokens",
+        "swa_window",
+    )
+    for k in int_fields:
+        if type(obj[k]) is not int:
+            raise ValueError(f"XGC1 metadata field {k!r} must be an int, got {type(obj[k]).__name__}")
+    for k in ("has_bos", "center_mu"):
+        if type(obj[k]) is not bool:
+            raise ValueError(f"XGC1 metadata field {k!r} must be a bool, got {type(obj[k]).__name__}")
+    if type(obj["model_id"]) is not str:
+        raise ValueError(f"XGC1 metadata field 'model_id' must be a str, got {type(obj['model_id']).__name__}")
+    if type(obj["rope_base"]) not in (int, float):
+        raise ValueError(
+            f"XGC1 metadata field 'rope_base' must be a number, got {type(obj['rope_base']).__name__}"
+        )
+    if not isinstance(obj["layer_ids"], list) or not all(type(x) is int for x in obj["layer_ids"]):
+        raise ValueError("XGC1 metadata field 'layer_ids' must be a list of ints")
+
+    meta = CartridgeMeta(
+        model_id=obj["model_id"],
+        n_layers=obj["n_layers"],
+        n_kv=obj["n_kv"],
+        head_dim=obj["head_dim"],
+        rot_dim=obj["rot_dim"],
+        rope_dim_full=obj["rope_dim_full"],
+        rope_base=float(obj["rope_base"]),
+        rot_block=obj["rot_block"],
+        rot_seed=obj["rot_seed"],
+        codec=obj["codec"],  # validated and normalized to KvCodecId below
+        has_bos=obj["has_bos"],
+        n_tokens=obj["n_tokens"],
+        layer_ids=tuple(obj["layer_ids"]),
+        center_mu=obj["center_mu"],
+        swa_window=obj["swa_window"],
+    )
+    return _validate_cartridge_meta(meta)
+
+
+def _validate_cartridge_layers(
+    meta: CartridgeMeta, layers: Sequence[CartridgeLayer]
+) -> List[Tuple[int, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]]:
+    if not isinstance(layers, (list, tuple)):
+        raise ValueError(f"layers must be a sequence of CartridgeLayer, got {type(layers).__name__}")
+    if len(layers) != meta.n_layers:
+        raise ValueError(f"len(layers)={len(layers)} must equal meta.n_layers={meta.n_layers}")
+
+    seen_ids: List[int] = []
+    expected_kv_shape = (meta.n_kv, meta.n_tokens, meta.head_dim)
+    expected_mu_shape = (meta.n_kv, meta.head_dim)
+    checked: List[Tuple[int, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]] = []
+    for layer in layers:
+        if not isinstance(layer, CartridgeLayer):
+            raise ValueError(f"Each layer must be a CartridgeLayer, got {type(layer).__name__}")
+        if not _is_int(layer.layer_id):
+            raise ValueError(f"layer.layer_id must be an int, got {type(layer.layer_id).__name__}")
+        lid = int(layer.layer_id)
+        seen_ids.append(lid)
+
+        if layer.k_pre is None or layer.v is None:
+            raise ValueError(f"Layer {lid} is missing k_pre or v")
+        k_pre = np.ascontiguousarray(layer.k_pre, dtype=np.float32)
+        v = np.ascontiguousarray(layer.v, dtype=np.float32)
+        if k_pre.shape != expected_kv_shape or v.shape != expected_kv_shape:
+            raise ValueError(
+                f"Layer {lid} k_pre/v must have shape {expected_kv_shape}, got {k_pre.shape} and {v.shape}"
+            )
+        if not bool(np.all(np.isfinite(k_pre))) or not bool(np.all(np.isfinite(v))):
+            raise ValueError(f"Non-finite (NaN/Inf) value in layer {lid} k_pre or v")
+
+        mu_k: Optional[np.ndarray] = None
+        mu_v: Optional[np.ndarray] = None
+        if meta.center_mu:
+            if layer.mu_k_pre is None:
+                mu_k = np.mean(k_pre.astype(np.float64), axis=1).astype(np.float32)
+            else:
+                mu_k = np.ascontiguousarray(layer.mu_k_pre, dtype=np.float32)
+                if mu_k.shape != expected_mu_shape:
+                    raise ValueError(
+                        f"Layer {lid} mu_k_pre must have shape {expected_mu_shape}, got {mu_k.shape}"
+                    )
+            if layer.mu_v is None:
+                mu_v = np.mean(v.astype(np.float64), axis=1).astype(np.float32)
+            else:
+                mu_v = np.ascontiguousarray(layer.mu_v, dtype=np.float32)
+                if mu_v.shape != expected_mu_shape:
+                    raise ValueError(
+                        f"Layer {lid} mu_v must have shape {expected_mu_shape}, got {mu_v.shape}"
+                    )
+            if not bool(np.all(np.isfinite(mu_k))) or not bool(np.all(np.isfinite(mu_v))):
+                raise ValueError(f"Non-finite (NaN/Inf) value in layer {lid} mu_k_pre or mu_v")
+
+        checked.append((lid, k_pre, v, mu_k, mu_v))
+
+    if tuple(seen_ids) != meta.layer_ids:
+        raise ValueError(f"Layer id order {tuple(seen_ids)} does not match meta.layer_ids {meta.layer_ids}")
+    return checked
+
+
+def pack_cartridge(meta: CartridgeMeta, layers: Sequence[CartridgeLayer]) -> bytes:
+    """Serialize pre-RoPE KV tensors into the tamper-proof ``XGC1`` binary format.
+
+    Binary layout (little-endian):
+
+    - Header (56 bytes, ``<IIIIII32s``):
+      ``magic=0x31434758 ("XGC1")``, ``version=1``, ``flags``
+      (bit 0 ``XGC1_FLAG_CENTER_MU``, bit 1 ``XGC1_FLAG_HAS_BOS``),
+      ``meta_len``, ``payload_len``, ``crc32c_val``, ``sha256_digest``.
+      Both ``crc32c_val`` and ``sha256_digest`` cover
+      ``struct.pack("<IIIII", magic, version, flags, meta_len, payload_len) + meta_bytes + payload_bytes``.
+    - Metadata (``meta_len`` bytes): canonical UTF-8 JSON
+      (``sort_keys=True, separators=(",", ":")``) containing all ``CartridgeMeta`` fields.
+    - Payload (``payload_len`` bytes): for each layer in ``meta.layer_ids`` order:
+      - If ``center_mu`` is True: ``mu_k_pre`` then ``mu_v`` as ``<f4`` (``[n_kv, head_dim]``).
+      - Encoded ``k_work`` then ``v_work`` (``[n_kv, n_tokens, head_dim]``):
+        - ``FP16``: 2 B/elem (``<u2`` via ``f32_to_f16_bits``); ``block_rot_fwd`` is NOT applied.
+        - ``Q4_SPEAR``: 34 B / 64 elems (``<u2`` FP16 amax scale + 32 B packed 4-bit nibbles, 4.25 bpe).
+        - ``Q3_GAUSS``: 26 B / 64 elems (``XenoKvQ3Block`` via ``q3_gauss_pack``, 3.25 bpe).
+        - ``Q2_SPEAR`` / ``Q2_SPEAR_LSQ``: 18 B / 64 elems (``<u2`` FP16 scale + 16 B packed 4x2-bit codes, 2.25 bpe).
+      For quantized codecs with ``rot_block > 0``, ``block_rot_fwd`` is applied before encoding
+      and ``block_rot_inv`` is applied on unpack.
+    """
+    m = _validate_cartridge_meta(meta)
+    checked_layers = _validate_cartridge_layers(m, layers)
+
+    flags = (XGC1_FLAG_CENTER_MU if m.center_mu else 0) | (XGC1_FLAG_HAS_BOS if m.has_bos else 0)
+    meta_bytes = _xgc1_meta_to_json(m)
+    if len(meta_bytes) > 0xFFFFFFFF:
+        raise ValueError("XGC1 metadata exceeds uint32 length limit")
+
+    apply_rot = m.codec != KvCodecId.FP16 and m.rot_block > 0
+    chunks: List[bytes] = []
+    payload_len = 0
+    n_rows = m.n_kv * m.n_tokens
+
+    for lid, k_pre, v, mu_k, mu_v in checked_layers:
+        if m.center_mu:
+            assert mu_k is not None and mu_v is not None
+            chunks.append(mu_k.astype("<f4", copy=False).tobytes())
+            chunks.append(mu_v.astype("<f4", copy=False).tobytes())
+            payload_len += (mu_k.size + mu_v.size) * 4
+            k_work = k_pre - mu_k[:, None, :]
+            v_work = v - mu_v[:, None, :]
+        else:
+            k_work = k_pre
+            v_work = v
+
+        if not bool(np.all(np.isfinite(k_work))) or not bool(np.all(np.isfinite(v_work))):
+            raise ValueError(f"Non-finite (NaN/Inf) value after centering layer {lid}")
+
+        if apply_rot:
+            k_work = block_rot_fwd(k_work.reshape(n_rows, m.head_dim), m.rot_block, m.rot_seed)
+            v_work = block_rot_fwd(v_work.reshape(n_rows, m.head_dim), m.rot_block, m.rot_seed)
+            if not bool(np.all(np.isfinite(k_work))) or not bool(np.all(np.isfinite(v_work))):
+                raise ValueError(f"Non-finite (NaN/Inf) value after block rotation in layer {lid}")
+        else:
+            k_work = k_work.reshape(n_rows, m.head_dim)
+            v_work = v_work.reshape(n_rows, m.head_dim)
+
+        kb = _xgc1_encode_tensor(k_work, m.codec)
+        vb = _xgc1_encode_tensor(v_work, m.codec)
+        chunks.append(kb)
+        chunks.append(vb)
+        payload_len += len(kb) + len(vb)
+        if payload_len > 0xFFFFFFFF:
+            raise ValueError("XGC1 payload exceeds uint32 length limit")
+
+    payload_bytes = b"".join(chunks)
+    prefix = struct.pack(_XGC1_PREFIX_FMT, XGC1_MAGIC, XGC1_VERSION, flags, len(meta_bytes), payload_len)
+    crc_val = crc32c(payload_bytes, crc32c(meta_bytes, crc32c(prefix)))
+    hasher = hashlib.sha256()
+    hasher.update(prefix)
+    hasher.update(meta_bytes)
+    hasher.update(payload_bytes)
+    sha_digest = hasher.digest()
+    header = struct.pack(
+        _XGC1_HDR_FMT,
+        XGC1_MAGIC,
+        XGC1_VERSION,
+        flags,
+        len(meta_bytes),
+        payload_len,
+        crc_val,
+        sha_digest,
+    )
+    return header + meta_bytes + payload_bytes
+
+
+def unpack_cartridge(
+    data: Union[bytes, bytearray, memoryview],
+) -> Tuple[CartridgeMeta, List[CartridgeLayer]]:
+    """Verify and unpack a tamper-proof ``XGC1`` binary cartridge.
+
+    Verifies length, magic, version, flags, Castagnoli CRC-32C, AND SHA-256 over
+    ``header[0:20] + meta_bytes + payload_bytes`` BEFORE parsing JSON metadata or
+    decoding any tensor bytes. Raises ``ValueError`` on any corruption or tampering.
+    """
+    mv = memoryview(data).cast("B")
+    total_len = len(mv)
+    if total_len < XGC1_HDR_SIZE:
+        raise ValueError(f"XGC1 blob too short: {total_len} < {XGC1_HDR_SIZE}")
+
+    magic, version, flags, meta_len, payload_len, crc_val, sha_digest = struct.unpack_from(
+        _XGC1_HDR_FMT, mv, 0
+    )
+    if magic != XGC1_MAGIC or version != XGC1_VERSION:
+        raise ValueError(f"Invalid XGC1 header: magic={magic:#x}, version={version}")
+    if (flags & ~XGC1_KNOWN_FLAGS) != 0:
+        raise ValueError(f"Unknown XGC1 flags: {flags:#x}")
+
+    expected_total = XGC1_HDR_SIZE + meta_len + payload_len
+    if total_len != expected_total:
+        raise ValueError(f"XGC1 length mismatch: header expects {expected_total}, got {total_len}")
+
+    prefix = mv[:_XGC1_PREFIX_SIZE]
+    meta_end = XGC1_HDR_SIZE + meta_len
+    meta_mv = mv[XGC1_HDR_SIZE:meta_end]
+    pay_mv = mv[meta_end:]
+
+    got_crc = crc32c(pay_mv, crc32c(meta_mv, crc32c(prefix)))
+    if got_crc != crc_val:
+        raise ValueError(f"XGC1 CRC32C mismatch: expected={crc_val:#010x}, got={got_crc:#010x}")
+
+    hasher = hashlib.sha256()
+    hasher.update(prefix)
+    hasher.update(meta_mv)
+    hasher.update(pay_mv)
+    got_sha = hasher.digest()
+    if not hmac.compare_digest(got_sha, sha_digest):
+        raise ValueError("XGC1 SHA-256 digest mismatch")
+
+    meta = _xgc1_parse_meta_json(meta_mv)
+    expected_flags = (XGC1_FLAG_CENTER_MU if meta.center_mu else 0) | (
+        XGC1_FLAG_HAS_BOS if meta.has_bos else 0
+    )
+    if flags != expected_flags:
+        raise ValueError(f"XGC1 header flags {flags:#x} disagree with metadata flags {expected_flags:#x}")
+
+    n_kv = meta.n_kv
+    n_tokens = meta.n_tokens
+    head_dim = meta.head_dim
+    n_rows = n_kv * n_tokens
+    n_elems = n_rows * head_dim
+    mu_nbytes = (n_kv * head_dim * 4) if meta.center_mu else 0
+    ten_nbytes = _xgc1_tensor_nbytes(n_elems, meta.codec)
+    expected_pay_len = meta.n_layers * (2 * mu_nbytes + 2 * ten_nbytes)
+    if payload_len != expected_pay_len:
+        raise ValueError(
+            f"XGC1 payload length mismatch: header={payload_len}, metadata requires {expected_pay_len}"
+        )
+
+    apply_rot = meta.codec != KvCodecId.FP16 and meta.rot_block > 0
+    kv_shape = (n_kv, n_tokens, head_dim)
+    mu_shape = (n_kv, head_dim)
+    off = 0
+    layers: List[CartridgeLayer] = []
+
+    for lid in meta.layer_ids:
+        mu_k: Optional[np.ndarray] = None
+        mu_v: Optional[np.ndarray] = None
+        if meta.center_mu:
+            mu_k = np.frombuffer(pay_mv[off : off + mu_nbytes], dtype="<f4").astype(np.float32, copy=True)
+            off += mu_nbytes
+            mu_v = np.frombuffer(pay_mv[off : off + mu_nbytes], dtype="<f4").astype(np.float32, copy=True)
+            off += mu_nbytes
+            if not bool(np.all(np.isfinite(mu_k))) or not bool(np.all(np.isfinite(mu_v))):
+                raise ValueError(f"Non-finite (NaN/Inf) value in decoded mu for layer {lid}")
+            mu_k = mu_k.reshape(mu_shape)
+            mu_v = mu_v.reshape(mu_shape)
+
+        k_dec = _xgc1_decode_tensor(pay_mv[off : off + ten_nbytes], (n_rows, head_dim), meta.codec)
+        off += ten_nbytes
+        v_dec = _xgc1_decode_tensor(pay_mv[off : off + ten_nbytes], (n_rows, head_dim), meta.codec)
+        off += ten_nbytes
+        if not bool(np.all(np.isfinite(k_dec))) or not bool(np.all(np.isfinite(v_dec))):
+            raise ValueError(f"Non-finite (NaN/Inf) value in decoded tensor for layer {lid}")
+
+        if apply_rot:
+            k_dec = block_rot_inv(k_dec, meta.rot_block, meta.rot_seed)
+            v_dec = block_rot_inv(v_dec, meta.rot_block, meta.rot_seed)
+
+        k_pre = k_dec.reshape(kv_shape)
+        v_out = v_dec.reshape(kv_shape)
+        if meta.center_mu:
+            assert mu_k is not None and mu_v is not None
+            k_pre = (k_pre + mu_k[:, None, :]).astype(np.float32, copy=False)
+            v_out = (v_out + mu_v[:, None, :]).astype(np.float32, copy=False)
+            if not bool(np.all(np.isfinite(k_pre))) or not bool(np.all(np.isfinite(v_out))):
+                raise ValueError(f"Non-finite (NaN/Inf) value after restoring mu for layer {lid}")
+
+        layers.append(CartridgeLayer(layer_id=lid, k_pre=k_pre, v=v_out, mu_k_pre=mu_k, mu_v=mu_v))
+
+    if off != payload_len:
+        raise ValueError(f"Unexpected trailing bytes in XGC1 payload: {payload_len - off}")
+
+    return meta, layers
+
+
+def _rope_cos_sin_for_pos(
+    pos: int, rot_dim: int, rope_base: float, rope_dim_full: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    half = rot_dim >> 1
+    denom = rot_dim if rope_dim_full == 0 else rope_dim_full
+    j = np.arange(half, dtype=np.float64)
+    inv_freq = np.power(np.float64(rope_base), j * (np.float64(-2.0) / np.float64(denom)))
+    theta = np.float64(pos) * inv_freq
+    c = np.cos(theta).astype(np.float32)
+    s = np.sin(theta).astype(np.float32)
+    return np.concatenate([c, c]), np.concatenate([s, s])
+
+
+def _resolve_cartridge_input(
+    cart: Union[bytes, bytearray, memoryview, Tuple[CartridgeMeta, Sequence[CartridgeLayer]]],
+    label: str,
+) -> Tuple[CartridgeMeta, List[Tuple[int, np.ndarray, np.ndarray]]]:
+    if isinstance(cart, (bytes, bytearray, memoryview)):
+        meta, layers = unpack_cartridge(cart)
+        return meta, [(l.layer_id, l.k_pre, l.v) for l in layers]
+    if isinstance(cart, tuple) and len(cart) == 2:
+        meta_raw, layers_raw = cart
+        meta = _validate_cartridge_meta(meta_raw)
+        checked = _validate_cartridge_layers(meta, layers_raw)
+        return meta, [(lid, k_pre, v) for lid, k_pre, v, _, _ in checked]
+    raise ValueError(f"{label} must be XGC1 bytes or a (CartridgeMeta, Sequence[CartridgeLayer]) tuple")
+
+
+def compose_cartridges(
+    cart_a: Union[bytes, bytearray, memoryview, Tuple[CartridgeMeta, Sequence[CartridgeLayer]]],
+    cart_b: Union[bytes, bytearray, memoryview, Tuple[CartridgeMeta, Sequence[CartridgeLayer]]],
+    *,
+    skip_b_prefix: Optional[int] = None,
+    swa_policy: str = "clear",
+    swa_b: Optional[Any] = None,
+) -> ComposedCartridge:
+    """Compose two ``XGC1`` cartridges into contiguous post-RoPE attention space.
+
+    Applies ``rope_apply`` at ``[0 .. n_a - 1]`` for cartridge A, applies ``rope_apply``
+    at ``[skip_b_prefix .. n_b - 1]`` for cartridge B followed by ``shift_rope_prefix``
+    by ``delta_b = n_a - skip_b_prefix``, and enforces explicit SWA policy handling:
+    ``"clear"`` always yields ``swa_state=None``; ``"keep_b_tail"`` requires and returns
+    ``swa_b``.
+    """
+    meta_a, layers_a = _resolve_cartridge_input(cart_a, "cart_a")
+    meta_b, layers_b = _resolve_cartridge_input(cart_b, "cart_b")
+
+    if meta_a.model_id != meta_b.model_id:
+        raise ValueError(f"model_id mismatch: {meta_a.model_id!r} != {meta_b.model_id!r}")
+    if meta_a.layer_ids != meta_b.layer_ids:
+        raise ValueError(f"layer_ids mismatch: {meta_a.layer_ids} != {meta_b.layer_ids}")
+    if meta_a.n_kv != meta_b.n_kv:
+        raise ValueError(f"n_kv mismatch: {meta_a.n_kv} != {meta_b.n_kv}")
+    if meta_a.head_dim != meta_b.head_dim:
+        raise ValueError(f"head_dim mismatch: {meta_a.head_dim} != {meta_b.head_dim}")
+    if meta_a.rot_dim != meta_b.rot_dim:
+        raise ValueError(f"rot_dim mismatch: {meta_a.rot_dim} != {meta_b.rot_dim}")
+    if meta_a.rope_dim_full != meta_b.rope_dim_full:
+        raise ValueError(f"rope_dim_full mismatch: {meta_a.rope_dim_full} != {meta_b.rope_dim_full}")
+    if float(meta_a.rope_base) != float(meta_b.rope_base):
+        raise ValueError(f"rope_base mismatch: {meta_a.rope_base!r} != {meta_b.rope_base!r}")
+
+    if skip_b_prefix is None:
+        skip = 1 if meta_b.has_bos else 0
+    else:
+        if not _is_int(skip_b_prefix):
+            raise ValueError(f"skip_b_prefix must be an integer, got {type(skip_b_prefix).__name__}")
+        skip = int(skip_b_prefix)
+    if skip < 0 or skip >= meta_b.n_tokens:
+        raise ValueError(f"skip_b_prefix={skip} must be in [0, {meta_b.n_tokens - 1}]")
+
+    if swa_policy not in ("clear", "keep_b_tail"):
+        raise ValueError(f"Invalid swa_policy={swa_policy!r}; expected 'clear' or 'keep_b_tail'")
+    if swa_policy == "clear":
+        out_swa: Optional[Any] = None
+    else:
+        if swa_b is None:
+            raise ValueError("swa_policy='keep_b_tail' requires a non-None swa_b")
+        out_swa = swa_b
+
+    n_a = meta_a.n_tokens
+    n_b_keep = meta_b.n_tokens - skip
+    delta_b = n_a - skip
+    n_kv = meta_a.n_kv
+    head_dim = meta_a.head_dim
+    rot_dim = meta_a.rot_dim
+    rope_dim_full = meta_a.rope_dim_full
+    rope_base = meta_a.rope_base
+
+    if rot_dim > 0:
+        cos_sin_a = [_rope_cos_sin_for_pos(p, rot_dim, rope_base, rope_dim_full) for p in range(n_a)]
+        cos_sin_b = [
+            _rope_cos_sin_for_pos(skip + i, rot_dim, rope_base, rope_dim_full) for i in range(n_b_keep)
+        ]
+    else:
+        cos_sin_a = []
+        cos_sin_b = []
+
+    composed_layers: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    for (lid, k_a_pre, v_a), (_, k_b_pre, v_b) in zip(layers_a, layers_b):
+        k_b_slice = k_b_pre[:, skip:, :]
+        v_b_slice = v_b[:, skip:, :]
+        if rot_dim > 0:
+            k_a_post = np.empty_like(k_a_pre, dtype=np.float32)
+            for t, (c_t, s_t) in enumerate(cos_sin_a):
+                k_a_post[:, t, :] = rope_apply(k_a_pre[:, t, :], c_t, s_t, rot_dim)
+
+            k_b_post = np.empty_like(k_b_slice, dtype=np.float32)
+            for i, (c_t, s_t) in enumerate(cos_sin_b):
+                k_b_post[:, i, :] = rope_apply(k_b_slice[:, i, :], c_t, s_t, rot_dim)
+
+            k_b_shifted = shift_rope_prefix(
+                k_b_post.reshape(n_kv * n_b_keep, head_dim),
+                rot_dim=rot_dim,
+                rope_dim_full=rope_dim_full,
+                freq_base=rope_base,
+                delta_pos=delta_b,
+            ).reshape(n_kv, n_b_keep, head_dim)
+        else:
+            k_a_post = k_a_pre.astype(np.float32, copy=True)
+            k_b_shifted = k_b_slice.astype(np.float32, copy=True)
+
+        k_cat = np.concatenate([k_a_post, k_b_shifted], axis=1).astype(np.float32, copy=False)
+        v_cat = np.concatenate([v_a, v_b_slice], axis=1).astype(np.float32, copy=False)
+        composed_layers.append((lid, k_cat, v_cat))
+
+    out_meta = CartridgeMeta(
+        model_id=meta_a.model_id,
+        n_layers=meta_a.n_layers,
+        n_kv=n_kv,
+        head_dim=head_dim,
+        rot_dim=rot_dim,
+        rope_dim_full=rope_dim_full,
+        rope_base=rope_base,
+        rot_block=meta_a.rot_block,
+        rot_seed=meta_a.rot_seed,
+        codec=meta_a.codec,
+        has_bos=meta_a.has_bos,
+        n_tokens=n_a + n_b_keep,
+        layer_ids=meta_a.layer_ids,
+        center_mu=meta_a.center_mu,
+        swa_window=meta_a.swa_window if swa_policy == "clear" else meta_b.swa_window,
+    )
+    return ComposedCartridge(
+        meta=out_meta,
+        layers=composed_layers,
+        delta_b=delta_b,
+        skip_b_prefix=skip,
+        swa_state=out_swa,
+    )
+
+
 __all__ = [
     "Q3_BLOCK_BYTES",
     "Q3_GROUP",
+    "XGC1_FLAG_CENTER_MU",
+    "XGC1_FLAG_HAS_BOS",
+    "XGC1_HDR_SIZE",
+    "XGC1_KNOWN_FLAGS",
+    "XGC1_MAGIC",
+    "XGC1_VERSION",
     "XGV1_FLAG_K",
     "XGV1_FLAG_V",
     "XGV1_HDR_SIZE",
@@ -1016,16 +1848,21 @@ __all__ = [
     "XGV1_MAX_RECORDS",
     "XGV1_REC_HDR_SIZE",
     "XGV1_VERSION",
+    "CartridgeLayer",
+    "CartridgeMeta",
+    "ComposedCartridge",
     "KvCodecId",
     "Xgv1Record",
     "Xgv1Table",
     "block_rot_fwd",
     "block_rot_inv",
     "codec_bpe",
+    "compose_cartridges",
     "crc32c",
     "f16_bits_to_f32",
     "f32_to_f16_bits",
     "identity_a_restore",
+    "pack_cartridge",
     "q2_spear_quant_dequant",
     "q3_gauss_pack",
     "q3_gauss_unpack",
@@ -1034,6 +1871,7 @@ __all__ = [
     "rope_unwind",
     "shift_rope_prefix",
     "shift_rope_prefix_rot",
+    "unpack_cartridge",
     "xgv1_deserialize",
     "xgv1_serialize",
 ]
