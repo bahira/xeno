@@ -34,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)
+#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR) && !defined(__CUDA_ARCH__)
 #include <immintrin.h>
 #define XENO_H8_USE_AVX2 1
 #else

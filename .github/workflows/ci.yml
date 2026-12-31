@@ -381,6 +381,7 @@ jobs:
             tests/test_xeno_frontier_spec.py tests/test_xeno_frontier_e2e.py \
             tests/test_xeno_frontier_v02.py tests/test_zipkv.py tests/test_deltanet.py \
             tests/test_dsv41_csa2_q2h8_ref.py \
+            tests/test_dyadic_kv_py.py tests/test_kv_gauge_py.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'

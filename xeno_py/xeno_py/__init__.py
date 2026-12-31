@@ -95,9 +95,51 @@ from . import native
 # `import xeno_py.dyadic_kv` restent strictement sans torch, meme quand PyTorch
 # est installe dans l'environnement.
 _LAZY_TORCH_EXPORTS = ("XenoInfLinear", "replace_linear_with_xeno", "load_spear_lib")
+_LAZY_KV_GAUGE_EXPORTS = (
+    "Q3_BLOCK_BYTES",
+    "Q3_GROUP",
+    "XGV1_FLAG_K",
+    "XGV1_FLAG_V",
+    "XGV1_HDR_SIZE",
+    "XGV1_MAGIC",
+    "XGV1_MAX_DIM",
+    "XGV1_MAX_RECORDS",
+    "XGV1_REC_HDR_SIZE",
+    "XGV1_VERSION",
+    "KvCodecId",
+    "Xgv1Record",
+    "Xgv1Table",
+    "block_rot_fwd",
+    "block_rot_inv",
+    "codec_bpe",
+    "crc32c",
+    "f16_bits_to_f32",
+    "f32_to_f16_bits",
+    "identity_a_restore",
+    "q2_spear_quant_dequant",
+    "q3_gauss_pack",
+    "q3_gauss_unpack",
+    "q4_spear_quant_dequant",
+    "rope_apply",
+    "rope_unwind",
+    "shift_rope_prefix",
+    "shift_rope_prefix_rot",
+    "xgv1_deserialize",
+    "xgv1_serialize",
+)
 
 
 def __getattr__(name: str):
+    if name == "kv_gauge":
+        mod = importlib.import_module(".kv_gauge", __name__)
+        globals()["kv_gauge"] = mod
+        return mod
+    if name in _LAZY_KV_GAUGE_EXPORTS:
+        mod = importlib.import_module(".kv_gauge", __name__)
+        globals()["kv_gauge"] = mod
+        for sym in _LAZY_KV_GAUGE_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
     if name == "xeno_inf":
         mod = importlib.import_module(".xeno_inf", __name__)
         globals()["xeno_inf"] = mod
@@ -207,6 +249,8 @@ __all__ = [
     "zipkv_attend_bnb_nibble12",
     "lib",
     "native",
+    "kv_gauge",
+    *_LAZY_KV_GAUGE_EXPORTS,
     "XenoInfLinear",
     "replace_linear_with_xeno",
     "load_spear_lib",

@@ -25,6 +25,8 @@
  *   3. DO NOT drop the 1D RoPE carrier sinusoid Re[conj(q)*exp(i*theta*j)*mu_pre]
  *      inside exact XPv4 / THERMO-ATTN-CERT bounds: only NoPE dims cancel in softmax.
  *      (Identity A on Values IS exact: sum_j a_j (v_j - mu_V) + mu_V == sum_j a_j v_j.)
+ *      CAVEAT: Identity A requires sum(alpha_j) == 1 over the centered values;
+ *      it breaks when learned attention sinks absorb mass (sum(alpha_j) == 1 - alpha_sink).
  *
  * Header-only strict C99, zero external deps (reuses xeno_e8_codec.h,
  * xeno_spear_policy.h, crc32c.h). AVX2 + scalar fallback.

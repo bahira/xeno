@@ -20,7 +20,10 @@ Zero PyTorch imports.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 import hashlib
 import math
 import os
@@ -38,7 +41,7 @@ try:
 except Exception:  # pragma: no cover - optional native codec
     _v7 = None
 
-_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48) if fcntl is not None else 48
 _POSIX_FADV_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
 _BLK_MAGIC = b"XHL4"
 _BOX_MAGIC = b"XHB1"
@@ -81,7 +84,7 @@ _CRC32C_TABLE = _make_crc32c_table()
 
 
 def _enable_nocache(fd: int) -> None:
-    if hasattr(fcntl, "F_NOCACHE"):
+    if fcntl is not None and hasattr(fcntl, "F_NOCACHE"):
         try:
             fcntl.fcntl(fd, _F_NOCACHE, 1)
         except OSError:

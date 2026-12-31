@@ -1,0 +1,829 @@
+"""Pytest suite for zero-PyTorch ``xeno_py.kv_gauge`` with byte-exact C99 parity."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+XENO_PY_DIR = REPO_ROOT / "xeno_py"
+CORE_DIR = REPO_ROOT / "core"
+KV_GAUGE_PATH = XENO_PY_DIR / "xeno_py" / "kv_gauge.py"
+
+if str(XENO_PY_DIR) not in sys.path:
+    sys.path.insert(0, str(XENO_PY_DIR))
+
+from xeno_py import kv_gauge  # noqa: E402
+
+
+_C_HARNESS_SRC = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "xeno_kv_gauge.h"
+
+static uint8_t *read_all(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "open rb failed: %s\n", path); exit(2); }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); exit(2); }
+    uint8_t *buf = (uint8_t *)malloc((size_t)(sz > 0 ? sz : 1));
+    if (!buf) { fclose(f); exit(3); }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); exit(4);
+    }
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static void write_all(const char *path, const void *buf, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "open wb failed: %s\n", path); exit(5); }
+    if (len > 0 && fwrite(buf, 1, len, f) != len) { fclose(f); exit(6); }
+    fclose(f);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 10;
+    const char *cmd = argv[1];
+
+    if (strcmp(cmd, "crc32c") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        if (!crc32c_ready) crc32c_init();
+        uint32_t c = (len > 0) ? crc32c(0u, in, len) : 0u;
+        uint8_t out[4];
+        xeno_xgv1_wr_u32(out, c);
+        write_all(argv[3], out, 4);
+        free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "f32_to_f16") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        size_t n = len / 4u;
+        uint16_t *out = (uint16_t *)malloc((n > 0 ? n : 1) * 2u);
+        for (size_t i = 0; i < n; ++i) {
+            float v;
+            memcpy(&v, in + i * 4u, 4);
+            out[i] = xeno_h8_f32_to_f16(v);
+        }
+        write_all(argv[3], out, n * 2u);
+        free(out);
+        free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "f16_to_f32") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        size_t n = len / 2u;
+        float *out = (float *)malloc((n > 0 ? n : 1) * 4u);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h;
+            memcpy(&h, in + i * 2u, 2);
+            out[i] = xeno_h8_f16_to_f32(h);
+        }
+        write_all(argv[3], out, n * 4u);
+        free(out);
+        free(in);
+        return 0;
+    }
+
+    if ((strcmp(cmd, "block_rot_fwd") == 0 || strcmp(cmd, "block_rot_inv") == 0) && argc == 8) {
+        uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
+        uint32_t bs = (uint32_t)strtoul(argv[4], NULL, 10);
+        uint64_t seed = (uint64_t)strtoull(argv[5], NULL, 16);
+        size_t len = 0;
+        uint8_t *in = read_all(argv[6], &len);
+        int rc = (strcmp(cmd, "block_rot_fwd") == 0)
+            ? xeno_kv_block_rot_fwd_f32((float *)in, n_rows, hd, bs, seed)
+            : xeno_kv_block_rot_inv_f32((float *)in, n_rows, hd, bs, seed);
+        if (rc != 0) { free(in); return 20 + (-rc); }
+        write_all(argv[7], in, len);
+        free(in);
+        return 0;
+    }
+
+    if ((strcmp(cmd, "rope_apply") == 0 || strcmp(cmd, "rope_unwind") == 0) && argc == 9) {
+        uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
+        uint32_t rd = (uint32_t)strtoul(argv[4], NULL, 10);
+        size_t xl = 0, cl = 0, sl = 0;
+        float *x = (float *)read_all(argv[5], &xl);
+        float *c = (float *)read_all(argv[6], &cl);
+        float *s = (float *)read_all(argv[7], &sl);
+        float *out = (float *)malloc(xl);
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            int rc = (strcmp(cmd, "rope_apply") == 0)
+                ? xeno_kv_rope_apply_f32(x + (size_t)r * hd, c, s, hd, rd, out + (size_t)r * hd)
+                : xeno_kv_rope_unwind_f32(x + (size_t)r * hd, c, s, hd, rd, out + (size_t)r * hd);
+            if (rc != 0) { free(out); free(s); free(c); free(x); return 30; }
+        }
+        write_all(argv[8], out, xl);
+        free(out); free(s); free(c); free(x);
+        return 0;
+    }
+
+    if (strcmp(cmd, "identity_a") == 0 && argc == 8) {
+        uint32_t n_q = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t n_kv = (uint32_t)strtoul(argv[3], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[4], NULL, 10);
+        size_t al = 0, ml = 0;
+        float *a = (float *)read_all(argv[5], &al);
+        float *m = (float *)read_all(argv[6], &ml);
+        int rc = xeno_kv_identity_a_restore_f32(a, m, n_q, n_kv, hd);
+        if (rc != 0) { free(m); free(a); return 31; }
+        write_all(argv[7], a, al);
+        free(m); free(a);
+        return 0;
+    }
+
+    if (strcmp(cmd, "shift_rope") == 0 && argc == 10) {
+        uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
+        uint32_t rd = (uint32_t)strtoul(argv[4], NULL, 10);
+        uint32_t full_rd = (uint32_t)strtoul(argv[5], NULL, 10);
+        double base = strtod(argv[6], NULL);
+        int64_t delta = (int64_t)strtoll(argv[7], NULL, 10);
+        size_t len = 0;
+        float *in = (float *)read_all(argv[8], &len);
+        float *out = (float *)malloc(len > 0 ? len : 1);
+        int rc = xeno_kv_shift_rope_prefix_f32(in, n_rows, hd, rd, full_rd, base, delta, out);
+        if (rc != 0) { free(out); free(in); return 40 + (-rc); }
+        write_all(argv[9], out, len);
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "shift_rope_rot") == 0 && argc == 12) {
+        uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
+        uint32_t rd = (uint32_t)strtoul(argv[4], NULL, 10);
+        uint32_t full_rd = (uint32_t)strtoul(argv[5], NULL, 10);
+        double base = strtod(argv[6], NULL);
+        int64_t delta = (int64_t)strtoll(argv[7], NULL, 10);
+        uint32_t rb = (uint32_t)strtoul(argv[8], NULL, 10);
+        uint64_t seed = (uint64_t)strtoull(argv[9], NULL, 16);
+        size_t len = 0;
+        float *in = (float *)read_all(argv[10], &len);
+        float *out = (float *)malloc(len > 0 ? len : 1);
+        int rc = xeno_kv_shift_rope_prefix_rot_f32(in, n_rows, hd, rd, full_rd, base, delta, rb, seed, out);
+        if (rc != 0) { free(out); free(in); return 50 + (-rc); }
+        write_all(argv[11], out, len);
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "q3_pack") == 0 && argc == 5) {
+        uint32_t n_blk = (uint32_t)strtoul(argv[2], NULL, 10);
+        size_t len = 0;
+        float *in = (float *)read_all(argv[3], &len);
+        XenoKvQ3Block *blks = (XenoKvQ3Block *)malloc((n_blk > 0 ? n_blk : 1) * sizeof(XenoKvQ3Block));
+        for (uint32_t b = 0; b < n_blk; ++b) {
+            xeno_kv_q3_pack_block_f32(in + (size_t)b * 64u, &blks[b]);
+        }
+        write_all(argv[4], blks, (size_t)n_blk * sizeof(XenoKvQ3Block));
+        free(blks); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "q3_unpack") == 0 && argc == 5) {
+        uint32_t n_blk = (uint32_t)strtoul(argv[2], NULL, 10);
+        size_t len = 0;
+        uint8_t *in = read_all(argv[3], &len);
+        float *out = (float *)malloc((n_blk > 0 ? n_blk : 1) * 64u * sizeof(float));
+        for (uint32_t b = 0; b < n_blk; ++b) {
+            XenoKvQ3Block blk;
+            memcpy(&blk, in + (size_t)b * sizeof(XenoKvQ3Block), sizeof(XenoKvQ3Block));
+            xeno_kv_q3_unpack_block_f32(&blk, out + (size_t)b * 64u);
+        }
+        write_all(argv[4], out, (size_t)n_blk * 64u * sizeof(float));
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "q4_spear") == 0 && argc == 6) {
+        uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
+        size_t len = 0;
+        float *in = (float *)read_all(argv[4], &len);
+        float *out = (float *)malloc(len > 0 ? len : 1);
+        int rc = xeno_kv_gauge_quant_dequant_f32(in, NULL, out, n_rows, hd, XENO_KV_CODEC_Q4_SPEAR, 0u, 0u, 0);
+        if (rc != 0) { free(out); free(in); return 60; }
+        write_all(argv[5], out, len);
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "q2_spear") == 0 && argc == 7) {
+        uint32_t n_rows = (uint32_t)strtoul(argv[2], NULL, 10);
+        uint32_t hd = (uint32_t)strtoul(argv[3], NULL, 10);
+        int lsq = (int)strtol(argv[4], NULL, 10);
+        size_t len = 0;
+        float *in = (float *)read_all(argv[5], &len);
+        float *out = (float *)malloc(len > 0 ? len : 1);
+        int cid = lsq ? XENO_KV_CODEC_Q2_SPEAR_LSQ : XENO_KV_CODEC_Q2_SPEAR;
+        int rc = xeno_kv_gauge_quant_dequant_f32(in, NULL, out, n_rows, hd, cid, 0u, 0u, 0);
+        if (rc != 0) { free(out); free(in); return 61; }
+        write_all(argv[6], out, len);
+        free(out); free(in);
+        return 0;
+    }
+
+    if (strcmp(cmd, "xgv1_roundtrip") == 0 && argc == 4) {
+        size_t len = 0;
+        uint8_t *in = read_all(argv[2], &len);
+        XenoXgv1Table tbl;
+        int rc = xeno_xgv1_deserialize(in, len, &tbl);
+        free(in);
+        if (rc != 0) return 70 + (-rc);
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        rc = xeno_xgv1_serialize(&tbl, &out, &out_len);
+        xeno_xgv1_free(&tbl);
+        if (rc != 0) return 80 + (-rc);
+        write_all(argv[3], out, out_len);
+        free(out);
+        return 0;
+    }
+
+    if (strcmp(cmd, "xgv1_make_sample") == 0 && argc == 3) {
+        float k0[8] = { -1.25f, 0.0f, 3.5f, -0.0f, 1e-6f, 42.0f, -99.5f, 0.125f };
+        float v0[8] = { 0.5f, -2.0f, 1.0f, 2.0f, -0.25f, 7.75f, 0.0f, -12.5f };
+        float k1[16];
+        float v1[16];
+        for (int i = 0; i < 16; ++i) {
+            k1[i] = (float)(i - 8) * 0.375f;
+            v1[i] = (float)(15 - i) * -0.5f;
+        }
+        XenoXgv1Record recs[2];
+        recs[0].layer_id = -7; recs[0].n_kv = 2u; recs[0].head_dim = 4u; recs[0].mu_k = k0; recs[0].mu_v = v0;
+        recs[1].layer_id = 39; recs[1].n_kv = 4u; recs[1].head_dim = 4u; recs[1].mu_k = k1; recs[1].mu_v = v1;
+        XenoXgv1Table tbl;
+        tbl.n_records = 2u;
+        tbl.flags = XENO_XGV1_FLAG_K | XENO_XGV1_FLAG_V;
+        tbl.records = recs;
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        if (xeno_xgv1_serialize(&tbl, &out, &out_len) != 0) return 90;
+        write_all(argv[2], out, out_len);
+        free(out);
+        return 0;
+    }
+
+    return 99;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def c99_harness():
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not found on PATH")
+    td = tempfile.mkdtemp(prefix="xeno_kvg_c99_")
+    try:
+        src = Path(td) / "harness.c"
+        exe = Path(td) / ("harness.exe" if os.name == "nt" else "harness")
+        src.write_text(_C_HARNESS_SRC, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gcc,
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-ffp-contract=off",
+                f"-I{CORE_DIR}",
+                str(src),
+                "-o",
+                str(exe),
+                "-lm",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"gcc failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        yield Path(td), exe
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _run_c(exe: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(exe), *args], capture_output=True, text=True, check=False)
+
+
+# ----------------------------------------------------------------------------
+# Torch-free isolation & lazy export tests
+# ----------------------------------------------------------------------------
+
+def test_kv_gauge_direct_module_torch_free() -> None:
+    td = tempfile.mkdtemp(prefix="xeno_kvg_poison_mod_")
+    try:
+        (Path(td) / "torch.py").write_text(
+            'raise RuntimeError("torch must not be imported")\n', encoding="utf-8"
+        )
+        code = (
+            "import importlib.util, sys; "
+            f"sys.path.insert(0, {td!r}); "
+            f"spec = importlib.util.spec_from_file_location('kv_gauge_iso', {str(KV_GAUGE_PATH)!r}); "
+            "mod = importlib.util.module_from_spec(spec); "
+            "sys.modules[spec.name] = mod; "
+            "spec.loader.exec_module(mod); "
+            "assert mod.crc32c(b'123456789') == 0xE3069283; "
+            "assert 'torch' not in sys.modules"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_no_torch_imported() -> None:
+    # 1. Plain isolated package import with xeno_py on PYTHONPATH.
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(XENO_PY_DIR)
+    code_plain = (
+        "import sys; import xeno_py; "
+        "assert 'xeno_py.kv_gauge' not in sys.modules; "
+        "from xeno_py import kv_gauge; "
+        "assert kv_gauge.crc32c(b'123456789') == 0xE3069283; "
+        "assert 'torch' not in sys.modules"
+    )
+    proc1 = subprocess.run(
+        [sys.executable, "-c", code_plain], env=env, capture_output=True, text=True
+    )
+    assert proc1.returncode == 0, f"stdout={proc1.stdout}\nstderr={proc1.stderr}"
+
+    # 2. Poisoned torch.py at sys.path[0] raising RuntimeError if imported.
+    td = tempfile.mkdtemp(prefix="xeno_kvg_poison_pkg_")
+    try:
+        (Path(td) / "torch.py").write_text(
+            'raise RuntimeError("torch must not be imported")\n', encoding="utf-8"
+        )
+        code_poison = (
+            "import sys; "
+            f"sys.path[:0] = [{td!r}, {str(XENO_PY_DIR)!r}]; "
+            "import xeno_py; "
+            "assert xeno_py.__version__ == '0.4.1'; "
+            "assert 'kv_gauge' in xeno_py.__all__ and 'kv_gauge' in dir(xeno_py); "
+            "assert 'xeno_py.kv_gauge' not in sys.modules; "
+            "assert xeno_py.crc32c(b'123456789') == 0xE3069283; "
+            "from xeno_py import kv_gauge; "
+            "assert 'torch' not in sys.modules"
+        )
+        proc2 = subprocess.run([sys.executable, "-c", code_poison], capture_output=True, text=True)
+        assert proc2.returncode == 0, f"stdout={proc2.stdout}\nstderr={proc2.stderr}"
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------
+# CRC32C & FP16 bit-exact parity tests
+# ----------------------------------------------------------------------------
+
+def test_crc32c_parity(c99_harness) -> None:
+    td, exe = c99_harness
+    assert kv_gauge.crc32c(b"") == 0
+    assert kv_gauge.crc32c(b"123456789") == 0xE3069283
+    assert kv_gauge.crc32c(b"1234", 0) != 0
+    assert kv_gauge.crc32c(b"56789", kv_gauge.crc32c(b"1234")) == 0xE3069283
+
+    rng = np.random.default_rng(12345)
+    cases = [b"", b"123456789", b"\x00", b"\xff" * 17, rng.bytes(4099)]
+    for i, data in enumerate(cases):
+        in_p = td / f"crc_{i}.in"
+        out_p = td / f"crc_{i}.out"
+        in_p.write_bytes(data)
+        proc = _run_c(exe, "crc32c", str(in_p), str(out_p))
+        assert proc.returncode == 0, proc.stderr
+        c_val = struct.unpack("<I", out_p.read_bytes())[0]
+        assert kv_gauge.crc32c(data) == c_val
+
+
+def test_f16_conversion_parity(c99_harness) -> None:
+    td, exe = c99_harness
+    rng = np.random.default_rng(77)
+    specials = np.array(
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            np.inf,
+            -np.inf,
+            np.nan,
+            -np.nan,
+            1e-12,
+            1e-10,
+            5.9604645e-8,  # 2^-24 smallest fp16 subnormal
+            2.9802322e-8,  # 2^-25 exact tie (round-half-up -> 0x0001!)
+            -2.9802322e-8,
+            6.097555e-5,   # largest subnormal
+            6.100535e-5,   # tie between largest subnormal and smallest normal
+            6.1035156e-5,  # smallest normal
+            65504.0,
+            65519.99,
+            65520.0,
+            -65520.0,
+            1e30,
+            1e-40,
+        ],
+        dtype=np.float32,
+    )
+    # Include bit-level subnormal ties across exp in [-11, 0] and random normals
+    tie_bits = np.array(
+        [
+            ((e << 23) | m)
+            for e in range(101, 116)
+            for m in (0x000000, 0x000800, 0x001000, 0x001800, 0x002000, 0x003000, 0x3FFFFF, 0x400000, 0x7FFFFF)
+        ],
+        dtype=np.uint32,
+    )
+    rand_f32 = rng.standard_normal(512).astype(np.float32) * np.float32(3.7)
+    # Non-canonical NaN payloads (positive & negative)
+    nan_bits = np.array([0x7FC00001, 0x7F800001, 0xFFC00042, 0xFF801234], dtype=np.uint32)
+    f32 = np.concatenate([specials, tie_bits.view(np.float32), nan_bits.view(np.float32), rand_f32])
+
+    in_p = td / "f32.in"
+    out_p = td / "f16.out"
+    in_p.write_bytes(f32.astype("<f4").tobytes())
+    proc = _run_c(exe, "f32_to_f16", str(in_p), str(out_p))
+    assert proc.returncode == 0, proc.stderr
+    py_h = kv_gauge.f32_to_f16_bits(f32).astype("<u2").tobytes()
+    assert py_h == out_p.read_bytes()
+
+    # Exhaustively test ALL 65536 uint16 bit patterns in f16_bits_to_f32!
+    all_h = np.arange(65536, dtype=np.uint16)
+    h_in = td / "all_h.in"
+    f_out = td / "all_h.out"
+    h_in.write_bytes(all_h.astype("<u2").tobytes())
+    proc2 = _run_c(exe, "f16_to_f32", str(h_in), str(f_out))
+    assert proc2.returncode == 0, proc2.stderr
+    py_f = kv_gauge.f16_bits_to_f32(all_h).astype("<f4").tobytes()
+    assert py_f == f_out.read_bytes()
+
+
+# ----------------------------------------------------------------------------
+# Block-FWHT + splitmix64 Rademacher parity tests
+# ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "n_rows,hd,bs,seed",
+    [
+        (4, 64, 64, 0),
+        (3, 256, 64, 0),
+        (4, 256, 64, 64),
+        (5, 256, 64, 0xCAFEBABE12345678),
+        (2, 512, 128, 0xFFFFFFFFFFFFFFFF),
+        (2, 64, 1, 0x58454E4F),
+        (3, 64, 8, 64),
+    ],
+)
+def test_block_rot_parity(c99_harness, n_rows: int, hd: int, bs: int, seed: int) -> None:
+    td, exe = c99_harness
+    rng = np.random.default_rng(1000 + hd + bs + (seed & 0xFFFF))
+    x = rng.standard_normal((n_rows, hd)).astype(np.float32) * np.float32(5.0)
+    in_p = td / "rot.in"
+    out_p = td / "rot.out"
+    in_p.write_bytes(x.astype("<f4").tobytes())
+
+    py_fwd = kv_gauge.block_rot_fwd(x, bs, seed)
+    proc_f = _run_c(exe, "block_rot_fwd", str(n_rows), str(hd), str(bs), f"{seed:x}", str(in_p), str(out_p))
+    assert proc_f.returncode == 0, proc_f.stderr
+    assert py_fwd.astype("<f4").tobytes() == out_p.read_bytes()
+
+    in_p.write_bytes(py_fwd.astype("<f4").tobytes())
+    py_inv = kv_gauge.block_rot_inv(py_fwd, bs, seed)
+    proc_i = _run_c(exe, "block_rot_inv", str(n_rows), str(hd), str(bs), f"{seed:x}", str(in_p), str(out_p))
+    assert proc_i.returncode == 0, proc_i.stderr
+    assert py_inv.astype("<f4").tobytes() == out_p.read_bytes()
+    assert np.max(np.abs(py_inv - x)) < 1e-4
+
+    # 1D convenience matches row 0 bit-for-bit
+    assert kv_gauge.block_rot_fwd(x[0], bs, seed).tobytes() == py_fwd[0].tobytes()
+    assert kv_gauge.block_rot_inv(py_fwd[0], bs, seed).tobytes() == py_inv[0].tobytes()
+
+
+# ----------------------------------------------------------------------------
+# Split-half RoPE, Identity-A, and U(1) RoPE Prefix Shift parity tests
+# ----------------------------------------------------------------------------
+
+def test_rope_apply_unwind_and_identity_a_parity(c99_harness) -> None:
+    td, exe = c99_harness
+    rng = np.random.default_rng(2026)
+    for hd, rd in ((64, 64), (256, 64), (512, 64), (64, 0)):
+        n_rows = 4
+        x = rng.standard_normal((n_rows, hd)).astype(np.float32) * np.float32(3.0)
+        half = rd // 2
+        ang = rng.standard_normal(half).astype(np.float32) * np.float32(10.0)
+        cos_t = np.concatenate([np.cos(ang), np.cos(ang)]).astype(np.float32)
+        sin_t = np.concatenate([np.sin(ang), np.sin(ang)]).astype(np.float32)
+
+        xp, cp, sp, op = td / "rx.in", td / "rc.in", td / "rs.in", td / "ro.out"
+        xp.write_bytes(x.astype("<f4").tobytes())
+        cp.write_bytes(cos_t.astype("<f4").tobytes())
+        sp.write_bytes(sin_t.astype("<f4").tobytes())
+
+        py_a = kv_gauge.rope_apply(x, cos_t, sin_t, rd)
+        assert _run_c(exe, "rope_apply", str(n_rows), str(hd), str(rd), str(xp), str(cp), str(sp), str(op)).returncode == 0
+        assert py_a.astype("<f4").tobytes() == op.read_bytes()
+
+        xp.write_bytes(py_a.astype("<f4").tobytes())
+        py_u = kv_gauge.rope_unwind(py_a, cos_t, sin_t, rd)
+        assert _run_c(exe, "rope_unwind", str(n_rows), str(hd), str(rd), str(xp), str(cp), str(sp), str(op)).returncode == 0
+        assert py_u.astype("<f4").tobytes() == op.read_bytes()
+
+    # Identity-A GQA restore parity
+    n_q, n_kv, hd = 8, 2, 128
+    attn = rng.standard_normal((n_q, hd)).astype(np.float32)
+    mu_v = rng.standard_normal((n_kv, hd)).astype(np.float32) + np.float32(4.2)
+    ap, mp, op = td / "ia.in", td / "im.in", td / "io.out"
+    ap.write_bytes(attn.astype("<f4").tobytes())
+    mp.write_bytes(mu_v.astype("<f4").tobytes())
+    py_r = kv_gauge.identity_a_restore(attn, mu_v)
+    assert _run_c(exe, "identity_a", str(n_q), str(n_kv), str(hd), str(ap), str(mp), str(op)).returncode == 0
+    assert py_r.astype("<f4").tobytes() == op.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "n_rows,hd,rd,full_rd,base,delta,rot_block,seed",
+    [
+        (4, 640, 128, 512, 1000000.0, 137, 0, 0),
+        (4, 640, 128, 512, 1000000.0, -137, 0, 0),
+        (3, 256, 64, 0, 10000.0, 73, 0, 0),
+        (2, 64, 64, 0, 10000.0, 0, 0, 0),
+        (2, 64, 0, 0, 10000.0, 19, 0, 0),
+        (2, 1088, 1088, 0, 10000.0, 29, 0, 0),  # exercises C99 heap trig path (half > 512)
+        (4, 640, 128, 512, 1000000.0, 137, 64, 0x58454E4F),
+        (2, 640, 128, 512, 1000000.0, -41, 64, 0),
+        (2, 1280, 1152, 0, 500000.0, 17, 64, 0xCAFEBABE),  # exercises C99 heap scratch (rot_dim > 1024)
+    ],
+)
+def test_shift_rope_prefix_parity(
+    c99_harness,
+    n_rows: int,
+    hd: int,
+    rd: int,
+    full_rd: int,
+    base: float,
+    delta: int,
+    rot_block: int,
+    seed: int,
+) -> None:
+    td, exe = c99_harness
+    rng = np.random.default_rng(3000 + hd + rd + abs(delta) + rot_block)
+    x = rng.standard_normal((n_rows, hd)).astype(np.float32) * np.float32(2.5)
+    # Put negative zero in suffix to prove bit-for-bit suffix preservation
+    if rd < hd:
+        x[:, rd] = np.float32(-0.0)
+
+    in_p = td / "sh.in"
+    out_p = td / "sh.out"
+    in_p.write_bytes(x.astype("<f4").tobytes())
+
+    if rot_block == 0:
+        py_out = kv_gauge.shift_rope_prefix(x, rd, full_rd, base, delta)
+        proc = _run_c(
+            exe, "shift_rope", str(n_rows), str(hd), str(rd), str(full_rd),
+            repr(base), str(delta), str(in_p), str(out_p),
+        )
+        # Also verify rot_block=0 path of shift_rope_prefix_rot matches identically
+        assert kv_gauge.shift_rope_prefix_rot(x, rd, full_rd, base, delta, 0, seed).tobytes() == py_out.tobytes()
+    else:
+        py_out = kv_gauge.shift_rope_prefix_rot(x, rd, full_rd, base, delta, rot_block, seed)
+        proc = _run_c(
+            exe, "shift_rope_rot", str(n_rows), str(hd), str(rd), str(full_rd),
+            repr(base), str(delta), str(rot_block), f"{seed:x}", str(in_p), str(out_p),
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert py_out.astype("<f4").tobytes() == out_p.read_bytes()
+    if rd < hd:
+        assert py_out[:, rd:].tobytes() == x[:, rd:].tobytes()
+
+
+# ----------------------------------------------------------------------------
+# Q3-GAUSS, Q4-SPEAR, Q2-SPEAR byte-exact parity tests
+# ----------------------------------------------------------------------------
+
+def test_q3_gauss_pack_unpack_parity(c99_harness) -> None:
+    td, exe = c99_harness
+    rng = np.random.default_rng(4242)
+    blocks = [
+        rng.standard_normal(64).astype(np.float32),
+        rng.standard_normal(64).astype(np.float32) * np.float32(10.0),
+        np.zeros(64, dtype=np.float32),
+        np.full(64, -0.0, dtype=np.float32),
+        np.full(64, -3.25, dtype=np.float32),
+        np.full(64, 1e-13, dtype=np.float32),     # below 1e-12 threshold
+        np.full(64, 1e-11, dtype=np.float32),     # above 1e-12 threshold
+        np.full(64, 1e-40, dtype=np.float32),     # FP32 subnormal
+        np.array([((-1) ** i) * (5.96e-8 * (i + 1)) for i in range(64)], dtype=np.float32),
+        np.array([((-1) ** i) * (1e30 if i % 2 == 0 else -1e29) for i in range(64)], dtype=np.float32),
+        np.array([float(v) for v in np.linspace(-2.5, 2.5, 64)], dtype=np.float32),
+        # Exact boundary values around Q3_BOUNDS
+        np.tile(np.array([-1.7479274, -1.0499572, -0.5005497, 0.0, 0.5005497, 1.0499572, 1.7479274, 2.1519457], dtype=np.float32), 8),
+        # Negative values + mixed extreme/subnormal
+        np.array([-1e-38 if i % 3 == 0 else (-rng.exponential(1.5)) for i in range(64)], dtype=np.float32),
+        # Extra random Gaussian blocks
+        *[rng.standard_normal(64).astype(np.float32) * np.float32(0.01 * (2 ** k)) for k in range(10)],
+    ]
+    mat = np.stack(blocks, axis=0)
+    n_blk = mat.shape[0]
+    assert kv_gauge.Q3_BLOCK_BYTES == 26
+    assert abs(kv_gauge.codec_bpe(kv_gauge.KvCodecId.Q3_GAUSS) - 3.25) < 1e-12
+
+    py_packed = kv_gauge.q3_gauss_pack(mat)
+    assert len(py_packed) == n_blk * 26
+
+    in_p, pk_p, up_p = td / "q3.in", td / "q3.pk", td / "q3.up"
+    in_p.write_bytes(mat.astype("<f4").tobytes())
+    assert _run_c(exe, "q3_pack", str(n_blk), str(in_p), str(pk_p)).returncode == 0
+    assert py_packed == pk_p.read_bytes()
+
+    py_unpacked = kv_gauge.q3_gauss_unpack(py_packed, shape=mat.shape)
+    assert _run_c(exe, "q3_unpack", str(n_blk), str(pk_p), str(up_p)).returncode == 0
+    assert py_unpacked.astype("<f4").tobytes() == up_p.read_bytes()
+
+    # Empty array edge cases
+    assert kv_gauge.q3_gauss_pack(np.empty((0, 64), dtype=np.float32)) == b""
+    assert kv_gauge.q3_gauss_unpack(b"", shape=(0, 64)).shape == (0, 64)
+    with pytest.raises(ValueError):
+        kv_gauge.q3_gauss_pack(np.zeros((2, 32), dtype=np.float32))
+    with pytest.raises(ValueError):
+        kv_gauge.q3_gauss_unpack(b"\x00" * 25)
+    with pytest.raises(ValueError):
+        kv_gauge.q3_gauss_unpack(b"\x00" * 26, shape=(128,))
+
+
+def test_q4_and_q2_spear_parity(c99_harness) -> None:
+    td, exe = c99_harness
+    rng = np.random.default_rng(5150)
+    x = rng.standard_normal((16, 128)).astype(np.float32) * np.float32(2.3)
+    x[0, :] = 0.0
+    x[1, :] = 1e-13
+
+    in_p, out_p = td / "sp.in", td / "sp.out"
+    in_p.write_bytes(x.astype("<f4").tobytes())
+
+    py_q4 = kv_gauge.q4_spear_quant_dequant(x)
+    assert _run_c(exe, "q4_spear", "16", "128", str(in_p), str(out_p)).returncode == 0
+    assert py_q4.astype("<f4").tobytes() == out_p.read_bytes()
+
+    for lsq in (False, True):
+        py_q2 = kv_gauge.q2_spear_quant_dequant(x, lsq=lsq)
+        assert _run_c(exe, "q2_spear", "16", "128", "1" if lsq else "0", str(in_p), str(out_p)).returncode == 0
+        assert py_q2.astype("<f4").tobytes() == out_p.read_bytes()
+
+
+# ----------------------------------------------------------------------------
+# XGV1 wire-format parity & hostile-input rejection tests
+# ----------------------------------------------------------------------------
+
+def test_xgv1_c99_roundtrip_and_signed_layer_id(c99_harness) -> None:
+    td, exe = c99_harness
+    sample_p = td / "sample.xgv1"
+    rt_p = td / "rt.xgv1"
+
+    assert _run_c(exe, "xgv1_make_sample", str(sample_p)).returncode == 0
+    c_bytes = sample_p.read_bytes()
+
+    tbl = kv_gauge.xgv1_deserialize(c_bytes)
+    assert tbl.n_records == 2
+    assert tbl.flags == (kv_gauge.XGV1_FLAG_K | kv_gauge.XGV1_FLAG_V)
+    assert tbl.records[0].layer_id == -7
+    assert tbl.records[1].layer_id == 39
+    assert tbl.records[0].mu_k.shape == (2, 4)
+    assert tbl.records[1].mu_v.shape == (4, 4)
+
+    # Re-serialize in Python: must match C99 bytes identically
+    py_bytes = kv_gauge.xgv1_serialize(tbl)
+    assert py_bytes == c_bytes
+    assert kv_gauge.xgv1_serialize(tbl.records, flags=tbl.flags) == c_bytes
+
+    # Pass Python bytes back through C99 deserialize -> serialize
+    sample_p.write_bytes(py_bytes)
+    assert _run_c(exe, "xgv1_roundtrip", str(sample_p), str(rt_p)).returncode == 0
+    assert rt_p.read_bytes() == c_bytes
+
+    # Test flags = 0, K-only, V-only, and empty n_rec = 0
+    r_empty_k = kv_gauge.Xgv1Record(layer_id=-1, n_kv=1, head_dim=2, mu_k=np.array([[1.0, -2.0]], dtype=np.float32))
+    r_empty_v = kv_gauge.Xgv1Record(layer_id=0, n_kv=1, head_dim=2, mu_v=np.array([[3.0, 4.0]], dtype=np.float32))
+    for flg, recs in (
+        (0, []),
+        (kv_gauge.XGV1_FLAG_K | kv_gauge.XGV1_FLAG_V, []),
+        (0, [kv_gauge.Xgv1Record(layer_id=-2147483648, n_kv=1, head_dim=1)]),
+        (kv_gauge.XGV1_FLAG_K, [r_empty_k]),
+        (kv_gauge.XGV1_FLAG_V, [r_empty_v]),
+    ):
+        blob = kv_gauge.xgv1_serialize(recs, flags=flg)
+        sample_p.write_bytes(blob)
+        assert _run_c(exe, "xgv1_roundtrip", str(sample_p), str(rt_p)).returncode == 0
+        assert rt_p.read_bytes() == blob
+        parsed = kv_gauge.xgv1_deserialize(blob)
+        assert parsed.flags == flg and parsed.n_records == len(recs)
+
+
+def test_xgv1_hostile_rejections() -> None:
+    k0 = np.array([[1.0, -2.0, 3.0, 4.0]], dtype=np.float32)
+    v0 = np.array([[-5.0, 6.0, -7.0, 8.0]], dtype=np.float32)
+    rec = kv_gauge.Xgv1Record(layer_id=-3, n_kv=1, head_dim=4, mu_k=k0, mu_v=v0)
+    valid = kv_gauge.xgv1_serialize([rec], flags=kv_gauge.XGV1_FLAG_K | kv_gauge.XGV1_FLAG_V)
+
+    def _patch_crc(buf: bytearray) -> bytes:
+        pay = bytes(buf[kv_gauge.XGV1_HDR_SIZE :])
+        struct.pack_into("<I", buf, 20, kv_gauge.crc32c(pay) if pay else 0)
+        return bytes(buf)
+
+    # 1. Bad magic & bad version
+    b = bytearray(valid); b[0] ^= 0xFF
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(b)
+    b = bytearray(valid); struct.pack_into("<I", b, 4, 2)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(b)
+
+    # 2. Unknown flags (both deserialize and serialize)
+    b = bytearray(valid); struct.pack_into("<I", b, 12, 0x07)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(b)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([rec], flags=0x04)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([rec], flags=-1)
+
+    # 3. Truncated header, truncated payload, trailing byte (outside & inside pay_len)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(valid[:8])
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(valid[:-1])
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(valid + b"\x00")
+    # Trailing byte inside pay_len with valid CRC32C
+    b = bytearray(valid + b"\x00")
+    struct.pack_into("<I", b, 16, len(b) - kv_gauge.XGV1_HDR_SIZE)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(_patch_crc(b))
+
+    # 4. 1-bit flip CRC32C mismatch
+    b = bytearray(valid); b[-5] ^= 0x01
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(b)
+
+    # 5. NaN / +Inf / -Inf payload with valid recomputed CRC32C
+    for bad_f in (float("nan"), float("inf"), float("-inf")):
+        b = bytearray(valid)
+        struct.pack_into("<f", b, kv_gauge.XGV1_HDR_SIZE + kv_gauge.XGV1_REC_HDR_SIZE, bad_f)
+        with pytest.raises(ValueError):
+            kv_gauge.xgv1_deserialize(_patch_crc(b))
+        bad_k = k0.copy(); bad_k[0, 0] = np.float32(bad_f)
+        with pytest.raises(ValueError):
+            kv_gauge.xgv1_serialize(
+                [kv_gauge.Xgv1Record(layer_id=0, n_kv=1, head_dim=4, mu_k=bad_k, mu_v=v0)],
+                flags=kv_gauge.XGV1_FLAG_K | kv_gauge.XGV1_FLAG_V,
+            )
+
+    # 6. Oversize / zero / negative n_rec, n_kv, head_dim, and out-of-range layer_id
+    b = bytearray(valid); struct.pack_into("<I", b, 8, kv_gauge.XGV1_MAX_RECORDS + 1)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(b)
+    b = bytearray(valid); struct.pack_into("<I", b, kv_gauge.XGV1_HDR_SIZE + 4, 0)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(_patch_crc(b))
+    b = bytearray(valid); struct.pack_into("<I", b, kv_gauge.XGV1_HDR_SIZE + 8, kv_gauge.XGV1_MAX_DIM + 1)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(_patch_crc(b))
+    # n_rec == 0 with non-zero pay_len
+    b = bytearray(struct.pack("<IIIIII", kv_gauge.XGV1_MAGIC, kv_gauge.XGV1_VERSION, 0, 0, 4, kv_gauge.crc32c(b"\x01\x02\x03\x04")) + b"\x01\x02\x03\x04")
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_deserialize(b)
+
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([rec] * (kv_gauge.XGV1_MAX_RECORDS + 1), flags=3)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0, n_kv=0, head_dim=4)], flags=0)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0, n_kv=1, head_dim=-4)], flags=0)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0, n_kv=kv_gauge.XGV1_MAX_DIM + 1, head_dim=4)], flags=0)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0, n_kv=1, head_dim=kv_gauge.XGV1_MAX_DIM + 1)], flags=0)
+    with pytest.raises(ValueError):
+        kv_gauge.xgv1_serialize([kv_gauge.Xgv1Record(layer_id=0x80000000, n_kv=1, head_dim=4)], flags=0)
