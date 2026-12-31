@@ -2,7 +2,7 @@ NVCC ?= nvcc
 ARCH ?= sm_75
 NVCC_FLAGS ?= -O3 -arch=$(ARCH)
 
-all: libxeno_dp4a_exact.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d libxeno_xpv4_dp4a.so xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda libxeno_maxspeed_cuda.so bench_maxspeed_cuda libxeno_dsv41_csa2_kv_cuda.so bench_dsv41_csa2_kv_cuda libxeno_dsv41_csa2_q2h8_cuda.so libxeno_e8_cuda.so bench_e8_cuda
+all: libxeno_dp4a_exact.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d libxeno_xpv4_dp4a.so xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda libxeno_maxspeed_cuda.so bench_maxspeed_cuda libxeno_dsv41_csa2_kv_cuda.so bench_dsv41_csa2_kv_cuda libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q2h8_cuda libxeno_e8_cuda.so bench_e8_cuda
 
 libxeno_dp4a_exact.so: xeno_dp4a_exact.cu
 	$(NVCC) $(NVCC_FLAGS) --shared -Xcompiler -fPIC $< -o $@
@@ -55,6 +55,9 @@ bench_dsv41_csa2_kv_cuda: xeno_dsv41_csa2_kv_cuda.cu ../xeno_spear_policy.h
 libxeno_dsv41_csa2_q2h8_cuda.so: xeno_dsv41_csa2_q2h8_cuda.cu ../xeno_e8_codec.h
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 --shared -Xcompiler -fPIC -I.. $< -o $@
 
+bench_dsv41_csa2_q2h8_cuda: bench_dsv41_csa2_q2h8_cuda.cu xeno_dsv41_csa2_q2h8_cuda.cu ../xeno_e8_codec.h
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -I.. bench_dsv41_csa2_q2h8_cuda.cu xeno_dsv41_csa2_q2h8_cuda.cu -o $@
+
 libxeno_e8_cuda.so: xeno_e8_cuda.cu ../xeno_e8_codec.h ../xeno_spear_policy.h
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 --shared -Xcompiler -fPIC -I.. $< -o $@
 
@@ -62,6 +65,6 @@ bench_e8_cuda: xeno_e8_cuda.cu ../xeno_e8_codec.h ../xeno_spear_policy.h
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 -DXENO_E8_CUDA_MAIN -I.. $< -o $@
 
 clean:
-	rm -f libxeno_dp4a_exact.so libxeno_xpv4_dp4a.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda libxeno_maxspeed_cuda.so bench_maxspeed_cuda libxeno_dsv41_csa2_kv_cuda.so bench_dsv41_csa2_kv_cuda libxeno_dsv41_csa2_q2h8_cuda.so libxeno_e8_cuda.so bench_e8_cuda
+	rm -f libxeno_dp4a_exact.so libxeno_xpv4_dp4a.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda libxeno_maxspeed_cuda.so bench_maxspeed_cuda libxeno_dsv41_csa2_kv_cuda.so bench_dsv41_csa2_kv_cuda libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q2h8_cuda libxeno_e8_cuda.so bench_e8_cuda
 
 .PHONY: all clean

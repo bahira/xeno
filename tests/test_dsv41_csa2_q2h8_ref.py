@@ -28,6 +28,8 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
 CUDA_SRC = REPO / "core" / "cuda" / "xeno_dsv41_csa2_q2h8_cuda.cu"
+BENCH_SRC = REPO / "core" / "cuda" / "bench_dsv41_csa2_q2h8_cuda.cu"
+CUDA_MAKEFILE = REPO / "core" / "cuda" / "Makefile"
 
 NOPE = 448
 DROPE = 64
@@ -197,9 +199,57 @@ def test_csa2_q2h8_cuda_static_invariants() -> None:
     ):
         assert f'extern "C" int {fn}(' in code, f"Missing entrypoint {fn}"
 
+    # Verify Rademacher sign helper matches xeno_rademacher_flip_f32 (single splitmix64 word per 64-dim tile)
+    sign_m = re.search(r"xeno_csa2_h8_sign\s*\([^)]*\)\s*\{(.*?)\}", code, flags=re.DOTALL)
+    assert sign_m is not None, "Missing xeno_csa2_h8_sign"
+    sign_body = sign_m.group(1)
+    assert "((bits >> j) & 1ULL)" in sign_body
+    assert "seed + 0x9E3779B97F4A7C15ULL" in sign_body
+    assert "(j + 1u)" not in sign_body
+
+
+def _extract_c_signatures(src_text: str) -> dict[str, list[str]]:
+    clean = re.sub(r"/\*.*?\*/", "", src_text, flags=re.DOTALL)
+    clean = re.sub(r"//.*", "", clean)
+    sigs: dict[str, list[str]] = {}
+    for m in re.finditer(r'extern\s+"C"\s+int\s+(xeno_cuda_csa2_q2h8_\w+)\s*\((.*?)\)\s*[{;]', clean, flags=re.DOTALL):
+        fn = m.group(1)
+        params = [re.sub(r"\s+", " ", p.strip()) for p in m.group(2).split(",") if p.strip()]
+        sigs[fn] = params
+    return sigs
+
+
+def test_csa2_q2h8_bench_and_makefile_invariants() -> None:
+    bench_text = BENCH_SRC.read_text(encoding="utf-8")
+    assert "SPDX-License-Identifier: MIT" in bench_text
+    assert '\\"zero_copy\\": 0' in bench_text
+    bench_code = re.sub(r"/\*.*?\*/", "", bench_text, flags=re.DOTALL)
+    bench_code = re.sub(r"//.*", "", bench_code)
+    assert "cudaHostRegisterMapped" not in bench_code
+
+    kernel_sigs = _extract_c_signatures(CUDA_SRC.read_text(encoding="utf-8"))
+    bench_sigs = _extract_c_signatures(bench_text)
+    expected = {
+        "xeno_cuda_csa2_q2h8_prepare_q",
+        "xeno_cuda_csa2_q2h8_append",
+        "xeno_cuda_csa2_q2h8_attend_splitk_f32",
+        "xeno_cuda_csa2_q2h8_merge_inv_fwht_f32",
+    }
+    assert set(kernel_sigs.keys()) == expected
+    assert set(bench_sigs.keys()) == expected
+    for fn in expected:
+        assert bench_sigs[fn] == kernel_sigs[fn], f"Signature mismatch for {fn}: {bench_sigs[fn]} != {kernel_sigs[fn]}"
+        assert re.search(rf"\b{fn}\s*\(", bench_code.replace(f'extern "C" int {fn}(', ""))
+
+    makefile = CUDA_MAKEFILE.read_text(encoding="utf-8")
+    assert "bench_dsv41_csa2_q2h8_cuda:" in makefile
+    assert re.search(r"^all:.*\bbench_dsv41_csa2_q2h8_cuda\b", makefile, flags=re.MULTILINE)
+    assert re.search(r"^\s*rm\s+-f.*\bbench_dsv41_csa2_q2h8_cuda\b", makefile, flags=re.MULTILINE)
+
 
 if __name__ == "__main__":
     test_csa2_q2h8_bytes_budget()
     test_csa2_q2h8_identity_a_and_quality()
     test_csa2_q2h8_cuda_static_invariants()
+    test_csa2_q2h8_bench_and_makefile_invariants()
     print("ALL CSA2 Q2-H8 REFERENCE TESTS PASS")
