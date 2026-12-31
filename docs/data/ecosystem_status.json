@@ -32,8 +32,8 @@
       "url": "https://github.com/bahira/xeno-lang",
       "primary_language": "Python",
       "secondary_languages": ["C"],
-      "role": "XL: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Persistent Mode XL v2.0 + XVM v5, State-Gated Model Specializer (`tests/specializer_gates.xl`), SimpleLoop XL runtime/autotuner/PDL profiler (`tests/loop_runtime.xl`), DFlash2 tree kernels (`tests/dflash_tree.xl`), and DGX Spark `--arch` / aarch64 CUDA verifier (#54).",
-      "xeno_integration_target": "Compile XL kernels directly against `xeno_cross.h` / `.xnt` streaming buffers, execute inside XVM v3/v4/v6, and orchestrate deadline-driven optimization via XVM v5.",
+      "role": "XL v2.4.0: statically shaped, AI-native language compiling to C99/CUDA/WGSL with `@persistent(deadline_s)`, Persistent Mode XL v2.0 + XVM v5, State-Gated Model Specializer (`tests/specializer_gates.xl`), SimpleLoop XL runtime/autotuner/PDL profiler (`tests/loop_runtime.xl`), DFlash2 tree kernels (`tests/dflash_tree.xl`), DGX Spark `--arch` / aarch64 CUDA verifier (#54), XENO-MIND (`xl-mind` zero-dep CLI/MCP, `Q8H-VNNI`, `xlvks-v2`, 5 C99 headers: `xl_qubo_bnb.h`, `xl_qubo_decomp.h`, `xl_lie_so3.h`, `xl_tans11.h`, `xl_mind_loop.h`), and 14.6 KiB 0-import WASM PoT v2 demo (https://bahira.github.io/xeno-lang/xeno_mind_demo.html).",
+      "xeno_integration_target": "Compile XL v2.4.0 kernels directly against `xeno_cross.h` / `.xnt` streaming buffers, execute inside XVM v3/v4/v6, orchestrate deadline-driven optimization via XVM v5, and expose XENO-MIND (`xl-mind` zero-dep CLI/MCP) via `xl_qubo_bnb.h`, `xl_qubo_decomp.h`, `xl_lie_so3.h`, `xl_tans11.h`, and `xl_mind_loop.h` (live demo: https://bahira.github.io/xeno-lang/xeno_mind_demo.html).",
       "synergy_pillar": "Pillar B (Ecosystem Fusion)",
       "status": "active"
     },
