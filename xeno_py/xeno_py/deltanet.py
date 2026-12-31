@@ -7,23 +7,33 @@ Pure Python + NumPy + stdlib at import time (zero PyTorch dependency).
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import zlib
-from typing import Dict, Optional, Tuple
+from pathlib import Path
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from ._dll import load_cdll
 
+XENO_DN_EDIT_AFFINE = 0
+XENO_DN_EDIT_NORM_PRESERVED = 1
+
 __all__ = [
+    "XENO_DN_EDIT_AFFINE",
+    "XENO_DN_EDIT_NORM_PRESERVED",
     "deltanet_decode_step",
     "deltanet_verify_chunk",
     "deltanet_state_xor",
+    "deltanet_state_edit",
+    "DeltaNetStateEdit",
     "DeltaNetStateVault",
     "rmsnorm_1pw",
     "patch_qwen35_deltanet",
@@ -138,6 +148,13 @@ def load_deltanet_lib():
         pu32, pu32, pu32, ctypes.c_size_t
     ]
     lib.xeno_deltanet_state_xor_u32_api.restype = ctypes.c_int
+    lib.xeno_deltanet_state_edit_f32_api.argtypes = [
+        pf, pf, pf,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int,
+    ]
+    lib.xeno_deltanet_state_edit_f32_api.restype = ctypes.c_int
     _LIB_CACHE = lib
     return lib
 
@@ -400,6 +417,231 @@ def deltanet_state_xor(base: np.ndarray, cur: np.ndarray) -> np.ndarray:
     return out_u32.view(base.dtype).reshape(base.shape)
 
 
+def deltanet_state_edit(
+    rec_state: np.ndarray,
+    bias: Optional[np.ndarray] = None,
+    gate: Optional[np.ndarray] = None,
+    *,
+    strength: float = 1.0,
+    scale: float = 1.0,
+    eps: float = 1e-12,
+    preserve_row_norm: bool = False,
+) -> np.ndarray:
+    """Apply a one-shot in-place steering edit to DeltaNet rec_state (Hv, Dk, Dv).
+
+    Zero weight changes and zero per-token decode overhead. ``strength == 0.0``
+    is a guaranteed bit-exact no-op. Set ``XENO_DELTANET_FORCE_NUMPY=1`` to
+    force the FP64 NumPy reference path for cross-check testing.
+    """
+    if rec_state.ndim != 3:
+        raise ValueError(f"rec_state must have shape (Hv, Dk, Dv), got {rec_state.shape}")
+    Hv, Dk, Dv = (int(rec_state.shape[0]), int(rec_state.shape[1]), int(rec_state.shape[2]))
+    if Hv <= 0 or Dk <= 0 or Dv <= 0:
+        raise ValueError(f"rec_state dimensions must be positive, got {rec_state.shape}")
+    s_f = float(strength)
+    sc_f = float(scale)
+    eps_f = float(eps)
+    if not (np.isfinite(s_f) and np.isfinite(sc_f) and np.isfinite(eps_f)) or eps_f < 0.0:
+        raise ValueError("strength, scale, and eps must be finite with eps >= 0")
+
+    b_arr: Optional[np.ndarray] = None
+    if bias is not None:
+        b_arr = np.ascontiguousarray(bias, dtype=np.float32)
+        if b_arr.shape != (Hv, Dk, Dv):
+            raise ValueError(f"bias must have shape ({Hv}, {Dk}, {Dv}), got {b_arr.shape}")
+
+    g_arr: Optional[np.ndarray] = None
+    if gate is not None:
+        g_raw = np.ascontiguousarray(gate, dtype=np.float32)
+        if g_raw.shape == (Hv, Dk, 1):
+            g_arr = g_raw.reshape(Hv, Dk)
+        elif g_raw.shape == (Hv, Dk):
+            g_arr = g_raw
+        else:
+            raise ValueError(f"gate must have shape ({Hv}, {Dk}) or ({Hv}, {Dk}, 1), got {g_raw.shape}")
+
+    if s_f == 0.0 or (b_arr is None and g_arr is None):
+        return rec_state
+
+    mode = XENO_DN_EDIT_NORM_PRESERVED if preserve_row_norm else XENO_DN_EDIT_AFFINE
+    rec_in_place = rec_state.dtype == np.float32 and rec_state.flags["C_CONTIGUOUS"]
+    rec_buf = rec_state if rec_in_place else np.ascontiguousarray(rec_state, dtype=np.float32)
+
+    force_np = os.environ.get("XENO_DELTANET_FORCE_NUMPY") == "1"
+    lib = None if force_np else load_deltanet_lib()
+    if lib is not None:
+        pf = ctypes.POINTER(ctypes.c_float)
+        b_ptr = b_arr.ctypes.data_as(pf) if b_arr is not None else ctypes.cast(0, pf)
+        g_ptr = g_arr.ctypes.data_as(pf) if g_arr is not None else ctypes.cast(0, pf)
+        rc = lib.xeno_deltanet_state_edit_f32_api(
+            rec_buf.ctypes.data_as(pf),
+            b_ptr,
+            g_ptr,
+            Hv, Dk, Dv,
+            s_f, sc_f, eps_f,
+            mode,
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_deltanet_state_edit_f32_api failed with rc={rc}")
+    else:
+        s64 = rec_buf.astype(np.float64)
+        norm0_sq = np.sum(s64 * s64, axis=-1, keepdims=True) if preserve_row_norm else None
+        if g_arr is not None:
+            s64 = (1.0 + s_f * g_arr.astype(np.float64)[..., None]) * s64
+        if b_arr is not None:
+            s64 = s64 + (s_f * sc_f) * b_arr.astype(np.float64)
+        if preserve_row_norm and norm0_sq is not None:
+            eps_sq = eps_f * eps_f
+            norm1_sq = np.sum(s64 * s64, axis=-1, keepdims=True)
+            safe = (norm0_sq > eps_sq) & (norm1_sq > eps_sq)
+            ratio = np.where(safe, norm0_sq / np.maximum(norm1_sq, max(eps_sq, 1e-30)), 1.0)
+            s64 = s64 * np.sqrt(ratio)
+        np.copyto(rec_buf, s64.astype(np.float32))
+
+    if not rec_in_place:
+        np.copyto(rec_state, rec_buf.astype(rec_state.dtype, copy=False))
+    return rec_state
+
+
+def _read_safetensors_numpy(path: Union[str, Path]) -> Dict[str, np.ndarray]:
+    """Read F32/F16/BF16 tensors from a .safetensors file using stdlib + NumPy only."""
+    data = Path(path).read_bytes()
+    if len(data) < 8:
+        raise ValueError(f"Invalid safetensors file (too short): {path}")
+    (header_len,) = struct.unpack("<Q", data[:8])
+    if 8 + header_len > len(data):
+        raise ValueError(f"Corrupt safetensors header length {header_len} > {len(data) - 8}")
+    header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
+    payload = data[8 + header_len :]
+    out: Dict[str, np.ndarray] = {}
+    for key, meta in header.items():
+        if key == "__metadata__":
+            continue
+        dtype_tag = meta["dtype"]
+        shape = tuple(int(x) for x in meta["shape"])
+        start, end = (int(meta["data_offsets"][0]), int(meta["data_offsets"][1]))
+        if start < 0 or end < start or end > len(payload):
+            raise ValueError(f"Out-of-bounds tensor offsets for {key!r}: {(start, end)}")
+        raw = payload[start:end]
+        if dtype_tag == "F32":
+            arr = np.frombuffer(raw, dtype="<f4").copy().reshape(shape)
+        elif dtype_tag == "F16":
+            arr = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(shape)
+        elif dtype_tag == "BF16":
+            u16 = np.frombuffer(raw, dtype="<u2")
+            arr = (u16.astype(np.uint32) << np.uint32(16)).view(np.float32).copy().reshape(shape)
+        else:
+            raise ValueError(f"Unsupported safetensors dtype {dtype_tag!r} for tensor {key!r}")
+        out[key] = arr
+    return out
+
+
+class DeltaNetStateEdit:
+    """Multi-layer one-shot recurrent-state steering adapter (pure NumPy + stdlib).
+
+    Compatible with adapter layouts exposing layer-indexed ``B`` (``[L, Hv, Dk, Dv]``)
+    and/or ``G`` (``[L, Hv, Dk]`` or ``[L, Hv, Dk, 1]``) tensors plus optional JSON
+    metadata (``layers``, ``scale``, ``strength``, ``epsilon``).
+    """
+
+    def __init__(
+        self,
+        layers: Sequence[int],
+        *,
+        bias: Optional[np.ndarray] = None,
+        gate: Optional[np.ndarray] = None,
+        scale: float = 0.07,
+        strength: float = 1.0,
+        eps: float = 1e-12,
+        preserve_row_norm: bool = False,
+        metadata: Optional[dict] = None,
+    ) -> None:
+        self.layers = tuple(int(x) for x in layers)
+        self._layer_to_slot = {layer_idx: slot for slot, layer_idx in enumerate(self.layers)}
+        if bias is None and gate is None:
+            raise ValueError("DeltaNetStateEdit requires at least one of bias (B) or gate (G)")
+        self.bias = np.ascontiguousarray(bias, dtype=np.float32) if bias is not None else None
+        if self.bias is not None and (self.bias.ndim != 4 or self.bias.shape[0] != len(self.layers)):
+            raise ValueError(f"bias must have shape ({len(self.layers)}, Hv, Dk, Dv), got {self.bias.shape}")
+        if gate is not None:
+            g_arr = np.ascontiguousarray(gate, dtype=np.float32)
+            if g_arr.ndim == 4 and g_arr.shape[-1] == 1:
+                g_arr = g_arr.reshape(g_arr.shape[:3])
+            if g_arr.ndim != 3 or g_arr.shape[0] != len(self.layers):
+                raise ValueError(f"gate must have shape ({len(self.layers)}, Hv, Dk[, 1]), got {gate.shape}")
+            self.gate: Optional[np.ndarray] = g_arr
+        else:
+            self.gate = None
+        self.scale = float(scale)
+        self.strength = float(strength)
+        self.eps = float(eps)
+        self.preserve_row_norm = bool(preserve_row_norm)
+        self.metadata = dict(metadata) if metadata else {}
+
+    def has_layer(self, layer_idx: int) -> bool:
+        """Return True when this adapter covers ``layer_idx``."""
+        return int(layer_idx) in self._layer_to_slot
+
+    def layer_params(self, layer_idx: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Return ``(bias_slice, gate_slice)`` for ``layer_idx`` or raise KeyError."""
+        slot = self._layer_to_slot.get(int(layer_idx))
+        if slot is None:
+            raise KeyError(f"Layer {layer_idx} not covered by DeltaNetStateEdit")
+        b = self.bias[slot] if self.bias is not None else None
+        g = self.gate[slot] if self.gate is not None else None
+        return b, g
+
+    def apply_layer(
+        self,
+        layer_idx: int,
+        rec_state: np.ndarray,
+        *,
+        strength: Optional[float] = None,
+    ) -> bool:
+        """Edit ``rec_state`` in-place if ``layer_idx`` is covered by this adapter."""
+        if not self.has_layer(layer_idx):
+            return False
+        b, g = self.layer_params(layer_idx)
+        deltanet_state_edit(
+            rec_state,
+            bias=b,
+            gate=g,
+            strength=self.strength if strength is None else float(strength),
+            scale=self.scale,
+            eps=self.eps,
+            preserve_row_norm=self.preserve_row_norm,
+        )
+        return True
+
+    @classmethod
+    def from_safetensors(
+        cls,
+        safetensors_path: Union[str, Path],
+        config_path: Optional[Union[str, Path]] = None,
+    ) -> "DeltaNetStateEdit":
+        """Load a state-edit adapter from .safetensors (+ optional config.json) without torch."""
+        tensors = _read_safetensors_numpy(safetensors_path)
+        bias = tensors.get("B")
+        gate = tensors.get("G")
+        if bias is None and gate is None:
+            raise ValueError(f"Expected 'B' and/or 'G' tensors in {safetensors_path}, got {sorted(tensors)}")
+        cfg: dict = {}
+        if config_path is not None:
+            cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        n_layers = int(bias.shape[0] if bias is not None else gate.shape[0])
+        layers = cfg.get("layers", list(range(n_layers)))
+        return cls(
+            layers=layers,
+            bias=bias,
+            gate=gate,
+            scale=float(cfg.get("scale", 0.07)),
+            strength=float(cfg.get("strength", 1.0)),
+            eps=float(cfg.get("epsilon", 1e-12)),
+            preserve_row_norm=bool(cfg.get("preserve_row_norm", False)),
+            metadata=cfg,
+        )
+
+
 def _byte_transpose_4(arr_u32: np.ndarray) -> bytes:
     b = arr_u32.view(np.uint8).reshape(-1, 4)
     return np.ascontiguousarray(b.T).tobytes()
@@ -461,13 +703,66 @@ class DeltaNetStateVault:
         np.copyto(rec_state, r)
         np.copyto(conv_state, c)
 
+    def apply_reversible_edit(
+        self,
+        name: str,
+        rec_state: np.ndarray,
+        conv_state: np.ndarray,
+        *,
+        bias: Optional[np.ndarray] = None,
+        gate: Optional[np.ndarray] = None,
+        strength: float = 1.0,
+        scale: float = 1.0,
+        eps: float = 1e-12,
+        preserve_row_norm: bool = False,
+        parent: Optional[str] = None,
+    ) -> dict:
+        """Snapshot pre-edit state, apply a one-shot steering edit, and record post-edit delta."""
+        if name == "root":
+            raise ValueError("Snapshot name 'root' is reserved")
+        pre_name = f"{name}__pre"
+        pre_bytes = self.save_branch(pre_name, rec_state, conv_state, parent=parent)
+        deltanet_state_edit(
+            rec_state,
+            bias=bias,
+            gate=gate,
+            strength=strength,
+            scale=scale,
+            eps=eps,
+            preserve_row_norm=preserve_row_norm,
+        )
+        post_bytes = self.save_branch(name, rec_state, conv_state, parent=pre_name)
+        return {
+            "branch": name,
+            "pre_branch": pre_name,
+            "stored_bytes": pre_bytes + post_bytes,
+            "compression_ratio": self.compression_ratio,
+        }
+
+    def rollback_edit(self, name: str, rec_state: np.ndarray, conv_state: np.ndarray) -> None:
+        """Restore the exact bit-identical pre-edit state recorded by ``apply_reversible_edit``."""
+        self.restore_into(f"{name}__pre", rec_state, conv_state)
+
     @property
     def compression_ratio(self) -> float:
         return self._stored_bytes_total / self._raw_bytes_total if self._raw_bytes_total else 1.0
 
 
-def patch_qwen35_deltanet(model) -> tuple[int, int]:
+def patch_qwen35_deltanet(
+    model,
+    *,
+    state_edit: Optional[DeltaNetStateEdit] = None,
+    edit_strength: Optional[float] = None,
+    vault_rollback: bool = False,
+    edit_branch: str = "post_prefill",
+) -> tuple[int, int]:
     """Patch Qwen3.5 GatedDeltaNet decode (seq_len==1) and RMSNorm(1+w) with C99 kernels.
+
+    Optionally accepts a ``DeltaNetStateEdit`` adapter applied **once** right after
+    prefill (``seq_len > 1``) on covered layers — zero overhead on ``seq_len == 1``
+    decode steps. When ``state_edit`` is supplied, attaches a controller at
+    ``model._xeno_deltanet_edit`` exposing ``applied_layers``, ``vaults``,
+    ``reset()``, and ``rollback(cache, layer_idx=None)``.
 
     Imports torch lazily inside this function so `import xeno_py` stays zero-PyTorch.
     Returns `(n_deltanet_patched, n_rmsnorm_patched)`.
@@ -479,6 +774,50 @@ def patch_qwen35_deltanet(model) -> tuple[int, int]:
     if lib is None:
         raise RuntimeError("Native libxeno_deltanet library could not be loaded or compiled")
     pf = ctypes.POINTER(ctypes.c_float)
+
+    class _StateEditController:
+        def __init__(self) -> None:
+            self._applied: set[tuple[int, int]] = set()
+            self.applied_layers: set[int] = set()
+            self.vaults: Dict[int, DeltaNetStateVault] = {}
+
+        def reset(self) -> None:
+            self._applied.clear()
+            self.applied_layers.clear()
+            self.vaults.clear()
+
+        def rollback(self, cache, layer_idx: Optional[int] = None) -> int:
+            targets = [int(layer_idx)] if layer_idx is not None else sorted(self.vaults)
+            restored = 0
+            for li in targets:
+                vault = self.vaults.get(li)
+                if vault is None:
+                    continue
+                rec = cache.get_recurrent_state(li, state_idx=0)
+                if rec is None:
+                    continue
+                cst = cache.get_conv_state(li, state_idx=0) if hasattr(cache, "get_conv_state") else None
+                rec_np = rec.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+                had_batch = rec_np.ndim == 4 and rec_np.shape[0] == 1
+                rec_3d = rec_np[0].copy() if had_batch else rec_np.copy()
+                conv_np = (
+                    cst.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().copy()
+                    if cst is not None
+                    else np.zeros((0,), dtype=np.float32)
+                )
+                vault.rollback_edit(edit_branch, rec_3d, conv_np)
+                restored_t = torch.from_numpy(rec_3d[None, ...] if had_batch else rec_3d).to(
+                    device=rec.device, dtype=rec.dtype
+                )
+                rec.copy_(restored_t)
+                if cst is not None and conv_np.size > 0:
+                    cst.copy_(torch.from_numpy(conv_np).to(device=cst.device, dtype=cst.dtype))
+                restored += 1
+            return restored
+
+    ctrl = _StateEditController() if state_edit is not None else None
+    if ctrl is not None:
+        model._xeno_deltanet_edit = ctrl
 
     n_rms = 0
     n_dn = 0
@@ -515,11 +854,16 @@ def patch_qwen35_deltanet(model) -> tuple[int, int]:
             Dk = int(mod.head_k_dim)
             Dv = int(mod.head_v_dim)
             Lc = int(conv_w.shape[-1])
+            has_edit = bool(
+                state_edit is not None
+                and hasattr(mod, "layer_idx")
+                and state_edit.has_layer(int(mod.layer_idx))
+            )
 
             def _dn_fwd(
                 self, hidden_states, cache_params=None, cache_position=None, attention_mask=None,
                 _orig=orig_fwd, _cw=conv_w, _al=a_log, _dtb=dt_bias, _nw=norm_w, _eps=norm_eps,
-                _Hk=Hk, _Hv=Hv, _Dk=Dk, _Dv=Dv, _Lc=Lc, **kwargs
+                _Hk=Hk, _Hv=Hv, _Dk=Dk, _Dv=Dv, _Lc=Lc, _has_edit=has_edit, **kwargs
             ):
                 cache = cache_params if cache_params is not None else kwargs.get("cache", None)
                 if cache is not None and hidden_states.device.type == "cpu" and hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1:
@@ -548,7 +892,64 @@ def patch_qwen35_deltanet(model) -> tuple[int, int]:
                         )
                         if rc == 0:
                             return self.out_proj(out_buf.view(1, 1, _Hv * _Dv).type_as(hidden_states))
-                return _orig(hidden_states, cache_params=cache_params, cache_position=cache_position, attention_mask=attention_mask, **kwargs)
+                out = _orig(hidden_states, cache_params=cache_params, cache_position=cache_position, attention_mask=attention_mask, **kwargs)
+                if _has_edit and ctrl is not None and state_edit is not None and cache is not None and hidden_states.shape[1] > 1:
+                    li = int(self.layer_idx)
+                    key = (id(cache), li)
+                    if key not in ctrl._applied:
+                        rec = cache.get_recurrent_state(li, state_idx=0)
+                        if rec is not None:
+                            eff_str = state_edit.strength if edit_strength is None else float(edit_strength)
+                            b_sl, g_sl = state_edit.layer_params(li)
+                            is_inplace = rec.device.type == "cpu" and rec.dtype == torch.float32 and rec.is_contiguous() and rec.ndim == 3
+                            if is_inplace and not vault_rollback:
+                                deltanet_state_edit(
+                                    rec.detach().numpy(),
+                                    bias=b_sl,
+                                    gate=g_sl,
+                                    strength=eff_str,
+                                    scale=state_edit.scale,
+                                    eps=state_edit.eps,
+                                    preserve_row_norm=state_edit.preserve_row_norm,
+                                )
+                            else:
+                                rec_cpu = rec.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+                                had_batch = rec_cpu.ndim == 4 and rec_cpu.shape[0] == 1
+                                rec_3d = rec_cpu[0].copy() if had_batch else rec_cpu.copy()
+                                if vault_rollback:
+                                    cst = cache.get_conv_state(li, state_idx=0) if hasattr(cache, "get_conv_state") else None
+                                    conv_cpu = (
+                                        cst.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().copy()
+                                        if cst is not None
+                                        else np.zeros((0,), dtype=np.float32)
+                                    )
+                                    vault = DeltaNetStateVault(rec_3d, conv_cpu)
+                                    vault.apply_reversible_edit(
+                                        edit_branch,
+                                        rec_3d,
+                                        conv_cpu,
+                                        bias=b_sl,
+                                        gate=g_sl,
+                                        strength=eff_str,
+                                        scale=state_edit.scale,
+                                        eps=state_edit.eps,
+                                        preserve_row_norm=state_edit.preserve_row_norm,
+                                    )
+                                    ctrl.vaults[li] = vault
+                                else:
+                                    deltanet_state_edit(
+                                        rec_3d,
+                                        bias=b_sl,
+                                        gate=g_sl,
+                                        strength=eff_str,
+                                        scale=state_edit.scale,
+                                        eps=state_edit.eps,
+                                        preserve_row_norm=state_edit.preserve_row_norm,
+                                    )
+                                rec.copy_(torch.from_numpy(rec_3d[None, ...] if had_batch else rec_3d).to(device=rec.device, dtype=rec.dtype))
+                            ctrl._applied.add(key)
+                            ctrl.applied_layers.add(li)
+                return out
 
             mod.forward = types.MethodType(_dn_fwd, mod)
             n_dn += 1
