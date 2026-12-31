@@ -420,8 +420,54 @@ TEXP int run_case(
         qs_r = [_rand_vec(rng, d, 1.5) for _ in range(3)]
         check_parity(d, 2, 7, 2, 2, std_theta, True, True, GateMode.REM_CERTIFIED, keys_r, vals_r, qs_r)
         check_parity(d, 2, 7, 2, 2, std_theta, True, True, GateMode.CERTIFIED, keys_r, vals_r, qs_r)
+        check_parity(d, 2, 7, 2, 2, std_theta, True, True, GateMode.REM_COV1, keys_r, vals_r, qs_r)
+        check_parity(d, 2, 7, 2, 2, std_theta, False, True, GateMode.REM_COV1, keys_r, vals_r, qs_r)
+
+        # 4. Correlated keys/values + extreme query norm (exercises v_min/v_max clipping & sinc attenuation)
+        keys_c, vals_c = [], []
+        for t in range(48):
+            v = [rng.gauss(0.0, 1.5) for _ in range(d)]
+            k0 = [0.8 * v[i] + rng.gauss(0.0, 0.4) for i in range(d)]
+            keys_c.append(apply_rope(k0, t, std_theta))
+            vals_c.append(v)
+        check_parity(d, 2, 4, 2, 1, std_theta, False, True, GateMode.REM_COV1, keys_c, vals_c, [[x * 50.0 for x in qs_r[0]]])
+        check_parity(d, 2, 4, 2, 1, std_theta, False, True, GateMode.REM_COV1, keys_c, vals_c, [qs_r[0]])
+        check_parity(d, 2, 4, 2, 1, std_theta, False, True, GateMode.OFF, keys_c, vals_c, [qs_r[0]])
     finally:
         shutil.rmtree(td, ignore_errors=True)
+
+
+def test_rem_cov1_guards_and_bounds() -> None:
+    rng = random.Random(20261231)
+    d = 16
+    cache = DyadicKVCache(
+        DyadicKVConfig(
+            d=d, S=2, B=4, W_B=2, k=1, rope_base=1e6,
+            use_quant=False, use_retrieval=True, use_memory=True,
+            gate_mode=GateMode.REM_COV1,
+        )
+    )
+    for t in range(40):
+        v = [rng.gauss(0.0, 1.5) for _ in range(d)]
+        k0 = [0.8 * v[i] + rng.gauss(0.0, 0.4) for i in range(d)]
+        cache.push(apply_rope(k0, t, cache.theta), v)
+    q_hi = [rng.gauss(0.0, 200.0) for _ in range(d)]
+    res = cache.query([q_hi])
+    assert res.mass_total == 40
+    assert res.max_delta_b == 0.0
+    assert res.gates_active + res.gates_blocked == len(res.residual_buckets)
+    for rb in res.residual_buckets:
+        assert rb.delta_b == 0.0
+        assert rb.logit_no_m <= rb.ub_b + 1e-12
+    assert all(math.isfinite(x) and abs(x) < 1e2 for x in res.outputs[0])
+
+    # Mutating a mode-0 cache to REM_COV1 fails closed.
+    c0 = DyadicKVCache(DyadicKVConfig(d=d, S=2, B=4, W_B=2, k=1, gate_mode=GateMode.OFF))
+    for _ in range(16):
+        c0.push(_rand_vec(rng, d), _rand_vec(rng, d))
+    c0.cfg.gate_mode = GateMode.REM_COV1
+    with pytest.raises(ValueError):
+        c0.query([_rand_vec(rng, d)])
 
 
 def test_hostile_inputs() -> None:
@@ -434,7 +480,7 @@ def test_hostile_inputs() -> None:
     with pytest.raises(ValueError):
         DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=0, k=1))
     with pytest.raises(ValueError):
-        DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=1, k=1, gate_mode=4))  # type: ignore[arg-type]
+        DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=1, k=1, gate_mode=5))  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=1, k=1, gate_mode=-1))  # type: ignore[arg-type]
 

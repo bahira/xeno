@@ -28,6 +28,10 @@
  *          REM_CERTIFIED (3): g_b = 1 iff Delta_b <= rem_cap and
  *                             mean_logit + Delta_b <= UB_b, where
  *                             rem_cap = (m > 1) ? log(m) : 0.0.
+ *          REM_COV1 (4):      Opt-in O(d) RoPE sinc-attenuated mean logit
+ *                             (delta_b = 0, guarded <= UB_b) + exact-IE
+ *                             diagonal Stein cross-moment sum_kv[i] clipped
+ *                             to bucket-level [v_min, v_max].
  *
  * Zero external deps, AVX2 + scalar fallback guarded by
  * `#if defined(__AVX2__) && !defined(XENO_FORCE_SCALAR)`.
@@ -73,7 +77,8 @@ typedef enum {
     XENO_DKV_GATE_OFF           = 0,
     XENO_DKV_GATE_ALWAYS        = 1,
     XENO_DKV_GATE_CERTIFIED     = 2,
-    XENO_DKV_GATE_REM_CERTIFIED = 3
+    XENO_DKV_GATE_REM_CERTIFIED = 3,
+    XENO_DKV_GATE_REM_COV1      = 4
 } XenoDkvGateMode;
 
 /* ============================================================================
@@ -121,6 +126,9 @@ typedef struct {
     double  *r_pair_max;    /* [d/2] SO(2)-invariant max pair norm */
     double  *k0_min;        /* [d] outward-rounded pre-RoPE AABB min */
     double  *k0_max;        /* [d] outward-rounded pre-RoPE AABB max */
+    double  *sum_kv;        /* [d] optional exact-IE sum(k0_i * v_i) (mode 4) */
+    double  *v_min;         /* [d] optional bucket value min (mode 4, IE-safe) */
+    double  *v_max;         /* [d] optional bucket value max (mode 4, IE-safe) */
 } XenoDkvBucket;
 
 typedef struct {
@@ -242,6 +250,10 @@ static inline double xeno_dkv_outward_up(double x) {
 static inline double xeno_dkv_outward_down(double x) {
     if (!isfinite(x)) return x;
     return x - fabs(x) * 1e-12 - 1e-12;
+}
+
+static inline double xeno_dkv_sinc_f64(double x) {
+    return (fabs(x) > 1e-12) ? (sin(x) / x) : 1.0;
 }
 
 /* Exact interleaved 2D RoPE rotation R(pos) in SO(d). In-place safe. */
@@ -536,6 +548,9 @@ static inline void xeno_dkv_bucket_free(XenoDkvBucket *b) {
     free(b->r_pair_max);
     free(b->k0_min);
     free(b->k0_max);
+    free(b->sum_kv);
+    free(b->v_min);
+    free(b->v_max);
     memset(b, 0, sizeof(*b));
 }
 
@@ -579,7 +594,7 @@ static inline int xeno_dkv_init(XenoDkvCache *cache, const XenoDkvConfig *cfg_in
     }
     if (cfg.d > 16384u) return XENO_DKV_ERR_ARG;
     if (cfg.gate_mode < XENO_DKV_GATE_OFF ||
-        cfg.gate_mode > XENO_DKV_GATE_REM_CERTIFIED) {
+        cfg.gate_mode > XENO_DKV_GATE_REM_COV1) {
         return XENO_DKV_ERR_ARG;
     }
     if (cfg.quant_bits_kv == 0u) cfg.quant_bits_kv = 3u;
@@ -682,7 +697,13 @@ static inline int xeno_dkv_push_forest_token(XenoDkvCache *cache, uint32_t j) {
     b.r_pair_max = (double *)malloc((size_t)np * sizeof(double));
     b.k0_min = (double *)malloc((size_t)d * sizeof(double));
     b.k0_max = (double *)malloc((size_t)d * sizeof(double));
-    if (!b.sum_k || !b.sum_v || !b.sum_k2 || !b.r_pair_max || !b.k0_min || !b.k0_max) {
+    if (cache->cfg.gate_mode == XENO_DKV_GATE_REM_COV1) {
+        b.sum_kv = (double *)malloc((size_t)d * sizeof(double));
+        b.v_min  = (double *)malloc((size_t)d * sizeof(double));
+        b.v_max  = (double *)malloc((size_t)d * sizeof(double));
+    }
+    if (!b.sum_k || !b.sum_v || !b.sum_k2 || !b.r_pair_max || !b.k0_min || !b.k0_max ||
+        (cache->cfg.gate_mode == XENO_DKV_GATE_REM_COV1 && (!b.sum_kv || !b.v_min || !b.v_max))) {
         xeno_dkv_bucket_free(&b);
         return XENO_DKV_ERR_OOM;
     }
@@ -692,6 +713,11 @@ static inline int xeno_dkv_push_forest_token(XenoDkvCache *cache, uint32_t j) {
         b.sum_k2[i] = k0[i] * k0[i];
         b.k0_min[i] = xeno_dkv_outward_down(k0[i]);
         b.k0_max[i] = xeno_dkv_outward_up(k0[i]);
+        if (b.sum_kv) {
+            b.sum_kv[i] = k0[i] * v[i];
+            b.v_min[i]  = v[i];
+            b.v_max[i]  = v[i];
+        }
     }
     for (uint32_t m = 0u; m < np; ++m) {
         const uint32_t i = 2u * m;
@@ -715,6 +741,11 @@ static inline int xeno_dkv_push_forest_token(XenoDkvCache *cache, uint32_t j) {
             left->sum_k2[i] += right->sum_k2[i];
             if (right->k0_min[i] < left->k0_min[i]) left->k0_min[i] = right->k0_min[i];
             if (right->k0_max[i] > left->k0_max[i]) left->k0_max[i] = right->k0_max[i];
+            if (left->sum_kv && right->sum_kv) {
+                left->sum_kv[i] += right->sum_kv[i];
+                if (right->v_min[i] < left->v_min[i]) left->v_min[i] = right->v_min[i];
+                if (right->v_max[i] > left->v_max[i]) left->v_max[i] = right->v_max[i];
+            }
         }
         for (uint32_t m = 0u; m < np; ++m) {
             if (right->r_pair_max[m] > left->r_pair_max[m]) {
@@ -1057,11 +1088,15 @@ static inline int xeno_dkv_query(
     }
 
     /* Inclusion-exclusion residual forest M_t (-) U_t */
+    const int use_cov1 = (cache->cfg.gate_mode == XENO_DKV_GATE_REM_COV1);
     uint32_t n_res = 0u;
     uint64_t mass_res = 0u;
     double *res_kbar = NULL;
     double *res_vbar = NULL;
     double *res_varpos = NULL;
+    double *res_covdiag = NULL;
+    double *res_vmin = NULL;
+    double *res_vmax = NULL;
     double *res_pbar = NULL;
     double *res_minvar = NULL;
     uint64_t *res_m = NULL;
@@ -1075,6 +1110,11 @@ static inline int xeno_dkv_query(
         res_kbar   = (double *)malloc((size_t)nf * (size_t)d * sizeof(double));
         res_vbar   = (double *)malloc((size_t)nf * (size_t)d * sizeof(double));
         res_varpos = (double *)malloc((size_t)nf * (size_t)d * sizeof(double));
+        if (use_cov1) {
+            res_covdiag = (double *)malloc((size_t)nf * (size_t)d * sizeof(double));
+            res_vmin    = (double *)malloc((size_t)nf * (size_t)d * sizeof(double));
+            res_vmax    = (double *)malloc((size_t)nf * (size_t)d * sizeof(double));
+        }
         res_pbar   = (double *)malloc((size_t)nf * sizeof(double));
         res_minvar = (double *)malloc((size_t)nf * sizeof(double));
         res_m      = (uint64_t *)malloc((size_t)nf * sizeof(uint64_t));
@@ -1085,12 +1125,16 @@ static inline int xeno_dkv_query(
         double *sk  = (double *)malloc((size_t)d * sizeof(double));
         double *sv  = (double *)malloc((size_t)d * sizeof(double));
         double *sk2 = (double *)malloc((size_t)d * sizeof(double));
+        double *skv = use_cov1 ? (double *)malloc((size_t)d * sizeof(double)) : NULL;
         if (!res_kbar || !res_vbar || !res_varpos || !res_pbar || !res_minvar ||
             !res_m || !res_lvl || !res_start || !res_end || !res_fidx ||
-            !sk || !sv || !sk2) {
-            free(res_kbar); free(res_vbar); free(res_varpos); free(res_pbar);
-            free(res_minvar); free(res_m); free(res_lvl); free(res_start);
-            free(res_end); free(res_fidx); free(sk); free(sv); free(sk2);
+            !sk || !sv || !sk2 ||
+            (use_cov1 && (!res_covdiag || !res_vmin || !res_vmax || !skv))) {
+            free(res_kbar); free(res_vbar); free(res_varpos);
+            free(res_covdiag); free(res_vmin); free(res_vmax);
+            free(res_pbar); free(res_minvar); free(res_m); free(res_lvl);
+            free(res_start); free(res_end); free(res_fidx);
+            free(sk); free(sv); free(sk2); free(skv);
             free(k_tilde_all); free(v_hat_all);
             free(sel_idx); free(q0_all); free(tmp_d);
             return XENO_DKV_ERR_OOM;
@@ -1098,11 +1142,22 @@ static inline int xeno_dkv_query(
 
         for (uint32_t fi = 0u; fi < nf; ++fi) {
             const XenoDkvBucket *b = &cache->forest[fi];
+            if (use_cov1 && (!b->sum_kv || !b->v_min || !b->v_max)) {
+                free(res_kbar); free(res_vbar); free(res_varpos);
+                free(res_covdiag); free(res_vmin); free(res_vmax);
+                free(res_pbar); free(res_minvar); free(res_m); free(res_lvl);
+                free(res_start); free(res_end); free(res_fidx);
+                free(sk); free(sv); free(sk2); free(skv);
+                free(k_tilde_all); free(v_hat_all);
+                free(sel_idx); free(q0_all); free(tmp_d);
+                return XENO_DKV_ERR_STATE;
+            }
             uint64_t m_res = b->m;
             double sum_p = b->sum_p;
             memcpy(sk,  b->sum_k,  (size_t)d * sizeof(double));
             memcpy(sv,  b->sum_v,  (size_t)d * sizeof(double));
             memcpy(sk2, b->sum_k2, (size_t)d * sizeof(double));
+            if (use_cov1) memcpy(skv, b->sum_kv, (size_t)d * sizeof(double));
 
             for (uint32_t r = 0u; r < n_sel; ++r) {
                 const XenoDkvBlock *blk = &cache->blocks[sel_idx[r]];
@@ -1119,9 +1174,11 @@ static inline int xeno_dkv_query(
                         const float *vq = cache->v_q  + (size_t)j * (size_t)d;
                         for (uint32_t i = 0u; i < d; ++i) {
                             const double kd = (double)kq[i];
+                            const double vd = (double)vq[i];
                             sk[i]  -= kd;
-                            sv[i]  -= (double)vq[i];
+                            sv[i]  -= vd;
                             sk2[i] -= kd * kd;
+                            if (use_cov1) skv[i] -= kd * vd;
                         }
                     } else {
                         const double *k0 = cache->k0_exact + (size_t)j * (size_t)d;
@@ -1130,6 +1187,7 @@ static inline int xeno_dkv_query(
                             sk[i]  -= k0[i];
                             sv[i]  -= v[i];
                             sk2[i] -= k0[i] * k0[i];
+                            if (use_cov1) skv[i] -= k0[i] * v[i];
                         }
                     }
                 }
@@ -1140,6 +1198,7 @@ static inline int xeno_dkv_query(
                 double *kb = res_kbar   + (size_t)n_res * d;
                 double *vb = res_vbar   + (size_t)n_res * d;
                 double *vp = res_varpos + (size_t)n_res * d;
+                double *cd = use_cov1 ? (res_covdiag + (size_t)n_res * d) : NULL;
                 double bmin = DBL_MAX;
                 for (uint32_t i = 0u; i < d; ++i) {
                     kb[i] = sk[i] * inv_m;
@@ -1147,6 +1206,11 @@ static inline int xeno_dkv_query(
                     const double rv = sk2[i] * inv_m - kb[i] * kb[i];
                     if (rv < bmin) bmin = rv;
                     vp[i] = (rv > 0.0) ? rv : 0.0;
+                    if (cd) cd[i] = skv[i] * inv_m - kb[i] * vb[i];
+                }
+                if (use_cov1) {
+                    memcpy(res_vmin + (size_t)n_res * d, b->v_min, (size_t)d * sizeof(double));
+                    memcpy(res_vmax + (size_t)n_res * d, b->v_max, (size_t)d * sizeof(double));
                 }
                 res_pbar[n_res]   = sum_p * inv_m;
                 res_minvar[n_res] = bmin;
@@ -1162,6 +1226,7 @@ static inline int xeno_dkv_query(
         free(sk);
         free(sv);
         free(sk2);
+        free(skv);
     }
 
     /* Per-head log-sum-exp stabilized attention */
@@ -1171,9 +1236,10 @@ static inline int xeno_dkv_query(
     double *q_rot  = (double *)malloc((size_t)d * sizeof(double));
     if (!logits || !acc || !q_rot) {
         free(logits); free(acc); free(q_rot);
-        free(res_kbar); free(res_vbar); free(res_varpos); free(res_pbar);
-        free(res_minvar); free(res_m); free(res_lvl); free(res_start);
-        free(res_end); free(res_fidx);
+        free(res_kbar); free(res_vbar); free(res_varpos);
+        free(res_covdiag); free(res_vmin); free(res_vmax);
+        free(res_pbar); free(res_minvar); free(res_m); free(res_lvl);
+        free(res_start); free(res_end); free(res_fidx);
         free(k_tilde_all); free(v_hat_all);
         free(sel_idx); free(q0_all); free(tmp_d);
         return XENO_DKV_ERR_OOM;
@@ -1203,40 +1269,66 @@ static inline int xeno_dkv_query(
             if (res_minvar[ri] < min_raw_var_global) min_raw_var_global = res_minvar[ri];
 
             xeno_dkv_apply_rope_f64(q0, (double)t - pbar, cache->theta, np, q_rot);
-            const double mean_logit = xeno_dkv_dot_f64(q_rot, kb, d) * inv_sqrt_d;
             const double ub_b = xeno_dkv_bucket_ub(cache, &cache->forest[res_fidx[ri]], q0, t);
             if (ub_b > max_bucket_ub) max_bucket_ub = ub_b;
 
-            double delta_cand = 0.0;
-            for (uint32_t i = 0u; i < d; ++i) {
-                delta_cand += q_rot[i] * q_rot[i] * vp[i];
-            }
-            delta_cand *= (0.5 / (double)d);
-
+            double mean_logit = 0.0;
+            double delta_b = 0.0;
+            double base_logit = 0.0;
             int gate = 0;
-            if (cache->cfg.gate_mode == XENO_DKV_GATE_ALWAYS) {
-                gate = 1;
-            } else if (cache->cfg.gate_mode == XENO_DKV_GATE_CERTIFIED) {
-                if (isfinite(delta_cand) && isfinite(mean_logit) &&
-                    (mean_logit + delta_cand <= ub_b)) {
-                    gate = 1;
+
+            if (use_cov1) {
+                const double span = (double)(res_end[ri] - 1u - res_start[ri]);
+                const double half_span = 0.5 * span;
+                for (uint32_t m = 0u; m < np; ++m) {
+                    const double sf = xeno_dkv_sinc_f64(half_span * fabs(cache->theta[m]));
+                    const uint32_t idx = 2u * m;
+                    tmp_d[idx]      = sf * q_rot[idx];
+                    tmp_d[idx + 1u] = sf * q_rot[idx + 1u];
                 }
-            } else if (cache->cfg.gate_mode == XENO_DKV_GATE_REM_CERTIFIED) {
-                const double rem_cap = (res_m[ri] > 1u) ? log((double)res_m[ri]) : 0.0;
-                if (isfinite(delta_cand) && isfinite(mean_logit) &&
-                    (delta_cand <= rem_cap) && (mean_logit + delta_cand <= ub_b)) {
+                const double mean_logit_raw = xeno_dkv_dot_f64(q_rot, kb, d) * inv_sqrt_d;
+                mean_logit = xeno_dkv_dot_f64(tmp_d, kb, d) * inv_sqrt_d;
+                if (isfinite(mean_logit) && mean_logit <= ub_b) {
                     gate = 1;
+                    base_logit = mean_logit;
+                } else if (isfinite(mean_logit_raw) && mean_logit_raw <= ub_b) {
+                    base_logit = mean_logit_raw;
+                } else {
+                    base_logit = ub_b;
                 }
+            } else {
+                mean_logit = xeno_dkv_dot_f64(q_rot, kb, d) * inv_sqrt_d;
+                double delta_cand = 0.0;
+                for (uint32_t i = 0u; i < d; ++i) {
+                    delta_cand += q_rot[i] * q_rot[i] * vp[i];
+                }
+                delta_cand *= (0.5 / (double)d);
+
+                if (cache->cfg.gate_mode == XENO_DKV_GATE_ALWAYS) {
+                    gate = 1;
+                } else if (cache->cfg.gate_mode == XENO_DKV_GATE_CERTIFIED) {
+                    if (isfinite(delta_cand) && isfinite(mean_logit) &&
+                        (mean_logit + delta_cand <= ub_b)) {
+                        gate = 1;
+                    }
+                } else if (cache->cfg.gate_mode == XENO_DKV_GATE_REM_CERTIFIED) {
+                    const double rem_cap = (res_m[ri] > 1u) ? log((double)res_m[ri]) : 0.0;
+                    if (isfinite(delta_cand) && isfinite(mean_logit) &&
+                        (delta_cand <= rem_cap) && (mean_logit + delta_cand <= ub_b)) {
+                        gate = 1;
+                    }
+                }
+                delta_b = gate ? delta_cand : 0.0;
+                base_logit = mean_logit + delta_b;
             }
-            const double delta_b = gate ? delta_cand : 0.0;
-            const double base_logit = mean_logit + delta_b;
             const double lg = log((double)res_m[ri]) + base_logit;
             logits[n_disc + ri] = lg;
             if (lg > m_max) m_max = lg;
 
             if (gate) gates_active++;
             else if (cache->cfg.gate_mode == XENO_DKV_GATE_CERTIFIED ||
-                     cache->cfg.gate_mode == XENO_DKV_GATE_REM_CERTIFIED) gates_blocked++;
+                     cache->cfg.gate_mode == XENO_DKV_GATE_REM_CERTIFIED ||
+                     use_cov1) gates_blocked++;
             if (delta_b > max_delta_b) max_delta_b = delta_b;
 
             if (stats && h == 0u && stats->residuals_buf && ri < stats->residuals_cap) {
@@ -1266,7 +1358,24 @@ static inline int xeno_dkv_query(
             const double w = exp(logits[n_disc + ri] - m_max);
             z += w;
             const double *v = res_vbar + (size_t)ri * d;
-            for (uint32_t i = 0u; i < d; ++i) acc[i] += w * v[i];
+            if (use_cov1) {
+                const double *cd   = res_covdiag + (size_t)ri * d;
+                const double *vmin = res_vmin + (size_t)ri * d;
+                const double *vmax = res_vmax + (size_t)ri * d;
+                xeno_dkv_apply_rope_f64(q0, (double)t - res_pbar[ri], cache->theta, np, q_rot);
+                for (uint32_t i = 0u; i < d; ++i) {
+                    double ve = v[i] + inv_sqrt_d * q_rot[i] * cd[i];
+                    if (!isfinite(ve)) {
+                        ve = v[i];
+                    } else {
+                        if (ve < vmin[i]) ve = vmin[i];
+                        if (ve > vmax[i]) ve = vmax[i];
+                    }
+                    acc[i] += w * ve;
+                }
+            } else {
+                for (uint32_t i = 0u; i < d; ++i) acc[i] += w * v[i];
+            }
         }
         const double inv_z = (z > 0.0) ? (1.0 / z) : 0.0;
         float *yh = out_y + (size_t)h * (size_t)d;
@@ -1294,9 +1403,10 @@ static inline int xeno_dkv_query(
     }
 
     free(logits); free(acc); free(q_rot);
-    free(res_kbar); free(res_vbar); free(res_varpos); free(res_pbar);
-    free(res_minvar); free(res_m); free(res_lvl); free(res_start);
-    free(res_end); free(res_fidx);
+    free(res_kbar); free(res_vbar); free(res_varpos);
+    free(res_covdiag); free(res_vmin); free(res_vmax);
+    free(res_pbar); free(res_minvar); free(res_m); free(res_lvl);
+    free(res_start); free(res_end); free(res_fidx);
     free(k_tilde_all); free(v_hat_all);
     free(sel_idx); free(q0_all); free(tmp_d);
     return XENO_DKV_OK;

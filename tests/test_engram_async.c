@@ -101,6 +101,7 @@ int main(void) {
     uint64_t out_raw = 0u, out_xnf8 = 0u;
     uint64_t bid = 0u, bid_urg = 0u, bid_pref = 0u, bid_bad = 0u;
     int first_err = 0;
+    int compiled_backend = xeno_engram_async_backend_kind();
     XenoEngramAsyncStats stats;
     uint8_t hdr[XNF8_HEADER_BYTES];
     uint32_t g;
@@ -155,6 +156,19 @@ int main(void) {
         CHECK(memcmp(ref_buf + (size_t)g * group_bytes, raw_data + (size_t)g * group_bytes, group_bytes) == 0,
               "ref matches raw");
     }
+
+    /* Backend query checks. */
+#if defined(_WIN32)
+    CHECK(compiled_backend == XENO_EA_BACKEND_SYNC_WIN32, "win32 backend kind");
+    CHECK(strcmp(xeno_engram_async_backend_name(compiled_backend), "sync_win32") == 0, "win32 backend name");
+#elif XENO_EA_IO_URING_ACTIVE
+    CHECK(compiled_backend == XENO_EA_BACKEND_LINUX_IO_URING, "io_uring backend kind");
+    CHECK(strcmp(xeno_engram_async_backend_name(compiled_backend), "linux_io_uring") == 0, "io_uring backend name");
+#else
+    CHECK(compiled_backend == XENO_EA_BACKEND_POSIX_PTHREAD, "posix backend kind");
+    CHECK(strcmp(xeno_engram_async_backend_name(compiled_backend), "posix_pthread") == 0, "posix backend name");
+#endif
+    CHECK(strcmp(xeno_engram_async_backend_name(99), "unknown") == 0, "unknown backend name");
 
     /* Hostile input checks before init. */
     CHECK(xeno_engram_async_init(NULL, 2u, 16u) == XENO_EA_ERR_ARG, "init NULL");
@@ -281,13 +295,23 @@ int main(void) {
     CHECK(stats.reads_completed == (uint64_t)(NUM_GROUPS + PREF_LIMIT + 8u), "reads_completed exact");
     CHECK(stats.reads_failed == 1u, "reads_failed == 1");
     CHECK(stats.max_in_flight >= 1u && stats.max_in_flight <= 2u, "max_in_flight bounded by lanes");
+#if defined(_WIN32)
+    CHECK(stats.backend_kind == (uint32_t)XENO_EA_BACKEND_SYNC_WIN32, "stats win32 backend_kind");
+#elif XENO_EA_IO_URING_ACTIVE
+    CHECK(stats.backend_kind == (uint32_t)XENO_EA_BACKEND_LINUX_IO_URING ||
+          stats.backend_kind == (uint32_t)XENO_EA_BACKEND_POSIX_PTHREAD, "stats linux backend_kind");
+#else
+    CHECK(stats.backend_kind == (uint32_t)XENO_EA_BACKEND_POSIX_PTHREAD, "stats posix backend_kind");
+#endif
 
     /* 4. Idempotent double-destroy. */
     xeno_engram_async_destroy(pool);
     xeno_engram_async_destroy(pool);
 
-    printf("PASS test_engram_async: checks=%d io_uring_hdr=%d lanes=2 urgent_batches=%llu pref_batches=%llu completed=%llu failed=%llu preemptions=%llu max_in_flight=%llu\n",
+    printf("PASS test_engram_async: checks=%d backend=%s(%u) io_uring_hdr=%d lanes=2 urgent_batches=%llu pref_batches=%llu completed=%llu failed=%llu preemptions=%llu max_in_flight=%llu\n",
            g_checks,
+           xeno_engram_async_backend_name((int)stats.backend_kind),
+           (unsigned)stats.backend_kind,
            XENO_EA_IO_URING_AVAILABLE,
            (unsigned long long)stats.urgent_batches,
            (unsigned long long)stats.pref_batches,
