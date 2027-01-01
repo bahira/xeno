@@ -155,8 +155,9 @@ def test_active_vocab_shortlist_and_parity():
 
 
 def test_zero_pytorch_import():
+    pkg_root = str(Path(__file__).resolve().parent.parent / "xeno_py")
     code = (
-        "import sys; sys.modules['torch'] = None; "
+        f"import sys; sys.path.insert(0, {pkg_root!r}); sys.modules['torch'] = None; "
         "import xeno_py; import xeno_py.cpu_runtime; "
         "assert 'torch' not in sys.modules or sys.modules['torch'] is None; "
         "print(hasattr(xeno_py, 'ActiveVocabShortlist'))"
