@@ -183,6 +183,24 @@ _LAZY_ENGRAM_ASYNC_EXPORTS = (
     "EngramPriorityScheduler",
     "load_xeno_fp8_lib",
 )
+_LAZY_CPU_RUNTIME_EXPORTS = (
+    "CpuTopology",
+    "ThreadProbeSample",
+    "AutoTuneResult",
+    "ActiveVocabShortlist",
+    "parse_cgroup_v2_max",
+    "parse_cgroup_v1_quota",
+    "parse_proc_cgroup_v2_path",
+    "parse_proc_cgroup_v1_cpu_path",
+    "parse_cpulist",
+    "parse_cpuinfo_physical",
+    "parse_memavailable_bytes",
+    "detect_cpu_topology",
+    "select_best_thread_sample",
+    "autotune_cpu",
+    "inward_page_range",
+    "is_ascii_shortlist_token",
+)
 
 
 def __getattr__(name: str):
@@ -214,6 +232,16 @@ def __getattr__(name: str):
         mod = importlib.import_module(".engram_async", __name__)
         globals()["engram_async"] = mod
         for sym in _LAZY_ENGRAM_ASYNC_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    if name == "cpu_runtime":
+        mod = importlib.import_module(".cpu_runtime", __name__)
+        globals()["cpu_runtime"] = mod
+        return mod
+    if name in _LAZY_CPU_RUNTIME_EXPORTS:
+        mod = importlib.import_module(".cpu_runtime", __name__)
+        globals()["cpu_runtime"] = mod
+        for sym in _LAZY_CPU_RUNTIME_EXPORTS:
             globals()[sym] = getattr(mod, sym)
         return globals()[name]
     if name == "xeno_inf":
@@ -337,6 +365,8 @@ __all__ = [
     *_LAZY_DFLASH_EXPORTS,
     "engram_async",
     *_LAZY_ENGRAM_ASYNC_EXPORTS,
+    "cpu_runtime",
+    *_LAZY_CPU_RUNTIME_EXPORTS,
     "XenoInfLinear",
     "replace_linear_with_xeno",
     "load_spear_lib",
