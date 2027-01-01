@@ -802,6 +802,103 @@ static void test_adaptive_spec_budget(void) {
            t.k_current, t.p_ema, t.t_per_tok_us, k_sum, k_trace_hash);
 }
 
+static void test_survival_stop_q_age_and_regime_temp(void) {
+    /* 1. Default model: zero weights/bias, blend=0 -> equals clamped q_base. */
+    XenoSurvivalStopModel def;
+    xeno_df_stop_model_init_default(&def);
+    XENO_DF_CHECK(def.blend == 0.0);
+    XENO_DF_CHECK(isfinite(def.q_prior) && isfinite(def.q_decay_tau));
+    XENO_DF_CHECK(isfinite(def.temp_floor) && isfinite(def.top_k_scale));
+    for (uint32_t p = 0u; p < XENO_DF_STOP_MAX_POS; ++p) {
+        XENO_DF_CHECK(def.bias[p] == 0.0);
+        for (uint32_t f = 0u; f < XENO_DF_STOP_N_FEAT; ++f) {
+            XENO_DF_CHECK(def.weights[p][f] == 0.0);
+        }
+    }
+    const double conf_def[5] = {0.95, 0.85, 0.70, 0.55, 0.30};
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(&def, 0u, conf_def, NULL, 5u, 0.6, 0.73, 0.8, 40u, 0.95) - 0.73) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(&def, 4u, conf_def, NULL, 5u, 0.6, -0.2, 0.8, 40u, 0.95) - 0.0) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(&def, 2u, conf_def, NULL, 5u, 0.6, 1.5, 0.8, 40u, 0.95) - 1.0) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(&def, 2u, conf_def, NULL, 5u, 0.6, NAN, 0.8, 40u, 0.95) - 0.5) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(NULL, 0u, conf_def, NULL, 5u, 0.6, 0.42, 0.8, 40u, 0.95) - 0.42) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(&def, 0u, NULL, NULL, 5u, 0.6, 0.61, 0.8, 40u, 0.95) - 0.61) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_survival_predict(&def, 9u, conf_def, NULL, 5u, 0.6, 0.37, 0.8, 40u, 0.95) - 0.37) < 1e-15);
+
+    /* 2. q_age_relax monotonic relaxation toward q_prior and guards. */
+    double r0 = xeno_df_q_age_relax(0.90, 0.55, 0u, 16.0);
+    double r8 = xeno_df_q_age_relax(0.90, 0.55, 8u, 16.0);
+    double r100 = xeno_df_q_age_relax(0.90, 0.55, 100u, 16.0);
+    XENO_DF_CHECK(fabs(r0 - 0.90) < 1e-15);
+    XENO_DF_CHECK(r8 < r0 && r8 > 0.55);
+    XENO_DF_CHECK(fabs(r100 - 0.55) < 0.001);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(0.80, 0.55, 10u, 0.0) - 0.80) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(0.80, 0.55, 10u, -5.0) - 0.80) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(0.80, 0.55, 10u, INFINITY) - 0.80) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(NAN, 0.55, 4u, 16.0) - 0.55) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(NAN, NAN, 4u, 16.0) - 0.50) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(1.8, -0.3, 0u, 16.0) - 1.0) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_q_age_relax(1.8, -0.3, 1000u, 16.0) - 0.0) < 1e-15);
+
+    /* 3. regime_draft_temp greedy preservation, floor, and top_k scaling. */
+    XENO_DF_CHECK(xeno_df_regime_draft_temp(0.0, 40u, 0.70, 0.85) == 0.0);
+    XENO_DF_CHECK(xeno_df_regime_draft_temp(-0.5, 40u, 0.70, 0.85) == 0.0);
+    XENO_DF_CHECK(xeno_df_regime_draft_temp(NAN, 40u, 0.70, 0.85) == 0.0);
+    XENO_DF_CHECK(xeno_df_regime_draft_temp(INFINITY, 40u, 0.70, 0.85) == 0.0);
+    XENO_DF_CHECK(fabs(xeno_df_regime_draft_temp(0.5, 0u, 0.70, 1.5) - 0.70) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_regime_draft_temp(1.0, 0u, 0.70, 1.5) - 1.0) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_regime_draft_temp(1.0, 40u, 0.70, 1.25) - 1.25) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_regime_draft_temp(0.5, 40u, 0.70, 1.1) - 0.70) < 1e-15);
+    XENO_DF_CHECK(fabs(xeno_df_regime_draft_temp(0.4, 40u, -1.0, -2.0) - 0.4) < 1e-15);
+
+    /* 4. Calibrated survival_predict + bucket saturation + extreme clamping. */
+    XenoSurvivalStopModel m;
+    xeno_df_stop_model_init_default(&m);
+    m.blend = 0.75;
+    for (uint32_t p = 0u; p < XENO_DF_STOP_MAX_POS; ++p) {
+        m.bias[p] = 0.1 * (double)p - 0.15;
+        m.weights[p][0] = 0.85;   /* logit(conf_j) */
+        m.weights[p][2] = 0.40;   /* margin_j */
+        m.weights[p][3] = 0.25;   /* logit(prev_conf) */
+        m.weights[p][6] = 0.30;   /* logit(q_ema) */
+        m.weights[p][8] = -0.20;  /* temp_clamped */
+        m.weights[p][11] = -0.35; /* pos frac */
+    }
+    const double conf_hi[7] = {0.98, 0.96, 0.94, 0.90, 0.20, 0.15, 0.10};
+    const double margins_hi[7] = {2.5, 2.0, 1.5, 1.2, -0.5, NAN, 0.0};
+    double p0 = xeno_df_survival_predict(&m, 0u, conf_hi, margins_hi, 7u, 0.85, 0.70, 0.6, 20u, 0.9);
+    double p4 = xeno_df_survival_predict(&m, 4u, conf_hi, margins_hi, 7u, 0.85, 0.70, 0.6, 20u, 0.9);
+    XENO_DF_CHECK(p0 > p4 && p0 > 0.70 && p4 < 0.70);
+
+    /* Extreme logit clamp [-20, 20] with blend=1.0. */
+    XenoSurvivalStopModel ext;
+    xeno_df_stop_model_init_default(&ext);
+    ext.blend = 1.0;
+    ext.bias[0] = 100.0;
+    double p_max = xeno_df_survival_predict(&ext, 0u, conf_hi, NULL, 7u, 0.5, 0.5, 0.0, 0u, 1.0);
+    ext.bias[0] = -100.0;
+    double p_min = xeno_df_survival_predict(&ext, 0u, conf_hi, NULL, 7u, 0.5, 0.5, 0.0, 0u, 1.0);
+    XENO_DF_CHECK(fabs(p_max - (1.0 / (1.0 + exp(-20.0)))) < 1e-15);
+    XENO_DF_CHECK(fabs(p_min - (1.0 / (1.0 + exp(20.0)))) < 1e-15);
+
+    /* 5. survival_choose_depth picks high depth on high conf, shallow when cliff hits. */
+    double e_tok_hi = 0.0;
+    uint32_t k_hi = xeno_df_survival_choose_depth(
+        &m, conf_hi, margins_hi, 7u, 0.85, 0.70, 0.6, 20u, 0.9, 100.0, 12.0, &e_tok_hi);
+    XENO_DF_CHECK(k_hi >= 2u && k_hi <= 5u && e_tok_hi > 2.5);
+
+    double e_tok_lo = 0.0;
+    uint32_t k_lo = xeno_df_survival_choose_depth(
+        &def, conf_hi, NULL, 5u, 0.05, 0.05, 0.6, 20u, 0.9, 100.0, 40.0, &e_tok_lo);
+    XENO_DF_CHECK(k_lo == 0u && fabs(e_tok_lo - 1.0) < 1e-15);
+
+    uint32_t k_null = xeno_df_survival_choose_depth(
+        NULL, NULL, NULL, 0u, 0.5, 0.5, 0.0, 0u, 1.0, 100.0, 10.0, NULL);
+    XENO_DF_CHECK(k_null == 0u);
+
+    printf("[12] survival_stop+q_age+regime_temp: PASS (p0=%.6f p4=%.6f k_hi=%u e_tok=%.4f k_lo=%u)\n",
+           p0, p4, k_hi, e_tok_hi, k_lo);
+}
+
 int main(void) {
     printf("=== xeno_dflash_tree (%s) ===\n", XENO_DF_USE_AVX2 ? "AVX2" : "SCALAR");
     test_optimal_tree_k();
@@ -815,6 +912,7 @@ int main(void) {
     test_fast_i2f_magic();
     test_gemm_tree_x4();
     test_adaptive_spec_budget();
+    test_survival_stop_q_age_and_regime_temp();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

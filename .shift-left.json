@@ -12,5 +12,9 @@
   ],
   "skip_python_paths": [
     "data/corpus/*.py"
-  ]
+  ],
+  "arch_dag": {
+    "header_cycle_dirs": ["core"],
+    "forbid_getenv_paths": ["core/xeno_cpu_runtime.h"]
+  }
 }

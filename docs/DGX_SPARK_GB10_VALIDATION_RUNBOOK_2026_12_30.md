@@ -108,15 +108,37 @@ Actions :
 Le noyau compagnon [`core/cuda/xeno_dsv41_csa2_q2h8_cuda.cu`](../core/cuda/xeno_dsv41_csa2_q2h8_cuda.cu) (`256 B/tok` : `112 B` codes H8 + `16 B` échelles/pad + `128 B` BF16 RoPE ; **`−56.16%`** vs `584 B/tok` FP8, **`−30.43%`** vs `368 B/tok` Q4-SPEAR) et son driver autonome [`core/cuda/bench_dsv41_csa2_q2h8_cuda.cu`](../core/cuda/bench_dsv41_csa2_q2h8_cuda.cu) restent honnêtement marqués `csa2_q2h8_cuda_sm75: unverified_no_gpu` et `csa2_q2h8_cuda_sm121: unverified_no_gpu` tant qu'aucun receipt GPU réel n'a été généré.
 
 ```bash
-make -C core/cuda ARCH=sm_121 libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q2h8_cuda
-./core/cuda/bench_dsv41_csa2_q2h8_cuda | tee docs/data/gb10_csa2_q2h8_receipt_2026_12_30.json
+bash recipes/dgx-spark/run_p4_csa2_q2h8.sh
+# Détail des étapes exécutées par le runner (ARCH=sm_121 GB10 ou ARCH=sm_75 T4) :
+make -C core/cuda ARCH=sm_121 ptxas-csa2-q2h8
+python3 recipes/fitq2-dgx-spark/eval_csa2_q2h8_receipt.py \
+  docs/data/gb10_csa2_q2h8_receipt_2026_12_30.json \
+  --ref-kv /tmp/csa2_kv_ref.json \
+  --ptxas-log /tmp/p4_ptxas.log
 ```
 
 **Critères GO / NO-GO stricts (comparaison directe avec `./core/cuda/bench_dsv41_csa2_kv_cuda`) :**
 - Invariants obligatoires : `zero_copy = 0`, `parity_pass = true`, `parity_with_mu_attn_cos >= 0.99`, `parity_with_mu_attn_cos > parity_no_mu_attn_cos`, `0` `cudaMalloc` / `cudaDeviceSynchronize` interne dans la `.so`.
 - Comparer les 4 configurations standard (`Hq=32/T=4096`, `Hq=128/T=4096`, `Hq=128/T=16384`, `Hq=128/T=16384 sparse n_active=2048`) contre `FP8 584 B/tok` et `Q4-SPEAR 368 B/tok`.
-- Relever aussi l'objet JSON intégré **`lut_vs_analytical_duel`** (`16384 × 56 = 917 504` blocs 8D) opposant le décodage **`H8 LUT 2 KiB __shared__`** (`h8_lut_2kib_us`) au décodage **`phase_e8` analytique *branchless* sans LUT** (`e8_branchless_analytical_us`).
+- Relever aussi l'objet JSON intégré **`lut_vs_analytical_duel`** (`16384 × 56 = 917 504` blocs 8D, layout **SoA coalescé** `codes[56][n_tokens]` / `scales[7][n_tokens]`, `duel_parity_pass` vérifié sur les 64 premiers tokens) : duel à 3 voies opposant **`Q2-H8 2 KiB LUT`** (`h8_lut_2kib_us`), la baseline iso-débit `2.25 bpe` **`Q2-LUT256-half2`** (`q2_lut256_half2_us`, `uint2[256]` 2 KiB SMEM en `__half2` + `__half22float2`), et **`E8-240` analytique *branchless*** (`e8_branchless_analytical_us`, échelle `g = 0..6` hissée hors boucle interne).
+- Durcissement P0–P3 appliqué (non vérifié GPU : `csa2_q2h8_cuda_sm75: unverified_no_gpu`, `csa2_q2h8_cuda_sm121: unverified_no_gpu`) : garde `#if !defined(__CUDA_ARCH__)` dans `core/xeno_e8_codec.h`, garde `l_tot > 0.0f` avant `+mu_c` dans `merge_inv_fwht_kernel`, grille `append` inversée `(n_new, B, 1u)` pour prefill `64K+/128K`, garde `rot_seed != 0ULL` déportée aux appelants (compatibilité exacte CPU pour `rot_seed` multiple de `64`), bornes `base_seq`/`max_seq` et `uint64_t` split-K sans overflow, déroulement de `qn`/`o_acc`/`project_d8` contre les spills `.local`, décodage `decode_pair` en un seul `__popc` + `find_pat` big-endian `uint64_t` `__byte_perm`, softmax parallèle (`tid < g_count`, `2` `__syncthreads()`/token), et contrôle des codes retour wrapper + `cudaGetLastError()` dans `bench_dsv41_csa2_q2h8_cuda.cu`.
 - **Règle d'honnêteté :** classer explicitement **`NO-GO`** dans le receipt toute configuration L2-warm où `Q2-H8 256 B/tok` est plus lent que `Q4-SPEAR 368 B/tok` ou `FP8 584 B/tok`.
+
+---
+
+## Lancement rapide tout-en-un (1 commande DGX Spark)
+
+Pour exécuter en une seule commande la porte santé hôte/cluster (`gb10_health.py` : `Δpswpout == 0`, `ΔXid == 0`, tolérance rotation de logs), les exports d'hygiène UMA `v1.5.2` (`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072`, et bornes NCCL conservatrices si `WORKER` est défini), le Chantier P4 (`ptxas` 0-spill + `nm -u` + duel 3 voies SoA + `eval_csa2_q2h8_receipt.py` avec `--health-before/--health-after`) et les tests C99 Grace ARM64 (`test_engram_async`, `test_kv_gauge`, `test_dyadic_kv`, `test_dflash_tree`) :
+
+```bash
+# Mono-nœud DGX Spark GB10 (sm_121, zero_copy=0 strict) :
+ARCH=sm_121 bash recipes/dgx-spark/run_all_gb10_validations.sh
+
+# Bi-nœud avec sonde SSH sur spark2 (active aussi NCCL_MAX_NCHANNELS=4, NCCL_BUFFSIZE=2097152, NCCL_PROTO=Simple) :
+ARCH=sm_121 WORKER=spark2 bash recipes/dgx-spark/run_all_gb10_validations.sh
+```
+
+> **Statut honnête maintenu :** `csa2_q2h8_cuda_sm75: unverified_no_gpu` et `csa2_q2h8_cuda_sm121: unverified_no_gpu` restent inchangés tant qu'aucun receipt GPU réel signé `SHA-256` n'est produit sur matériel NVIDIA (`nvcc`/`ptxas`, `io_uring`, et sonde SSH bi-nœud non vérifiés hors DGX Spark Linux).
 
 ---
 

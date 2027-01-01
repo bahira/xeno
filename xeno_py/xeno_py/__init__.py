@@ -46,10 +46,16 @@ from .fitq2 import (
     Fitq2FormatError,
     Fitq2Reader,
     Fitq2Writer,
+    HotColdVocabPlan,
     logical_weights_sha256_v2,
     quantize_a8_blocks,
     quantize_linear_fitq2,
     heal_s_row_fitq2,
+    compute_cauchy_schwarz_scales,
+    block_ldlq_hessian_quantize,
+    refit_svh_hessian,
+    split_hot_cold_vocab,
+    eval_hot_cold_vocab,
 )
 from .ratio_model import Bf16RatioEstimate, predict_bf16_ratio
 from .hkv_tier import (
@@ -95,9 +101,149 @@ from . import native
 # `import xeno_py.dyadic_kv` restent strictement sans torch, meme quand PyTorch
 # est installe dans l'environnement.
 _LAZY_TORCH_EXPORTS = ("XenoInfLinear", "replace_linear_with_xeno", "load_spear_lib")
+_LAZY_KV_GAUGE_EXPORTS = (
+    "FP4_G16_BLOCK_BYTES",
+    "FP4_G16_GROUP",
+    "Q3_BLOCK_BYTES",
+    "Q3_GROUP",
+    "XGC1_FLAG_CENTER_MU",
+    "XGC1_FLAG_HAS_BOS",
+    "XGC1_HDR_SIZE",
+    "XGC1_KNOWN_FLAGS",
+    "XGC1_MAGIC",
+    "XGC1_VERSION",
+    "XGV1_FLAG_K",
+    "XGV1_FLAG_V",
+    "XGV1_HDR_SIZE",
+    "XGV1_MAGIC",
+    "XGV1_MAX_DIM",
+    "XGV1_MAX_RECORDS",
+    "XGV1_REC_HDR_SIZE",
+    "XGV1_VERSION",
+    "CartridgeLayer",
+    "CartridgeMeta",
+    "ComposedCartridge",
+    "KvCodecId",
+    "Xgv1Record",
+    "Xgv1Table",
+    "block_rot_fwd",
+    "block_rot_inv",
+    "codec_bpe",
+    "compose_cartridges",
+    "crc32c",
+    "e2m1_dequant",
+    "e2m1_g16_pack",
+    "e2m1_g16_unpack",
+    "e2m1_quant",
+    "e4m3_scale_pack",
+    "e4m3_scale_unpack",
+    "f16_bits_to_f32",
+    "f32_to_f16_bits",
+    "identity_a_restore",
+    "pack_cartridge",
+    "q2_spear_quant_dequant",
+    "q3_gauss_pack",
+    "q3_gauss_unpack",
+    "q4_spear_quant_dequant",
+    "rope_apply",
+    "rope_unwind",
+    "shift_rope_prefix",
+    "shift_rope_prefix_rot",
+    "unpack_cartridge",
+    "xgv1_deserialize",
+    "xgv1_serialize",
+)
+_LAZY_DFLASH_EXPORTS = (
+    "STOP_MAX_POS",
+    "STOP_N_FEAT",
+    "JsonShadowSuffixDrafter",
+    "SurvivalStopModel",
+    "q_age_relax",
+    "regime_draft_temp",
+    "survival_choose_depth",
+    "survival_predict",
+)
+_LAZY_ENGRAM_ASYNC_EXPORTS = (
+    "XENO_EA_MAX_LANES",
+    "XENO_EA_MAX_QUEUE",
+    "XENO_EA_MAX_BATCH_SLOTS",
+    "XENO_EA_PRIO_PREFETCH",
+    "XENO_EA_PRIO_URGENT",
+    "XENO_EA_BACKEND_SYNC_WIN32",
+    "XENO_EA_BACKEND_POSIX_PTHREAD",
+    "XENO_EA_BACKEND_LINUX_IO_URING",
+    "EngramAsyncError",
+    "EngramQueueFullError",
+    "EngramPoolClosedError",
+    "EngramBatchTimeoutError",
+    "EngramBatchNotFoundError",
+    "EngramWorkItem",
+    "EngramAsyncStats",
+    "EngramBatchResult",
+    "EngramPriorityScheduler",
+    "load_xeno_fp8_lib",
+)
+_LAZY_CPU_RUNTIME_EXPORTS = (
+    "CpuTopology",
+    "ThreadProbeSample",
+    "AutoTuneResult",
+    "ActiveVocabShortlist",
+    "parse_cgroup_v2_max",
+    "parse_cgroup_v1_quota",
+    "parse_proc_cgroup_v2_path",
+    "parse_proc_cgroup_v1_cpu_path",
+    "parse_cpulist",
+    "parse_cpuinfo_physical",
+    "parse_memavailable_bytes",
+    "detect_cpu_topology",
+    "select_best_thread_sample",
+    "autotune_cpu",
+    "inward_page_range",
+    "is_ascii_shortlist_token",
+)
 
 
 def __getattr__(name: str):
+    if name == "kv_gauge":
+        mod = importlib.import_module(".kv_gauge", __name__)
+        globals()["kv_gauge"] = mod
+        return mod
+    if name in _LAZY_KV_GAUGE_EXPORTS:
+        mod = importlib.import_module(".kv_gauge", __name__)
+        globals()["kv_gauge"] = mod
+        for sym in _LAZY_KV_GAUGE_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    if name == "dflash_tree":
+        mod = importlib.import_module(".dflash_tree", __name__)
+        globals()["dflash_tree"] = mod
+        return mod
+    if name in _LAZY_DFLASH_EXPORTS:
+        mod = importlib.import_module(".dflash_tree", __name__)
+        globals()["dflash_tree"] = mod
+        for sym in _LAZY_DFLASH_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    if name == "engram_async":
+        mod = importlib.import_module(".engram_async", __name__)
+        globals()["engram_async"] = mod
+        return mod
+    if name in _LAZY_ENGRAM_ASYNC_EXPORTS:
+        mod = importlib.import_module(".engram_async", __name__)
+        globals()["engram_async"] = mod
+        for sym in _LAZY_ENGRAM_ASYNC_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
+    if name == "cpu_runtime":
+        mod = importlib.import_module(".cpu_runtime", __name__)
+        globals()["cpu_runtime"] = mod
+        return mod
+    if name in _LAZY_CPU_RUNTIME_EXPORTS:
+        mod = importlib.import_module(".cpu_runtime", __name__)
+        globals()["cpu_runtime"] = mod
+        for sym in _LAZY_CPU_RUNTIME_EXPORTS:
+            globals()[sym] = getattr(mod, sym)
+        return globals()[name]
     if name == "xeno_inf":
         mod = importlib.import_module(".xeno_inf", __name__)
         globals()["xeno_inf"] = mod
@@ -170,10 +316,16 @@ __all__ = [
     "Fitq2FormatError",
     "Fitq2Reader",
     "Fitq2Writer",
+    "HotColdVocabPlan",
     "logical_weights_sha256_v2",
     "quantize_a8_blocks",
     "quantize_linear_fitq2",
     "heal_s_row_fitq2",
+    "compute_cauchy_schwarz_scales",
+    "block_ldlq_hessian_quantize",
+    "refit_svh_hessian",
+    "split_hot_cold_vocab",
+    "eval_hot_cold_vocab",
     "Bf16RatioEstimate",
     "predict_bf16_ratio",
     "TomographyAllocator",
@@ -207,6 +359,14 @@ __all__ = [
     "zipkv_attend_bnb_nibble12",
     "lib",
     "native",
+    "kv_gauge",
+    *_LAZY_KV_GAUGE_EXPORTS,
+    "dflash_tree",
+    *_LAZY_DFLASH_EXPORTS,
+    "engram_async",
+    *_LAZY_ENGRAM_ASYNC_EXPORTS,
+    "cpu_runtime",
+    *_LAZY_CPU_RUNTIME_EXPORTS,
     "XenoInfLinear",
     "replace_linear_with_xeno",
     "load_spear_lib",

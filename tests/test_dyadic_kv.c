@@ -307,6 +307,8 @@ static void test_sound_bounds_2000_queries(void) {
     uint64_t total_queries = 0u;
     uint32_t carrier_tighter_count = 0u;
     uint32_t carrier_total_count = 0u;
+    uint32_t bucket_carrier_tighter_count = 0u;
+    uint32_t bucket_carrier_total_count = 0u;
 
     const struct {
         uint32_t d, S, B, W_B, k, T, n_queries;
@@ -405,6 +407,22 @@ static void test_sound_bounds_2000_queries(void) {
                 }
                 total_bucket_checks++;
                 if (ub_b < max_exact) bucket_violations++;
+
+                if (ci == 1) {
+                    /* Naive SO(2) disk bound over all pairs (same slack as legacy UB_b) */
+                    double so2_sum = 0.0;
+                    for (uint32_t m = 0u; m < cache.n_pairs; ++m) {
+                        double rq = hypot(q0_d[2u * m], q0_d[2u * m + 1u]);
+                        double rk = bk->r_pair_max[m];
+                        double th_abs = fabs(cache.theta[m]);
+                        double sl = (1e-11 + 1e-14 * ((double)t_eval * th_abs + 1.0)) * rq * (rk + 1.0) + 1e-12;
+                        so2_sum += rq * rk + sl;
+                    }
+                    double so2_b = so2_sum * inv_sqrt_d;
+                    so2_b += fabs(so2_b) * 1e-12 + 1e-12;
+                    bucket_carrier_total_count++;
+                    if (ub_b < so2_b - 1e-6) bucket_carrier_tighter_count++;
+                }
             }
         }
 
@@ -412,19 +430,22 @@ static void test_sound_bounds_2000_queries(void) {
         xeno_dkv_free(&cache);
     }
 
-    printf("  sound_bounds: queries=%llu block_checks=%llu block_viol=%llu bucket_checks=%llu bucket_viol=%llu carrier_tighter=%u/%u\n",
+    printf("  sound_bounds: queries=%llu block_checks=%llu block_viol=%llu bucket_checks=%llu bucket_viol=%llu carrier_tighter=%u/%u bucket_carrier_tighter=%u/%u\n",
            (unsigned long long)total_queries,
            (unsigned long long)total_block_checks,
            (unsigned long long)block_violations,
            (unsigned long long)total_bucket_checks,
            (unsigned long long)bucket_violations,
            carrier_tighter_count,
-           carrier_total_count);
+           carrier_total_count,
+           bucket_carrier_tighter_count,
+           bucket_carrier_total_count);
 
     CHECK(total_queries >= 2000u);
     CHECK(total_block_checks > 0u && block_violations == 0u);
     CHECK(total_bucket_checks > 0u && bucket_violations == 0u);
     CHECK(carrier_tighter_count > 0u);
+    CHECK(bucket_carrier_tighter_count > 0u);
 }
 
 static void test_certified_cumulant_gate_regimes(void) {
@@ -500,6 +521,224 @@ static void test_certified_cumulant_gate_regimes(void) {
     xeno_dkv_free(&cache);
 }
 
+static void test_rem_certified_gate_regimes(void) {
+    /* Construct d=16, m=16 bucket (evicted [0,16), log(16)=2.7726) with small RoPE
+     * and zero-mean +-1 orthogonal keys (mean_k == 0, var_i == 1, r_k,m == sqrt(2)).
+     * For q = (c, ..., c):
+     *   delta_cand = 0.5 * c^2, ub_b ~= 4.0 * c, mean_logit ~= 0.
+     *   - c = 1.0:  delta=0.5  <= log(16) and <= ub_b (4)   -> BOTH active
+     *   - c = 4.0:  delta=8.0  >  log(16) but <= ub_b (16)  -> CERTIFIED active, REM_CERTIFIED blocked
+     *   - c = 20.0: delta=200  >  ub_b (80)                 -> BOTH blocked
+     */
+    const uint32_t d = 16u, S = 0u, B = 8u, W_B = 1u, k = 0u, T = 24u;
+    double low_theta[8];
+    for (uint32_t m = 0u; m < 8u; ++m) low_theta[m] = 1e-4 * (double)(m + 1u);
+
+    XenoDkvConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.d = d; cfg.S = S; cfg.B = B; cfg.W_B = W_B; cfg.k = k;
+    cfg.theta = low_theta;
+    cfg.use_quant = 0; cfg.use_retrieval = 0; cfg.use_memory = 1;
+    cfg.gate_mode = XENO_DKV_GATE_REM_CERTIFIED;
+
+    XenoDkvCache cache;
+    CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_OK);
+
+    /* Walsh-Hadamard-like balanced +-1 rows across 16 tokens => exact 0 mean per coord */
+    float k_t[16], v_t[16];
+    for (uint32_t t = 0u; t < T; ++t) {
+        for (uint32_t i = 0u; i < d; ++i) {
+            uint32_t x = (t & i);
+            int parity = 0;
+            while (x) { parity ^= (int)(x & 1u); x >>= 1; }
+            double k0 = (t < 16u) ? (parity ? -1.0 : 1.0) : 0.25;
+            k_t[i] = (float)k0; /* pair rotated below */
+            v_t[i] = (float)((i == (t % d)) ? 1.0 : 0.0);
+        }
+        double k0_d[16], kr_d[16];
+        for (uint32_t i = 0u; i < d; ++i) k0_d[i] = (double)k_t[i];
+        xeno_dkv_apply_rope_f64(k0_d, (double)t, cache.theta, cache.n_pairs, kr_d);
+        for (uint32_t i = 0u; i < d; ++i) k_t[i] = (float)kr_d[i];
+        CHECK(xeno_dkv_push(&cache, k_t, v_t, NULL) == XENO_DKV_OK);
+    }
+
+    float q_lo[16], q_mid[16], q_hi[16], y_buf[16];
+    for (uint32_t i = 0u; i < d; ++i) { q_lo[i] = 1.0f; q_mid[i] = 4.0f; q_hi[i] = 20.0f; }
+
+    XenoDkvResidualInfo r_lo[8], r_mid_rem[8], r_mid_cert[8], r_hi[8];
+    XenoDkvStepStats s_lo, s_mid_rem, s_mid_cert, s_hi;
+    memset(&s_lo, 0, sizeof(s_lo));
+    memset(&s_mid_rem, 0, sizeof(s_mid_rem));
+    memset(&s_mid_cert, 0, sizeof(s_mid_cert));
+    memset(&s_hi, 0, sizeof(s_hi));
+    s_lo.residuals_buf = r_lo; s_lo.residuals_cap = 8u;
+    s_mid_rem.residuals_buf = r_mid_rem; s_mid_rem.residuals_cap = 8u;
+    s_mid_cert.residuals_buf = r_mid_cert; s_mid_cert.residuals_cap = 8u;
+    s_hi.residuals_buf = r_hi; s_hi.residuals_cap = 8u;
+
+    cache.cfg.gate_mode = XENO_DKV_GATE_REM_CERTIFIED;
+    CHECK(xeno_dkv_query(&cache, q_lo, 1u, -1, y_buf, &s_lo) == XENO_DKV_OK);
+    CHECK(s_lo.n_residuals == 1u && r_lo[0].m == 16u);
+    CHECK(s_lo.gates_active == 1u && s_lo.gates_blocked == 0u);
+    CHECK(r_lo[0].delta_b > 0.0 && r_lo[0].delta_b <= log(16.0));
+    CHECK(r_lo[0].mean_logit + r_lo[0].delta_b <= r_lo[0].ub_b + 1e-12);
+    for (uint32_t i = 0u; i < d; ++i) CHECK(isfinite(y_buf[i]));
+
+    /* Intermediate regime: CERTIFIED activates, REM_CERTIFIED vetoes! */
+    cache.cfg.gate_mode = XENO_DKV_GATE_CERTIFIED;
+    CHECK(xeno_dkv_query(&cache, q_mid, 1u, -1, y_buf, &s_mid_cert) == XENO_DKV_OK);
+    CHECK(s_mid_cert.gates_active == 1u && s_mid_cert.gates_blocked == 0u);
+    CHECK(r_mid_cert[0].delta_b > log(16.0));
+    CHECK(r_mid_cert[0].mean_logit + r_mid_cert[0].delta_b <= r_mid_cert[0].ub_b + 1e-12);
+
+    cache.cfg.gate_mode = XENO_DKV_GATE_REM_CERTIFIED;
+    CHECK(xeno_dkv_query(&cache, q_mid, 1u, -1, y_buf, &s_mid_rem) == XENO_DKV_OK);
+    CHECK(s_mid_rem.gates_active == 0u && s_mid_rem.gates_blocked == 1u);
+    CHECK(r_mid_rem[0].gate == 0 && r_mid_rem[0].delta_b == 0.0);
+    for (uint32_t i = 0u; i < d; ++i) CHECK(isfinite(y_buf[i]));
+
+    /* High regime: BOTH veto */
+    CHECK(xeno_dkv_query(&cache, q_hi, 1u, -1, y_buf, &s_hi) == XENO_DKV_OK);
+    CHECK(s_hi.gates_active == 0u && s_hi.gates_blocked == 1u);
+    CHECK(r_hi[0].delta_b == 0.0);
+    xeno_dkv_free(&cache);
+
+    /* m == 1 edge case: rem_cap == 0.0, safe finite output and zero delta_b */
+    XenoDkvConfig cfg1;
+    memset(&cfg1, 0, sizeof(cfg1));
+    cfg1.d = d; cfg1.S = 0u; cfg1.B = 1u; cfg1.W_B = 1u; cfg1.k = 0u;
+    cfg1.theta = low_theta;
+    cfg1.use_quant = 0; cfg1.use_retrieval = 0; cfg1.use_memory = 1;
+    cfg1.gate_mode = XENO_DKV_GATE_REM_CERTIFIED;
+    CHECK(xeno_dkv_init(&cache, &cfg1) == XENO_DKV_OK);
+    for (uint32_t t = 0u; t < 2u; ++t) {
+        for (uint32_t i = 0u; i < d; ++i) { k_t[i] = (float)(1.0 + 0.5 * (double)i); v_t[i] = 1.0f; }
+        CHECK(xeno_dkv_push(&cache, k_t, v_t, NULL) == XENO_DKV_OK);
+    }
+    XenoDkvResidualInfo r1[4];
+    XenoDkvStepStats s1;
+    memset(&s1, 0, sizeof(s1));
+    s1.residuals_buf = r1; s1.residuals_cap = 4u;
+    CHECK(xeno_dkv_query(&cache, q_mid, 1u, -1, y_buf, &s1) == XENO_DKV_OK);
+    CHECK(s1.n_residuals == 1u && r1[0].m == 1u);
+    CHECK(r1[0].delta_b == 0.0);
+    CHECK(s1.gates_active + s1.gates_blocked == 1u);
+    for (uint32_t i = 0u; i < d; ++i) CHECK(isfinite(y_buf[i]));
+
+    printf("  rem_gate_regimes: lo_delta=%.3f mid_cert_delta=%.3f>log16=%.3f mid_rem_blocked=%u/%u hi_blocked=%u/%u m1_delta=%.3f\n",
+           r_lo[0].delta_b, r_mid_cert[0].delta_b, log(16.0),
+           s_mid_rem.gates_blocked, s_mid_rem.n_residuals,
+           s_hi.gates_blocked, s_hi.n_residuals,
+           r1[0].delta_b);
+    xeno_dkv_free(&cache);
+}
+
+static void test_rem_cov1_mode(void) {
+    /* Verify XENO_DKV_GATE_REM_COV1 (mode 4):
+     *   - pre-eviction exact match vs oracle
+     *   - exact O(d) diagonal cross-moment inclusion-exclusion matches manual sum
+     *   - RoPE sinc-attenuated mean logit matches manual formula & satisfies <= ub_b
+     *   - diagonal Stein value correction is clamped to bucket [v_min, v_max]
+     *   - modes 0..3 remain unaffected (sum_kv == NULL)
+     */
+    const uint32_t d = 16u, S = 2u, B = 4u, W_B = 2u, k = 1u, T = 40u;
+    XenoDkvConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.d = d; cfg.S = S; cfg.B = B; cfg.W_B = W_B; cfg.k = k;
+    cfg.rope_base = 10000.0;
+    cfg.use_quant = 0; cfg.use_retrieval = 1; cfg.use_memory = 1;
+    cfg.gate_mode = XENO_DKV_GATE_REM_COV1;
+
+    XenoDkvCache cache;
+    CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_OK);
+
+    /* Correlated keys & values so cov_diag is strictly non-zero */
+    float *keys = (float *)malloc((size_t)T * d * sizeof(float));
+    float *vals = (float *)malloc((size_t)T * d * sizeof(float));
+    CHECK(keys && vals);
+    for (uint32_t t = 0u; t < T; ++t) {
+        double k0[16], kr[16];
+        for (uint32_t i = 0u; i < d; ++i) {
+            double v = rng_gauss() * 1.5;
+            k0[i] = 0.8 * v + rng_gauss() * 0.4;
+            vals[(size_t)t * d + i] = (float)v;
+        }
+        xeno_dkv_apply_rope_f64(k0, (double)t, cache.theta, cache.n_pairs, kr);
+        for (uint32_t i = 0u; i < d; ++i) keys[(size_t)t * d + i] = (float)kr[i];
+        CHECK(xeno_dkv_push(&cache, keys + (size_t)t * d, vals + (size_t)t * d, NULL) == XENO_DKV_OK);
+    }
+
+    /* Forest buckets allocated O(d) mode-4 buffers */
+    CHECK(cache.forest_len > 0u);
+    for (uint32_t fi = 0u; fi < cache.forest_len; ++fi) {
+        CHECK(cache.forest[fi].sum_kv != NULL);
+        CHECK(cache.forest[fi].v_min != NULL);
+        CHECK(cache.forest[fi].v_max != NULL);
+        for (uint32_t i = 0u; i < d; ++i) {
+            CHECK(cache.forest[fi].v_min[i] <= cache.forest[fi].v_max[i]);
+        }
+    }
+
+    float q_mod[16], q_hi[16], y_mod[16], y_hi[16];
+    for (uint32_t i = 0u; i < d; ++i) {
+        float g = (float)rng_gauss();
+        q_mod[i] = g;
+        q_hi[i]  = g * 500.0f; /* forces v_eff clipping to bucket [v_min, v_max] */
+    }
+    XenoDkvResidualInfo r_mod[64], r_hi[64];
+    XenoDkvStepStats s_mod, s_hi;
+    memset(&s_mod, 0, sizeof(s_mod));
+    memset(&s_hi, 0, sizeof(s_hi));
+    s_mod.residuals_buf = r_mod; s_mod.residuals_cap = 64u;
+    s_hi.residuals_buf  = r_hi;  s_hi.residuals_cap  = 64u;
+
+    CHECK(xeno_dkv_query(&cache, q_mod, 1u, -1, y_mod, &s_mod) == XENO_DKV_OK);
+    CHECK(xeno_dkv_query(&cache, q_hi,  1u, -1, y_hi,  &s_hi)  == XENO_DKV_OK);
+    CHECK(s_mod.mass_total == (uint64_t)T);
+    CHECK(s_mod.n_residuals > 0u);
+    CHECK(s_mod.max_delta_b == 0.0);
+    CHECK(s_hi.max_delta_b == 0.0);
+    for (uint32_t ri = 0u; ri < s_mod.n_residuals; ++ri) {
+        CHECK(r_mod[ri].delta_b == 0.0);
+        CHECK(r_mod[ri].logit_no_m <= r_mod[ri].ub_b + 1e-12);
+        if (r_mod[ri].gate) CHECK(r_mod[ri].mean_logit == r_mod[ri].logit_no_m);
+    }
+    for (uint32_t i = 0u; i < d; ++i) {
+        CHECK(isfinite(y_mod[i]) && isfinite(y_hi[i]));
+        CHECK(fabs(y_hi[i]) < 1e2); /* clipping prevents unbounded Stein blowup */
+    }
+
+    /* Confirm high-freq sinc attenuation differs from GATE_OFF */
+    XenoDkvCache c_off;
+    cfg.gate_mode = XENO_DKV_GATE_OFF;
+    CHECK(xeno_dkv_init(&c_off, &cfg) == XENO_DKV_OK);
+    for (uint32_t t = 0u; t < T; ++t) {
+        CHECK(xeno_dkv_push(&c_off, keys + (size_t)t * d, vals + (size_t)t * d, NULL) == XENO_DKV_OK);
+    }
+    CHECK(c_off.forest_len > 0u && c_off.forest[0].sum_kv == NULL);
+    float y_off[16];
+    CHECK(xeno_dkv_query(&c_off, q_mod, 1u, -1, y_off, NULL) == XENO_DKV_OK);
+    double diff = 0.0;
+    for (uint32_t i = 0u; i < d; ++i) diff += fabs((double)y_mod[i] - (double)y_off[i]);
+    CHECK(diff > 1e-6);
+
+    /* Mutating a mode-0 cache to mode 4 must fail closed (ERR_STATE) */
+    c_off.cfg.gate_mode = XENO_DKV_GATE_REM_COV1;
+    CHECK(xeno_dkv_query(&c_off, q_mod, 1u, -1, y_off, NULL) == XENO_DKV_ERR_STATE);
+
+    /* Verify sinc helper boundary */
+    CHECK(xeno_dkv_sinc_f64(0.0) == 1.0);
+    CHECK(fabs(xeno_dkv_sinc_f64(1e-13) - 1.0) < 1e-15);
+    CHECK(fabs(xeno_dkv_sinc_f64(XENO_DKV_HALF_PI) - (2.0 / XENO_DKV_PI)) < 1e-14);
+
+    printf("  rem_cov1: n_res=%u active=%u blocked=%u diff_vs_off=%.4e\n",
+           s_mod.n_residuals, s_mod.gates_active, s_mod.gates_blocked, diff);
+
+    free(keys); free(vals);
+    xeno_dkv_free(&cache);
+    xeno_dkv_free(&c_off);
+}
+
 static void test_hostile_inputs(void) {
     XenoDkvCache cache;
     XenoDkvConfig cfg;
@@ -516,6 +755,14 @@ static void test_hostile_inputs(void) {
     cfg.d = 8u; cfg.B = 0u; CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_ERR_ARG);
     cfg.B = 4u; cfg.W_B = 0u; CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_ERR_ARG);
     cfg.W_B = 1u; cfg.gate_mode = 99; CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_ERR_ARG);
+    cfg.gate_mode = 5; CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_ERR_ARG);
+    cfg.gate_mode = -1; CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_ERR_ARG);
+    cfg.gate_mode = XENO_DKV_GATE_REM_CERTIFIED;
+    CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_OK);
+    xeno_dkv_free(&cache);
+    cfg.gate_mode = XENO_DKV_GATE_REM_COV1;
+    CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_OK);
+    xeno_dkv_free(&cache);
     cfg.gate_mode = XENO_DKV_GATE_CERTIFIED; cfg.quant_bits_kv = 17u;
     CHECK(xeno_dkv_init(&cache, &cfg) == XENO_DKV_ERR_ARG);
     cfg.quant_bits_kv = 3u; cfg.rope_base = -1.0;
@@ -565,6 +812,8 @@ int main(void) {
     test_invariants_edge_configs();
     test_sound_bounds_2000_queries();
     test_certified_cumulant_gate_regimes();
+    test_rem_certified_gate_regimes();
+    test_rem_cov1_mode();
     test_hostile_inputs();
     printf("RESULTS: checks=%d fails=%d\n", g_checks, g_fails);
     return (g_fails == 0) ? 0 : 1;

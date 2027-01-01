@@ -8,8 +8,9 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import heapq
+import json
 import math
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -31,6 +32,14 @@ __all__ = [
     "HybridConvKVState",
     "HotTierVocabHead",
     "AdaptiveSpecBudget",
+    "STOP_MAX_POS",
+    "STOP_N_FEAT",
+    "SurvivalStopModel",
+    "q_age_relax",
+    "regime_draft_temp",
+    "survival_predict",
+    "survival_choose_depth",
+    "JsonShadowSuffixDrafter",
     "verify_drafter_target_binding",
 ]
 
@@ -1431,6 +1440,581 @@ class AdaptiveSpecBudget:
             "t_per_tok_us": self.t_per_tok_us,
             "k_current": float(self.k_current),
         }
+
+
+# ============================================================================
+# Survival-probability early-stop model, q_age relaxation, regime draft temp,
+# and lazy JSON-escaped shadow suffix automaton drafter.
+# ============================================================================
+
+STOP_MAX_POS = 5
+STOP_N_FEAT = 12
+_JSON_ESCAPE_TOKENS = ("\\\\", '\\"', "\\n", "\\r", "\\t", "\\b", "\\f", "\\u", "\\/")
+
+
+def _validate_finite_real(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite real number (not bool), got {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return f
+
+
+def _stop_clamp_prob01(p: float) -> float:
+    pf = float(p)
+    if not math.isfinite(pf):
+        return 0.5
+    if pf < 0.0:
+        return 0.0
+    if pf > 1.0:
+        return 1.0
+    return pf
+
+
+def _stop_logit_clamped(p: float) -> float:
+    pc = float(p)
+    if not math.isfinite(pc):
+        pc = 0.5
+    if pc < 1e-4:
+        pc = 1e-4
+    if pc > 1.0 - 1e-4:
+        pc = 1.0 - 1e-4
+    return math.log(pc / (1.0 - pc))
+
+
+def _stop_sigmoid_clamped(z: float) -> float:
+    zf = float(z)
+    if not math.isfinite(zf):
+        if math.isnan(zf):
+            return 0.5
+        return (1.0 / (1.0 + math.exp(-20.0))) if zf > 0.0 else (1.0 / (1.0 + math.exp(20.0)))
+    if zf < -20.0:
+        zf = -20.0
+    if zf > 20.0:
+        zf = 20.0
+    return 1.0 / (1.0 + math.exp(-zf))
+
+
+@dataclass
+class SurvivalStopModel:
+    """Logistic survival stop model matching C99 ``XenoSurvivalStopModel``.
+
+    Causal 12-feature layout (bucket ``pos = min(step_j, STOP_MAX_POS - 1)``):
+        0: logit(conf_j)      (conf_j clamped to [1e-4, 1 - 1e-4])
+        1: conf_j             (clamped to [0, 1], non-finite -> 0.5)
+        2: margin_j           (0.0 if missing, non-finite, or < 0)
+        3: logit(prev_conf)   (0.0 if step_j == 0)
+        4: min_conf_prefix    (min of clamped conf[0..step_j])
+        5: mean_conf_prefix   (mean of clamped conf[0..step_j])
+        6: logit(q_ema)       (clamped to [1e-4, 1 - 1e-4])
+        7: logit(q_base)      (clamped to [1e-4, 1 - 1e-4])
+        8: temp_clamped       (0.0 if non-finite or <= 0, clamped to [0, 5])
+        9: log1p(top_k)
+       10: top_p_clamped      (1.0 if non-finite, clamped to [0, 1])
+       11: pos / (STOP_MAX_POS - 1)
+    """
+
+    weights: List[List[float]]
+    bias: List[float]
+    blend: float = 0.0
+    q_prior: float = 0.55
+    q_decay_tau: float = 16.0
+    temp_floor: float = 0.70
+    top_k_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.weights, (list, tuple)) or len(self.weights) != STOP_MAX_POS:
+            raise ValueError(f"weights must have {STOP_MAX_POS} rows")
+        norm_w: List[List[float]] = []
+        for r, row in enumerate(self.weights):
+            if not isinstance(row, (list, tuple)) or len(row) != STOP_N_FEAT:
+                raise ValueError(f"weights[{r}] must have length {STOP_N_FEAT}")
+            norm_w.append([_validate_finite_real(v, f"weights[{r}][{c}]") for c, v in enumerate(row)])
+        if not isinstance(self.bias, (list, tuple)) or len(self.bias) != STOP_MAX_POS:
+            raise ValueError(f"bias must have length {STOP_MAX_POS}")
+        norm_b = [_validate_finite_real(v, f"bias[{r}]") for r, v in enumerate(self.bias)]
+        blend_f = _validate_finite_real(self.blend, "blend")
+        if not (0.0 <= blend_f <= 1.0):
+            raise ValueError(f"blend must be in [0.0, 1.0], got {blend_f}")
+        q_prior_f = _validate_finite_real(self.q_prior, "q_prior")
+        if not (0.0 <= q_prior_f <= 1.0):
+            raise ValueError(f"q_prior must be in [0.0, 1.0], got {q_prior_f}")
+        tau_f = _validate_finite_real(self.q_decay_tau, "q_decay_tau")
+        if tau_f < 0.0:
+            raise ValueError(f"q_decay_tau must be >= 0.0, got {tau_f}")
+        tf_f = _validate_finite_real(self.temp_floor, "temp_floor")
+        if tf_f < 0.0:
+            raise ValueError(f"temp_floor must be >= 0.0, got {tf_f}")
+        sc_f = _validate_finite_real(self.top_k_scale, "top_k_scale")
+        if sc_f <= 0.0:
+            raise ValueError(f"top_k_scale must be > 0.0, got {sc_f}")
+
+        self.weights = norm_w
+        self.bias = norm_b
+        self.blend = blend_f
+        self.q_prior = q_prior_f
+        self.q_decay_tau = tau_f
+        self.temp_floor = tf_f
+        self.top_k_scale = sc_f
+
+    @classmethod
+    def default(cls) -> "SurvivalStopModel":
+        """Uncalibrated default with zero weights/bias and ``blend=0.0`` (returns ``q_base``)."""
+        return cls(
+            weights=[[0.0] * STOP_N_FEAT for _ in range(STOP_MAX_POS)],
+            bias=[0.0] * STOP_MAX_POS,
+            blend=0.0,
+            q_prior=0.55,
+            q_decay_tau=16.0,
+            temp_floor=0.70,
+            top_k_scale=1.0,
+        )
+
+    def to_json(self) -> str:
+        """Serialize model parameters to strict RFC 8259 JSON (rejecting NaN/Inf)."""
+        payload = {
+            "weights": self.weights,
+            "bias": self.bias,
+            "blend": self.blend,
+            "q_prior": self.q_prior,
+            "q_decay_tau": self.q_decay_tau,
+            "temp_floor": self.temp_floor,
+            "top_k_scale": self.top_k_scale,
+        }
+        return json.dumps(payload, allow_nan=False, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, raw: str | bytes) -> "SurvivalStopModel":
+        """Deserialize and strictly validate a ``SurvivalStopModel`` from JSON."""
+        if not isinstance(raw, (str, bytes)):
+            raise ValueError("raw JSON must be str or bytes")
+
+        def _reject_constant(token: str) -> Any:
+            raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+        try:
+            data = json.loads(raw, parse_constant=_reject_constant)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid SurvivalStopModel JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("SurvivalStopModel JSON root must be an object")
+        required = ("weights", "bias", "blend", "q_prior", "q_decay_tau", "temp_floor", "top_k_scale")
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ValueError(f"missing required SurvivalStopModel keys: {missing}")
+        extra = [k for k in data if k not in required]
+        if extra:
+            raise ValueError(f"unexpected SurvivalStopModel keys: {extra}")
+        return cls(
+            weights=data["weights"],
+            bias=data["bias"],
+            blend=data["blend"],
+            q_prior=data["q_prior"],
+            q_decay_tau=data["q_decay_tau"],
+            temp_floor=data["temp_floor"],
+            top_k_scale=data["top_k_scale"],
+        )
+
+
+def q_age_relax(q_ema: float, q_prior: float, rounds_stale: int, tau: float) -> float:
+    """Relax a stale acceptance EMA toward ``q_prior`` with exponential constant ``tau``."""
+    qp = _stop_clamp_prob01(q_prior)
+    qe_raw = float(q_ema)
+    qe = _stop_clamp_prob01(qe_raw) if math.isfinite(qe_raw) else qp
+    rs = max(0, int(rounds_stale))
+    tf = float(tau)
+    if tf > 0.0 and math.isfinite(tf):
+        decay = math.exp(-float(rs) / tf)
+        out = qp + (qe - qp) * decay
+        if not math.isfinite(out):
+            return qp
+        if out < 0.0:
+            return 0.0
+        if out > 1.0:
+            return 1.0
+        return out
+    return qe
+
+
+def regime_draft_temp(req_temp: float, top_k: int, temp_floor: float, top_k_scale: float) -> float:
+    """Compute effective draft temperature preserving greedy (``req_temp <= 0`` -> ``0.0``)."""
+    rt = float(req_temp)
+    if not math.isfinite(rt) or rt <= 0.0:
+        return 0.0
+    tf_raw = float(temp_floor)
+    tf = tf_raw if (math.isfinite(tf_raw) and tf_raw > 0.0) else 0.0
+    sc_raw = float(top_k_scale)
+    sc = sc_raw if (math.isfinite(sc_raw) and sc_raw > 0.0) else 1.0
+    cand = (rt * sc) if int(top_k) > 0 else rt
+    return tf if cand < tf else cand
+
+
+def survival_predict(
+    model: Optional[SurvivalStopModel],
+    step_j: int,
+    conf: Optional[Sequence[float] | np.ndarray],
+    margins: Optional[Sequence[float] | np.ndarray],
+    n_steps: int,
+    q_ema: float,
+    q_base: float,
+    temp: float,
+    top_k: int,
+    top_p: float,
+) -> float:
+    """Predict step-``j`` survival probability matching C99 ``xeno_df_survival_predict``."""
+    q_base_c = _stop_clamp_prob01(q_base)
+    n_s = int(n_steps)
+    j = int(step_j)
+    if model is None or conf is None or n_s <= 0 or j < 0 or j >= n_s or j >= len(conf):
+        return q_base_c
+
+    pos = j if j < STOP_MAX_POS else (STOP_MAX_POS - 1)
+    conf_j = _stop_clamp_prob01(conf[j])
+
+    margin_j = 0.0
+    if margins is not None and j < len(margins):
+        mj = float(margins[j])
+        if math.isfinite(mj) and mj > 0.0:
+            margin_j = mj
+
+    prev_conf_logit = 0.0 if j == 0 else _stop_logit_clamped(conf[j - 1])
+
+    min_c = conf_j
+    sum_c = 0.0
+    for i in range(j + 1):
+        ci = _stop_clamp_prob01(conf[i])
+        if ci < min_c:
+            min_c = ci
+        sum_c += ci
+    mean_c = sum_c / float(j + 1)
+
+    t_raw = float(temp)
+    if not math.isfinite(t_raw) or t_raw <= 0.0:
+        temp_c = 0.0
+    elif t_raw > 5.0:
+        temp_c = 5.0
+    else:
+        temp_c = t_raw
+
+    tk = max(0, int(top_k))
+
+    tp_raw = float(top_p)
+    if not math.isfinite(tp_raw):
+        top_p_c = 1.0
+    elif tp_raw < 0.0:
+        top_p_c = 0.0
+    elif tp_raw > 1.0:
+        top_p_c = 1.0
+    else:
+        top_p_c = tp_raw
+
+    feat = (
+        _stop_logit_clamped(conf_j),
+        conf_j,
+        margin_j,
+        prev_conf_logit,
+        min_c,
+        mean_c,
+        _stop_logit_clamped(q_ema),
+        _stop_logit_clamped(q_base_c),
+        temp_c,
+        math.log1p(float(tk)),
+        top_p_c,
+        float(pos) / float(STOP_MAX_POS - 1),
+    )
+
+    b = float(model.bias[pos])
+    z = b if math.isfinite(b) else 0.0
+    w_row = model.weights[pos]
+    for fi in range(STOP_N_FEAT):
+        w = float(w_row[fi])
+        fv = feat[fi]
+        if math.isfinite(w) and math.isfinite(fv):
+            z += w * fv
+
+    p_model = _stop_sigmoid_clamped(z)
+    blend = float(model.blend)
+    if not math.isfinite(blend):
+        blend = 0.0
+    elif blend < 0.0:
+        blend = 0.0
+    elif blend > 1.0:
+        blend = 1.0
+
+    out = blend * p_model + (1.0 - blend) * q_base_c
+    return _stop_clamp_prob01(out)
+
+
+def survival_choose_depth(
+    model: Optional[SurvivalStopModel],
+    conf: Optional[Sequence[float] | np.ndarray],
+    margins: Optional[Sequence[float] | np.ndarray],
+    n_steps: int,
+    q_ema: float,
+    q_base: float,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    base_cost_us: float,
+    step_cost_us: float,
+) -> Tuple[int, float]:
+    """Choose optimal draft depth ``k`` in ``[0, n_steps]`` maximizing ``E[tok] / cost``."""
+    bc_raw = float(base_cost_us)
+    bc = bc_raw if (math.isfinite(bc_raw) and bc_raw > 0.0) else 1.0
+    sc_raw = float(step_cost_us)
+    sc = sc_raw if (math.isfinite(sc_raw) and sc_raw >= 0.0) else 0.0
+
+    surv = 1.0
+    e_tok = 1.0
+    best_k = 0
+    best_e_tok = 1.0
+    best_score = e_tok / bc
+
+    n_s = int(n_steps)
+    if conf is not None and n_s > 0:
+        for k in range(1, n_s + 1):
+            p_j = survival_predict(
+                model, k - 1, conf, margins, n_s, q_ema, q_base, temp, top_k, top_p
+            )
+            surv *= p_j
+            e_tok += surv
+            cost = bc + float(k) * sc
+            if cost < 1e-9:
+                cost = 1e-9
+            score = e_tok / cost
+            if score > best_score:
+                best_score = score
+                best_k = k
+                best_e_tok = e_tok
+
+    return best_k, best_e_tok
+
+
+def _default_utf8_encode(text: str) -> List[int]:
+    return list(text.encode("utf-8"))
+
+
+def _default_utf8_decode(tokens: Sequence[int]) -> str:
+    return bytes(int(t) for t in tokens).decode("utf-8", errors="replace")
+
+
+def _validate_json_mode(json_mode: Any) -> Any:
+    if json_mode == "auto" or isinstance(json_mode, bool):
+        return json_mode
+    raise ValueError(f"json_mode must be 'auto', True, or False, got {json_mode!r}")
+
+
+class JsonShadowSuffixDrafter:
+    """Suffix-automaton drafter with a lazily built JSON-escaped shadow SAM.
+
+    Raw text is indexed directly into ``raw``. When ``json_mode=True`` or when
+    ``json_mode="auto"`` sees a raw miss / escaped partial mismatch, a shadow
+    SAM over ``json.dumps(text, ensure_ascii=False)[1:-1]`` is built lazily and
+    invalidated whenever new content is appended via ``extend_text`` or
+    ``extend_tokens``.
+    """
+
+    def __init__(
+        self,
+        raw: Optional[SuffixAutomatonDrafter] = None,
+        *,
+        max_branches: int = 3,
+        max_depth: int = 8,
+        encode_fn: Optional[Callable[[str], Sequence[int]]] = None,
+        decode_fn: Optional[Callable[[Sequence[int]], str]] = None,
+    ) -> None:
+        if raw is not None:
+            self._raw = raw
+            self.max_branches = raw.max_branches
+            self.max_depth = raw.max_depth
+        else:
+            self._raw = SuffixAutomatonDrafter(max_branches=max_branches, max_depth=max_depth)
+            self.max_branches = self._raw.max_branches
+            self.max_depth = self._raw.max_depth
+
+        self._custom_encode = encode_fn is not None
+        self._encode_fn: Callable[[str], Sequence[int]] = (
+            encode_fn if encode_fn is not None else _default_utf8_encode
+        )
+        if decode_fn is not None:
+            self._decode_fn: Optional[Callable[[Sequence[int]], str]] = decode_fn
+        elif not self._custom_encode:
+            self._decode_fn = _default_utf8_decode
+        else:
+            self._decode_fn = None
+
+        self._segments: List[Tuple[Optional[str], List[int]]] = []
+        if self._raw._tokens:
+            self._segments.append((None, list(self._raw._tokens)))
+        self._shadow: Optional[SuffixAutomatonDrafter] = None
+        self._shadow_dirty: bool = True
+
+    @property
+    def raw(self) -> SuffixAutomatonDrafter:
+        return self._raw
+
+    @property
+    def has_shadow_built(self) -> bool:
+        """True iff the escaped shadow SAM is currently built and up to date."""
+        return self._shadow is not None and not self._shadow_dirty
+
+    def reset(self) -> None:
+        self._raw.reset()
+        self._segments.clear()
+        self._shadow = None
+        self._shadow_dirty = True
+
+    def _invalidate_shadow(self) -> None:
+        self._shadow = None
+        self._shadow_dirty = True
+
+    def extend_text(self, text: str) -> None:
+        if not text:
+            return
+        toks = [int(t) for t in self._encode_fn(text)]
+        if toks:
+            self._raw.extend_many(toks)
+        self._segments.append((text, []))
+        self._invalidate_shadow()
+
+    def extend_tokens(self, tokens: Sequence[int] | np.ndarray) -> None:
+        toks = [int(t) for t in tokens]
+        if not toks:
+            return
+        self._raw.extend_many(toks)
+        if self._segments and self._segments[-1][0] is None:
+            self._segments[-1][1].extend(toks)
+        else:
+            self._segments.append((None, toks))
+        self._invalidate_shadow()
+
+    def _build_raw_text(self) -> str:
+        parts: List[str] = []
+        for text_chunk, tok_chunk in self._segments:
+            if text_chunk is not None:
+                parts.append(text_chunk)
+            elif tok_chunk:
+                if self._decode_fn is None:
+                    raise ValueError(
+                        "decode_fn is required to build JSON shadow from token-only segments"
+                    )
+                parts.append(self._decode_fn(tok_chunk))
+        return "".join(parts)
+
+    def _ensure_shadow(self) -> SuffixAutomatonDrafter:
+        if self._shadow is not None and not self._shadow_dirty:
+            return self._shadow
+        shadow = SuffixAutomatonDrafter(max_branches=self.max_branches, max_depth=self.max_depth)
+        raw_text = self._build_raw_text()
+        if raw_text:
+            escaped = json.dumps(raw_text, ensure_ascii=False)[1:-1]
+            if escaped:
+                shadow.extend_many([int(t) for t in self._encode_fn(escaped)])
+        self._shadow = shadow
+        self._shadow_dirty = False
+        return shadow
+
+    def _to_tokens(self, query: str | Sequence[int] | np.ndarray) -> List[int]:
+        if isinstance(query, str):
+            return [int(t) for t in self._encode_fn(query)]
+        return [int(t) for t in query]
+
+    def _query_looks_json_escaped(
+        self, query: str | Sequence[int] | np.ndarray, tail_tokens: Sequence[int]
+    ) -> bool:
+        if isinstance(query, str):
+            text = query
+        elif self._decode_fn is not None and tail_tokens:
+            text = self._decode_fn(tail_tokens)
+        else:
+            return False
+        return any(tok in text for tok in _JSON_ESCAPE_TOKENS)
+
+    def continuation_scores(
+        self,
+        query_text_or_tokens: str | Sequence[int] | np.ndarray,
+        *,
+        json_mode: Any = "auto",
+        max_len: int = 32,
+    ) -> Dict[int, float]:
+        """Return next-token distribution, lazily consulting the JSON-escaped shadow SAM."""
+        mode = _validate_json_mode(json_mode)
+        q_toks = self._to_tokens(query_text_or_tokens)
+        if not q_toks:
+            return {}
+        tail = q_toks[-max_len:] if len(q_toks) > max_len else q_toks
+
+        if mode is True:
+            shadow = self._ensure_shadow()
+            return shadow.continuation_scores(tail, max_len=max_len)
+        if mode is False:
+            return self._raw.continuation_scores(tail, max_len=max_len)
+
+        _, raw_len = self._raw._walk_state(tail)
+        raw_scores = self._raw.continuation_scores(tail, max_len=max_len) if raw_len > 0 else {}
+        need_shadow = (not raw_scores) or (
+            raw_len < len(tail) and self._query_looks_json_escaped(query_text_or_tokens, tail)
+        )
+        if not need_shadow:
+            return raw_scores
+
+        shadow = self._ensure_shadow()
+        _, sh_len = shadow._walk_state(tail)
+        if sh_len > raw_len or not raw_scores:
+            sh_scores = shadow.continuation_scores(tail, max_len=max_len)
+            if sh_scores:
+                return sh_scores
+        return raw_scores
+
+    def draft_tree(
+        self,
+        context_text_or_tokens: str | Sequence[int] | np.ndarray,
+        k: int = 16,
+        *,
+        json_mode: Any = "auto",
+        max_depth: Optional[int] = None,
+        max_branches: Optional[int] = None,
+    ) -> DraftTree:
+        """Build a connected ``DraftTree``, lazily consulting the JSON-escaped shadow SAM."""
+        mode = _validate_json_mode(json_mode)
+        q_toks = self._to_tokens(context_text_or_tokens)
+        if k <= 0 or not q_toks:
+            return _empty_draft_tree()
+
+        if mode is True:
+            shadow = self._ensure_shadow()
+            return shadow.draft_tree(
+                q_toks, k=k, max_depth=max_depth, max_branches=max_branches
+            )
+        if mode is False:
+            return self._raw.draft_tree(
+                q_toks, k=k, max_depth=max_depth, max_branches=max_branches
+            )
+
+        tail = q_toks[-64:]
+        _, raw_len = self._raw._walk_state(tail)
+        raw_tree = (
+            self._raw.draft_tree(q_toks, k=k, max_depth=max_depth, max_branches=max_branches)
+            if raw_len > 0
+            else _empty_draft_tree()
+        )
+        raw_hit = raw_tree.token_ids.size > 1
+        need_shadow = (not raw_hit) or (
+            raw_len < len(tail) and self._query_looks_json_escaped(context_text_or_tokens, tail)
+        )
+        if not need_shadow:
+            return raw_tree
+
+        shadow = self._ensure_shadow()
+        _, sh_len = shadow._walk_state(tail)
+        if sh_len > raw_len or not raw_hit:
+            sh_tree = shadow.draft_tree(
+                q_toks, k=k, max_depth=max_depth, max_branches=max_branches
+            )
+            if sh_tree.token_ids.size > 1:
+                return sh_tree
+        return raw_tree
 
 
 def verify_drafter_target_binding(

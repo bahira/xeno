@@ -64,7 +64,13 @@ libxeno_e8_cuda.so: xeno_e8_cuda.cu ../xeno_e8_codec.h ../xeno_spear_policy.h
 bench_e8_cuda: xeno_e8_cuda.cu ../xeno_e8_codec.h ../xeno_spear_policy.h
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 -DXENO_E8_CUDA_MAIN -I.. $< -o $@
 
+ptxas-csa2-q2h8: xeno_dsv41_csa2_q2h8_cuda.cu ../xeno_e8_codec.h
+	@set -e; \
+	tmp_o="$$(mktemp "$${TMPDIR:-/tmp}/xeno_csa2_q2h8_XXXXXX.o")"; \
+	trap 'rm -f "$$tmp_o"' EXIT HUP INT TERM; \
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -I.. -Xptxas=-v -c xeno_dsv41_csa2_q2h8_cuda.cu -o "$$tmp_o"
+
 clean:
 	rm -f libxeno_dp4a_exact.so libxeno_xpv4_dp4a.so xeno_top7_3bit_v2 libxeno_qwen_top15.so xeno_holder_kv xeno_wave3d xeno_vocab_horizon xeno_vocab_horizon_2stage libxeno_deltanet_cuda.so bench_deltanet_cuda libxeno_mla_zipkv_cuda.so bench_mla_zipkv_cuda libxeno_maxspeed_cuda.so bench_maxspeed_cuda libxeno_dsv41_csa2_kv_cuda.so bench_dsv41_csa2_kv_cuda libxeno_dsv41_csa2_q2h8_cuda.so bench_dsv41_csa2_q2h8_cuda libxeno_e8_cuda.so bench_e8_cuda
 
-.PHONY: all clean
+.PHONY: all clean ptxas-csa2-q2h8

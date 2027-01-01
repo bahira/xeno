@@ -24,6 +24,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
@@ -64,6 +67,14 @@
   }
   static inline void *xnf8_aligned_alloc_4k(size_t len) { return _aligned_malloc(len, 4096u); }
   static inline void xnf8_aligned_free_4k(void *p) { _aligned_free(p); }
+  static inline int xnf8_file_size_fd(int fd, uint64_t *out_size) {
+      HANDLE h = (HANDLE)_get_osfhandle(fd);
+      if (h == INVALID_HANDLE_VALUE) return -1;
+      LARGE_INTEGER li;
+      if (!GetFileSizeEx(h, &li) || li.QuadPart < 0) return -1;
+      *out_size = (uint64_t)li.QuadPart;
+      return 0;
+  }
   #ifndef _SC_NPROCESSORS_ONLN
     #define _SC_NPROCESSORS_ONLN 1
   #endif
@@ -82,6 +93,12 @@
       return (posix_memalign(&abuf, 4096u, len) == 0) ? abuf : NULL;
   }
   static inline void xnf8_aligned_free_4k(void *p) { free(p); }
+  static inline int xnf8_file_size_fd(int fd, uint64_t *out_size) {
+      struct stat st;
+      if (fstat(fd, &st) != 0 || st.st_size < 0) return -1;
+      *out_size = (uint64_t)st.st_size;
+      return 0;
+  }
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -776,11 +793,18 @@ static int write_all_seq(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
-        ssize_t n = write(fd, p + done, len - done);
+        size_t rem = len - done;
+#ifdef _WIN32
+        unsigned int chunk = (rem > 0x7FFFF000u) ? 0x7FFFF000u : (unsigned int)rem;
+        int n = _write(fd, p + done, chunk);
+#else
+        ssize_t n = write(fd, p + done, rem);
+#endif
         if (n < 0) {
             if (errno == EINTR) continue;
             return XNF8_ERR_IO;
         }
+        if (n == 0) return XNF8_ERR_IO;
         done += (size_t)n;
     }
     return XNF8_OK;
@@ -871,11 +895,11 @@ int xnf8_pack_engram_bin(
         threads = (ncpu > 0 && ncpu <= 64) ? (int)ncpu : 4;
     }
 
-    int in_fd = open(in_bin_path, O_RDONLY);
+    int in_fd = open(in_bin_path, O_RDONLY | O_BINARY);
     if (in_fd < 0) return XNF8_ERR_IO;
 
-    struct stat st;
-    if (fstat(in_fd, &st) != 0 || (uint64_t)st.st_size < XNF8_HEADER_BYTES) {
+    uint64_t in_size = 0u;
+    if (xnf8_file_size_fd(in_fd, &in_size) != 0 || in_size < XNF8_HEADER_BYTES) {
         close(in_fd);
         return XNF8_ERR_FMT;
     }
@@ -897,7 +921,7 @@ int xnf8_pack_engram_bin(
         return XNF8_ERR_FMT;
     }
     uint64_t nrows = hi - lo;
-    if ((uint64_t)st.st_size != XNF8_HEADER_BYTES + nrows * XNF8_ROW_BYTES) {
+    if (in_size != XNF8_HEADER_BYTES + nrows * XNF8_ROW_BYTES) {
         close(in_fd);
         return XNF8_ERR_FMT;
     }
@@ -928,7 +952,7 @@ int xnf8_pack_engram_bin(
         return XNF8_ERR_NOMEM;
     }
 
-    int out_fd = open(out_xnf8_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    int out_fd = open(out_xnf8_path, O_CREAT | O_TRUNC | O_WRONLY | O_BINARY, 0644);
     if (out_fd < 0) {
         free(sector_off);
         close(in_fd);
@@ -1117,16 +1141,16 @@ int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
     int strict_direct = (open_flags & XNF8_OPEN_DIRECT_STRICT) != 0u;
     int fd = -1;
     int is_direct = 0;
-    struct stat st;
+    uint64_t file_size = 0u;
     uint8_t hbuf[XNF8_HEADER_BYTES];
     int hdr_read = 0;
 
     if (want_direct) {
 #if defined(__linux__) && defined(O_DIRECT)
-        fd = open(path, O_RDONLY | O_DIRECT);
+        fd = open(path, O_RDONLY | O_DIRECT | O_BINARY);
         if (fd >= 0) {
-            if (fstat(fd, &st) == 0 && (uint64_t)st.st_size >= XNF8_HEADER_BYTES &&
-                pread_aligned_direct(fd, (uint64_t)st.st_size, 0u, sizeof(hbuf), hbuf) == XNF8_OK) {
+            if (xnf8_file_size_fd(fd, &file_size) == 0 && file_size >= XNF8_HEADER_BYTES &&
+                pread_aligned_direct(fd, file_size, 0u, sizeof(hbuf), hbuf) == XNF8_OK) {
                 is_direct = 1;
                 hdr_read = 1;
             } else {
@@ -1138,7 +1162,7 @@ int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
             return XNF8_ERR_IO;
         }
 #elif defined(__APPLE__) && defined(F_NOCACHE)
-        fd = open(path, O_RDONLY);
+        fd = open(path, O_RDONLY | O_BINARY);
         if (fd >= 0) {
             if (fcntl(fd, F_NOCACHE, 1) == 0) {
                 is_direct = 1;
@@ -1157,18 +1181,18 @@ int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
     }
 
     if (fd < 0) {
-        fd = open(path, O_RDONLY);
+        fd = open(path, O_RDONLY | O_BINARY);
         if (fd < 0) return XNF8_ERR_IO;
         is_direct = 0;
     }
 
     if (!hdr_read) {
-        if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < XNF8_HEADER_BYTES) {
+        if (xnf8_file_size_fd(fd, &file_size) != 0 || file_size < XNF8_HEADER_BYTES) {
             close(fd);
             return XNF8_ERR_FMT;
         }
         if (is_direct) {
-            if (pread_aligned_direct(fd, (uint64_t)st.st_size, 0u, sizeof(hbuf), hbuf) != XNF8_OK) {
+            if (pread_aligned_direct(fd, file_size, 0u, sizeof(hbuf), hbuf) != XNF8_OK) {
                 close(fd);
                 return XNF8_ERR_IO;
             }
@@ -1187,7 +1211,7 @@ int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
     }
 
     xnf8_header_t h;
-    int rc = xnf8_parse_header(hbuf, (uint64_t)st.st_size, &h);
+    int rc = xnf8_parse_header(hbuf, file_size, &h);
     if (rc != XNF8_OK) {
         close(fd);
         return rc;
@@ -1206,7 +1230,7 @@ int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
         return XNF8_ERR_NOMEM;
     }
     if (is_direct) {
-        rc = pread_aligned_direct(fd, (uint64_t)st.st_size, h.index_off, idx_count * 4u, raw_idx);
+        rc = pread_aligned_direct(fd, file_size, h.index_off, idx_count * 4u, raw_idx);
     } else {
         rc = pread_all(fd, raw_idx, idx_count * 4u, h.index_off);
     }
@@ -1222,7 +1246,7 @@ int xnf8_open_ex(const char *path, uint32_t open_flags, xnf8_file_t *xf) {
     xf->fd = fd;
     xf->hdr = h;
     xf->sector_off = idx;
-    xf->file_size = (uint64_t)st.st_size;
+    xf->file_size = file_size;
     xf->open_flags = open_flags;
     xf->is_direct = is_direct;
     return XNF8_OK;
@@ -1355,7 +1379,7 @@ int xnf8_verify_engram_pair(
     int rc = xnf8_open(xnf8_path, &xf);
     if (rc != XNF8_OK) return rc;
 
-    int in_fd = open(in_bin_path, O_RDONLY);
+    int in_fd = open(in_bin_path, O_RDONLY | O_BINARY);
     if (in_fd < 0) {
         xnf8_close(&xf);
         return XNF8_ERR_IO;
@@ -2083,7 +2107,7 @@ int xnf8_merge_shards(
         return XNF8_ERR_NOMEM;
     }
 
-    int out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    int out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY | O_BINARY, 0644);
     if (out_fd < 0) {
         free(out_sector_off);
         xnf8_close(&r1);

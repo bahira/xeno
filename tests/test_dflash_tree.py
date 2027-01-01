@@ -604,3 +604,459 @@ def test_hybrid_conv_kv_chunk_grid_invariance():
     print(f"chunk_grid_invariance: max_conv_err={max_conv_err:.3e} max_attn_err={max_attn_err:.3e}")
 
 
+def test_survival_stop_model_json_roundtrip_and_hostile_rejections():
+    import json
+    from xeno_py.dflash_tree import (
+        STOP_MAX_POS,
+        STOP_N_FEAT,
+        SurvivalStopModel,
+        survival_predict,
+    )
+
+    default_m = SurvivalStopModel.default()
+    assert default_m.blend == 0.0
+    assert len(default_m.weights) == STOP_MAX_POS
+    assert all(len(r) == STOP_N_FEAT for r in default_m.weights)
+    assert len(default_m.bias) == STOP_MAX_POS
+
+    # Uncalibrated default gracefully equals clamped q_base.
+    conf = [0.95, 0.80, 0.50]
+    for qb, exp in [(0.73, 0.73), (0.0, 0.0), (1.0, 1.0), (-0.4, 0.0), (1.6, 1.0), (float("nan"), 0.5)]:
+        got = survival_predict(default_m, 1, conf, None, len(conf), 0.6, qb, 0.8, 40, 0.95)
+        assert got == exp
+
+    raw_def = default_m.to_json()
+    re_def = SurvivalStopModel.from_json(raw_def)
+    assert re_def == default_m
+
+    # Calibrated non-trivial round-trip (also bytes input).
+    weights = [[0.01 * (r * STOP_N_FEAT + c - 20) for c in range(STOP_N_FEAT)] for r in range(STOP_MAX_POS)]
+    bias = [-0.3, -0.1, 0.0, 0.2, 0.4]
+    cal = SurvivalStopModel(
+        weights=weights,
+        bias=bias,
+        blend=0.65,
+        q_prior=0.58,
+        q_decay_tau=12.5,
+        temp_floor=0.65,
+        top_k_scale=1.15,
+    )
+    assert SurvivalStopModel.from_json(cal.to_json().encode("utf-8")) == cal
+
+    base = json.loads(cal.to_json())
+    hostile_dicts = []
+
+    def _mutate(**kwargs):
+        d = json.loads(json.dumps(base))
+        d.update(kwargs)
+        hostile_dicts.append(json.dumps(d))
+
+    # Wrong dims.
+    _mutate(weights=weights[:-1])
+    _mutate(weights=weights + [[0.0] * STOP_N_FEAT])
+    _mutate(weights=[row[:-1] for row in weights])
+    _mutate(weights=[row + [0.0] for row in weights])
+    _mutate(bias=bias[:-1])
+    _mutate(bias=bias + [0.0])
+
+    # Out-of-range scalars.
+    _mutate(blend=1.5)
+    _mutate(blend=-0.01)
+    _mutate(q_prior=1.01)
+    _mutate(q_prior=-0.1)
+    _mutate(q_decay_tau=-1.0)
+    _mutate(temp_floor=-0.05)
+    _mutate(top_k_scale=0.0)
+    _mutate(top_k_scale=-1.0)
+
+    # Bool-as-number rejections.
+    _mutate(blend=True)
+    _mutate(q_prior=False)
+    bad_w_bool = json.loads(json.dumps(weights))
+    bad_w_bool[2][3] = True
+    _mutate(weights=bad_w_bool)
+    bad_b_bool = list(bias)
+    bad_b_bool[1] = False
+    _mutate(bias=bad_b_bool)
+
+    # Missing / extra keys.
+    missing_d = dict(base)
+    del missing_d["blend"]
+    hostile_dicts.append(json.dumps(missing_d))
+    extra_d = dict(base)
+    extra_d["unknown_field"] = 1.0
+    hostile_dicts.append(json.dumps(extra_d))
+
+    # Non-finite JSON constants, malformed JSON, non-object root.
+    hostile_raw = hostile_dicts + [
+        cal.to_json().replace('"blend": 0.65', '"blend": NaN'),
+        cal.to_json().replace('"blend": 0.65', '"blend": Infinity'),
+        cal.to_json().replace('"blend": 0.65', '"blend": -Infinity'),
+        "{not valid json",
+        "[1, 2, 3]",
+        '"hello"',
+        "null",
+    ]
+    for bad in hostile_raw:
+        with pytest.raises(ValueError):
+            SurvivalStopModel.from_json(bad)
+
+    with pytest.raises(ValueError):
+        SurvivalStopModel.from_json(12345)  # type: ignore[arg-type]
+
+
+def test_survival_stop_q_age_and_regime_temp_c99_parity():
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    from xeno_py.dflash_tree import (
+        STOP_MAX_POS,
+        STOP_N_FEAT,
+        SurvivalStopModel,
+        q_age_relax,
+        regime_draft_temp,
+        survival_choose_depth,
+        survival_predict,
+    )
+
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not installed")
+
+    rng = np.random.default_rng(2026)
+    weights = rng.normal(0.0, 0.35, size=(STOP_MAX_POS, STOP_N_FEAT)).tolist()
+    bias = rng.normal(0.0, 0.4, size=(STOP_MAX_POS,)).tolist()
+    model = SurvivalStopModel(
+        weights=weights,
+        bias=bias,
+        blend=0.65,
+        q_prior=0.55,
+        q_decay_tau=16.0,
+        temp_floor=0.70,
+        top_k_scale=1.12,
+    )
+    ext_model = SurvivalStopModel(
+        weights=[[0.0] * STOP_N_FEAT for _ in range(STOP_MAX_POS)],
+        bias=[100.0, -100.0, 20.0, -20.0, 0.0],
+        blend=1.0,
+        q_prior=0.55,
+        q_decay_tau=16.0,
+        temp_floor=0.70,
+        top_k_scale=1.0,
+    )
+
+    q_age_cases = [
+        (0.90, 0.55, 0, 16.0),
+        (0.90, 0.55, 1, 16.0),
+        (0.90, 0.55, 8, 16.0),
+        (0.15, 0.60, 24, 10.0),
+        (0.80, 0.55, 50, 0.0),
+        (0.80, 0.55, 50, -4.0),
+        (0.80, 0.55, 50, float("inf")),
+        (0.80, 0.55, 50, float("nan")),
+        (float("nan"), 0.52, 7, 16.0),
+        (float("nan"), float("nan"), 7, 16.0),
+        (1.7, -0.3, 0, 16.0),
+        (1.7, -0.3, 500, 16.0),
+    ]
+    temp_cases = [
+        (0.0, 40, 0.70, 0.85),
+        (-0.5, 40, 0.70, 0.85),
+        (float("nan"), 40, 0.70, 0.85),
+        (float("-inf"), 40, 0.70, 0.85),
+        (0.5, 0, 0.70, 1.5),
+        (1.0, 0, 0.70, 1.5),
+        (1.0, 40, 0.70, 1.25),
+        (0.5, 40, 0.70, 1.1),
+        (0.4, 40, -1.0, -2.0),
+        (0.4, 40, float("nan"), float("inf")),
+    ]
+
+    conf_curves = [
+        [0.98, 0.96, 0.94, 0.90, 0.85, 0.80, 0.75],
+        [0.99, 0.50, 0.20, 0.10, 0.05],
+        [0.0, 1.0, float("nan"), -0.5, 1.5],
+        [0.70, 0.72, 0.68],
+    ]
+    margin_curves = [
+        [2.5, 2.0, 1.5, 1.2, 0.4, -0.5, float("nan")],
+        None,
+        [0.0, 3.2, float("inf"), -1.0, 0.7],
+        [0.5, 0.6, 0.4],
+    ]
+    predict_cases = [
+        # (model_id: 0=cal, 1=ext, 2=default, 3=null, curve_idx, step_j, q_ema, q_base, temp, top_k, top_p)
+        (0, 0, 0, 0.85, 0.70, 0.6, 20, 0.90),
+        (0, 0, 1, 0.85, 0.70, 0.6, 20, 0.90),
+        (0, 0, 4, 0.85, 0.70, 0.6, 20, 0.90),
+        (0, 0, 6, 0.85, 0.70, 6.5, 0, 1.20),
+        (0, 1, 2, 0.40, 0.55, -1.0, 50, -0.10),
+        (0, 2, 2, float("nan"), 0.50, float("nan"), 10, float("nan")),
+        (0, 2, 4, 0.0, 1.0, 0.9, 1, 0.95),
+        (1, 0, 0, 0.5, 0.5, 0.0, 0, 1.0),
+        (1, 0, 1, 0.5, 0.5, 0.0, 0, 1.0),
+        (2, 0, 2, 0.8, 0.73, 0.7, 32, 0.9),
+        (3, 0, 2, 0.8, 0.42, 0.7, 32, 0.9),
+        (0, 3, 5, 0.6, 0.61, 0.5, 16, 0.9),  # step_j >= n_steps guard
+    ]
+    depth_cases = [
+        (0, 0, 0.85, 0.70, 0.6, 20, 0.90, 100.0, 12.0),
+        (0, 1, 0.55, 0.45, 0.8, 40, 0.95, 120.0, 18.0),
+        (0, 2, 0.30, 0.35, 1.0, 0, 1.0, 80.0, 35.0),
+        (2, 0, 0.90, 0.05, 0.6, 20, 0.90, 100.0, 40.0),
+        (3, 3, 0.70, 0.70, 0.5, 10, 0.90, 100.0, 10.0),
+    ]
+
+    def _c_dbl(v: float) -> str:
+        if np.isnan(v):
+            return "NAN"
+        if np.isinf(v):
+            return "INFINITY" if v > 0 else "-INFINITY"
+        return repr(float(v))
+
+    def _c_arr(name: str, vals: list[float]) -> str:
+        return f"static const double {name}[] = {{{', '.join(_c_dbl(v) for v in vals)}}};"
+
+    c_lines = [
+        "#include <math.h>",
+        "#include <stdint.h>",
+        "#include <stdio.h>",
+        '#include "xeno_dflash_tree.h"',
+        "int main(void) {",
+        "    XenoSurvivalStopModel m_cal;",
+        "    xeno_df_stop_model_init_default(&m_cal);",
+        f"    m_cal.blend = {_c_dbl(model.blend)};",
+        f"    m_cal.q_prior = {_c_dbl(model.q_prior)};",
+        f"    m_cal.q_decay_tau = {_c_dbl(model.q_decay_tau)};",
+        f"    m_cal.temp_floor = {_c_dbl(model.temp_floor)};",
+        f"    m_cal.top_k_scale = {_c_dbl(model.top_k_scale)};",
+    ]
+    for r in range(STOP_MAX_POS):
+        c_lines.append(f"    m_cal.bias[{r}] = {_c_dbl(bias[r])};")
+        for col in range(STOP_N_FEAT):
+            c_lines.append(f"    m_cal.weights[{r}][{col}] = {_c_dbl(weights[r][col])};")
+    c_lines += [
+        "    XenoSurvivalStopModel m_ext;",
+        "    xeno_df_stop_model_init_default(&m_ext);",
+        "    m_ext.blend = 1.0;",
+    ]
+    for r in range(STOP_MAX_POS):
+        c_lines.append(f"    m_ext.bias[{r}] = {_c_dbl(ext_model.bias[r])};")
+    c_lines += [
+        "    XenoSurvivalStopModel m_def;",
+        "    xeno_df_stop_model_init_default(&m_def);",
+        "    const XenoSurvivalStopModel *models[4] = {&m_cal, &m_ext, &m_def, NULL};",
+    ]
+    for idx, curve in enumerate(conf_curves):
+        c_lines.append(f"    {_c_arr(f'conf_{idx}', curve)}")
+    for idx, mc in enumerate(margin_curves):
+        if mc is not None:
+            c_lines.append(f"    {_c_arr(f'marg_{idx}', mc)}")
+    c_lines.append("    printf(\"{\\\"q_age\\\":[\");")
+    for i, (qe, qp, rs, tau) in enumerate(q_age_cases):
+        sep = "," if i else ""
+        c_lines.append(
+            f"    printf(\"{sep}%.17g\", xeno_df_q_age_relax({_c_dbl(qe)}, {_c_dbl(qp)}, {rs}u, {_c_dbl(tau)}));"
+        )
+    c_lines.append("    printf(\"],\\\"temp\\\":[\");")
+    for i, (rt, tk, tf, sc) in enumerate(temp_cases):
+        sep = "," if i else ""
+        c_lines.append(
+            f"    printf(\"{sep}%.17g\", xeno_df_regime_draft_temp({_c_dbl(rt)}, {tk}u, {_c_dbl(tf)}, {_c_dbl(sc)}));"
+        )
+    c_lines.append("    printf(\"],\\\"pred\\\":[\");")
+    for i, (mid, ci, sj, qe, qb, tm, tk, tp) in enumerate(predict_cases):
+        sep = "," if i else ""
+        mptr = "NULL" if margin_curves[ci] is None else f"marg_{ci}"
+        ns = len(conf_curves[ci])
+        c_lines.append(
+            f"    printf(\"{sep}%.17g\", xeno_df_survival_predict("
+            f"models[{mid}], {sj}u, conf_{ci}, {mptr}, {ns}u, "
+            f"{_c_dbl(qe)}, {_c_dbl(qb)}, {_c_dbl(tm)}, {tk}u, {_c_dbl(tp)}));"
+        )
+    c_lines.append("    printf(\"],\\\"depth\\\":[\");")
+    for i, (mid, ci, qe, qb, tm, tk, tp, bc, sc) in enumerate(depth_cases):
+        sep = "," if i else ""
+        mptr = "NULL" if margin_curves[ci] is None else f"marg_{ci}"
+        ns = len(conf_curves[ci])
+        c_lines.append(
+            f"    {{ double et = 0.0; uint32_t dk = xeno_df_survival_choose_depth("
+            f"models[{mid}], conf_{ci}, {mptr}, {ns}u, "
+            f"{_c_dbl(qe)}, {_c_dbl(qb)}, {_c_dbl(tm)}, {tk}u, {_c_dbl(tp)}, "
+            f"{_c_dbl(bc)}, {_c_dbl(sc)}, &et); "
+            f"printf(\"{sep}[%u,%.17g]\", dk, et); }}"
+        )
+    c_lines += ["    printf(\"]}\\n\");", "    return 0;", "}"]
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="xeno_stop_parity_"))
+    try:
+        src = tmp_dir / "parity.c"
+        exe = tmp_dir / "parity.exe"
+        src.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
+        subprocess.run(
+            [
+                gcc,
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-ffp-contract=off",
+                "-DNDEBUG",
+                f"-I{REPO / 'core'}",
+                str(src),
+                "-o",
+                str(exe),
+                "-lm",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+        got_c = json.loads(proc.stdout)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    py_models = [model, ext_model, SurvivalStopModel.default(), None]
+    max_diff = 0.0
+
+    for i, args in enumerate(q_age_cases):
+        pv = q_age_relax(*args)
+        diff = abs(pv - got_c["q_age"][i])
+        max_diff = max(max_diff, diff)
+        assert diff < 1e-12, f"q_age[{i}] diff={diff}: py={pv} c={got_c['q_age'][i]}"
+
+    for i, args in enumerate(temp_cases):
+        pv = regime_draft_temp(*args)
+        diff = abs(pv - got_c["temp"][i])
+        max_diff = max(max_diff, diff)
+        assert diff < 1e-12, f"temp[{i}] diff={diff}: py={pv} c={got_c['temp'][i]}"
+
+    for i, (mid, ci, sj, qe, qb, tm, tk, tp) in enumerate(predict_cases):
+        pv = survival_predict(
+            py_models[mid], sj, conf_curves[ci], margin_curves[ci], len(conf_curves[ci]), qe, qb, tm, tk, tp
+        )
+        diff = abs(pv - got_c["pred"][i])
+        max_diff = max(max_diff, diff)
+        assert diff < 1e-12, f"pred[{i}] diff={diff}: py={pv} c={got_c['pred'][i]}"
+
+    for i, (mid, ci, qe, qb, tm, tk, tp, bc, sc) in enumerate(depth_cases):
+        pk, pe = survival_choose_depth(
+            py_models[mid], conf_curves[ci], margin_curves[ci], len(conf_curves[ci]), qe, qb, tm, tk, tp, bc, sc
+        )
+        ck, ce = got_c["depth"][i]
+        assert pk == ck, f"depth[{i}] k mismatch: py={pk} c={ck}"
+        diff = abs(pe - ce)
+        max_diff = max(max_diff, diff)
+        assert diff < 1e-12, f"depth[{i}] e_tok diff={diff}: py={pe} c={ce}"
+
+    print(f"survival_c99_parity: max_abs_diff={max_diff:.3e}")
+
+
+def test_json_shadow_suffix_drafter_falsification():
+    from xeno_py.dflash_tree import JsonShadowSuffixDrafter, SuffixAutomatonDrafter
+
+    source = 'def solve(x):\n    return "ok"\n    # end\tnow\\done'
+    escaped_query = 'def solve(x):\\n    return \\"'
+    expected_tail = 'ok\\"\\n    # end\\tnow\\\\done'
+
+    # 1. Prove raw SuffixAutomatonDrafter fails to match escaped suffix & misses ok\".
+    raw_only = SuffixAutomatonDrafter(max_branches=3, max_depth=8)
+    raw_only.extend_many(source.encode("utf-8"))
+    raw_mlen, _ = raw_only.longest_suffix_match(escaped_query.encode("utf-8"))
+    assert raw_mlen < len(escaped_query), f"raw unexpectedly matched full escaped query: {raw_mlen}"
+
+    raw_cur = escaped_query.encode("utf-8")
+    raw_recovered = bytearray()
+    for _ in range(4):
+        sc = raw_only.continuation_scores(raw_cur, max_len=32)
+        if not sc:
+            break
+        nxt = max(sc.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+        raw_recovered.append(nxt)
+        raw_cur = raw_cur + bytes([nxt])
+    assert raw_recovered.decode("utf-8", errors="replace") != 'ok\\"'
+
+    # 2. JsonShadowSuffixDrafter stays lazy on raw queries, flips True on escaped query,
+    #    and recovers 100% of the escaped continuation.
+    drafter = JsonShadowSuffixDrafter(max_branches=3, max_depth=8)
+    drafter.extend_text(source)
+    assert drafter.has_shadow_built is False
+
+    # Raw match in auto mode must NOT build shadow SAM.
+    raw_scores = drafter.continuation_scores('def solve(x):\n    return "', json_mode="auto")
+    assert drafter.has_shadow_built is False
+    assert max(raw_scores.items(), key=lambda kv: kv[1])[0] == ord("o")
+
+    # Explicit json_mode=False must NOT build shadow SAM.
+    _ = drafter.continuation_scores(escaped_query, json_mode=False)
+    assert drafter.has_shadow_built is False
+
+    # Auto mode on JSON-escaped suffix lazily builds shadow SAM and recovers 100% of continuation.
+    cur = escaped_query
+    recovered_chars = []
+    for step in range(len(expected_tail)):
+        sc = drafter.continuation_scores(cur, json_mode="auto", max_len=32)
+        if step == 0:
+            assert drafter.has_shadow_built is True
+        assert sc, f"shadow returned empty scores at step {step}"
+        nxt = max(sc.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+        ch = chr(nxt)
+        recovered_chars.append(ch)
+        cur += ch
+    recovered = "".join(recovered_chars)
+    assert recovered == expected_tail
+    assert recovered.startswith('ok\\"')
+
+    # 3. draft_tree() returns a valid connected DraftTree recovering escaped continuation.
+    tree = drafter.draft_tree(escaped_query, k=16, json_mode="auto", max_depth=4)
+    _assert_tree_invariants(tree)
+    assert len(tree) == 5  # root + 'o', 'k', '\\', '"'
+    assert bytes(tree.token_ids[1:].tolist()).decode("utf-8") == 'ok\\"'
+
+    # 4. extend_text invalidates shadow lazily; json_mode=True forces rebuild.
+    drafter.extend_text("\n# more\ttext")
+    assert drafter.has_shadow_built is False
+    sc_forced = drafter.continuation_scores("more\\t", json_mode=True)
+    assert drafter.has_shadow_built is True
+    assert max(sc_forced.items(), key=lambda kv: kv[1])[0] == ord("t")
+
+    # 5. extend_tokens invalidates shadow and handles split multi-byte UTF-8.
+    drafter.extend_tokens("🔥".encode("utf-8")[:2])
+    assert drafter.has_shadow_built is False
+    drafter.extend_tokens("🔥".encode("utf-8")[2:])
+    assert drafter.has_shadow_built is False
+    t_tree = drafter.draft_tree("more\\ttext", k=8, json_mode=True, max_depth=4)
+    _assert_tree_invariants(t_tree)
+
+    # 6. Custom encode_fn/decode_fn and error guard when decode_fn omitted for token segments.
+    def enc_fn(s: str):
+        return [ord(ch) + 10 for ch in s]
+
+    def dec_fn(toks):
+        return "".join(chr(int(t) - 10) for t in toks)
+
+    custom = JsonShadowSuffixDrafter(encode_fn=enc_fn, decode_fn=dec_fn)
+    custom.extend_text('a\n"b"')
+    assert custom.has_shadow_built is False
+    c_sc = custom.continuation_scores('a\\n\\"', json_mode="auto")
+    assert custom.has_shadow_built is True
+    assert max(c_sc.items(), key=lambda kv: kv[1])[0] == ord("b") + 10
+
+    no_dec = JsonShadowSuffixDrafter(encode_fn=enc_fn)
+    no_dec.extend_tokens([107, 108])
+    with pytest.raises(ValueError, match="decode_fn"):
+        no_dec.continuation_scores("a", json_mode=True)
+
+    with pytest.raises(ValueError, match="json_mode"):
+        drafter.continuation_scores("a", json_mode="invalid")
+
+    print(
+        f"json_shadow_falsification: raw_mlen={raw_mlen}/{len(escaped_query)} "
+        f"raw_rec={raw_recovered.decode('utf-8', errors='replace')!r} "
+        f"shadow_rec={recovered!r}"
+    )
+
+

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -156,6 +160,7 @@ def test_sound_bounds_zero_violations() -> None:
 
     t_eval = T - 1
     tighter = 0
+    bucket_tighter = 0
     for _ in range(500):
         q = _rand_vec(rng, d, 2.5)
         q0 = apply_rope(q, -t_eval, cache.theta)
@@ -173,7 +178,18 @@ def test_sound_bounds_zero_violations() -> None:
             ub_b = cache.bucket_upper_bound(bk, q0, t_eval)
             exact_max = max(dot(q, keys[j]) * inv_sqrt_d for j in range(bk.start, bk.end))
             assert ub_b >= exact_max
+            so2_sum = 0.0
+            for m, th in enumerate(cache.theta):
+                rq = math.hypot(q0[2 * m], q0[2 * m + 1])
+                rk = bk.r_pair_max[m]
+                sl = (1e-11 + 1e-14 * (t_eval * abs(th) + 1.0)) * rq * (rk + 1.0) + 1e-12
+                so2_sum += rq * rk + sl
+            so2_b = so2_sum * inv_sqrt_d
+            so2_b += abs(so2_b) * 1e-12 + 1e-12
+            if ub_b < so2_b - 1e-6:
+                bucket_tighter += 1
     assert tighter > 0
+    assert bucket_tighter > 0
 
 
 def test_certified_cumulant_gate_blocks_blowup() -> None:
@@ -196,6 +212,264 @@ def test_certified_cumulant_gate_blocks_blowup() -> None:
     assert all(math.isfinite(v) for v in res_hi.outputs[0])
 
 
+def test_rem_certified_gate_regimes() -> None:
+    d, S, B, W_B, k, T = 16, 0, 8, 1, 0, 24
+    low_theta = [1e-4 * (m + 1) for m in range(d // 2)]
+    cache = DyadicKVCache(
+        DyadicKVConfig(
+            d=d, S=S, B=B, W_B=W_B, k=k, theta=low_theta,
+            use_quant=False, use_retrieval=False, use_memory=True,
+            gate_mode=GateMode.REM_CERTIFIED,
+        )
+    )
+    for t in range(T):
+        k0 = [(-1.0 if ((t & i).bit_count() & 1) else 1.0) if t < 16 else 0.25 for i in range(d)]
+        kt = apply_rope(k0, t, low_theta)
+        vt = [1.0 if i == (t % d) else 0.0 for i in range(d)]
+        cache.push(kt, vt)
+
+    q_lo = [1.0] * d
+    q_mid = [4.0] * d
+    q_hi = [20.0] * d
+
+    res_lo = cache.query([q_lo])
+    assert len(res_lo.residual_buckets) == 1 and res_lo.residual_buckets[0].m == 16
+    assert res_lo.gates_active == 1 and res_lo.gates_blocked == 0
+    assert 0.0 < res_lo.residual_buckets[0].delta_b <= math.log(16.0)
+    assert res_lo.residual_buckets[0].mean_logit + res_lo.residual_buckets[0].delta_b <= res_lo.residual_buckets[0].ub_b + 1e-12
+
+    cache.cfg.gate_mode = GateMode.CERTIFIED
+    res_mid_cert = cache.query([q_mid])
+    assert res_mid_cert.gates_active == 1 and res_mid_cert.gates_blocked == 0
+    assert res_mid_cert.residual_buckets[0].delta_b > math.log(16.0)
+    assert res_mid_cert.residual_buckets[0].mean_logit + res_mid_cert.residual_buckets[0].delta_b <= res_mid_cert.residual_buckets[0].ub_b + 1e-12
+
+    cache.cfg.gate_mode = GateMode.REM_CERTIFIED
+    res_mid_rem = cache.query([q_mid])
+    assert res_mid_rem.gates_active == 0 and res_mid_rem.gates_blocked == 1
+    assert res_mid_rem.residual_buckets[0].gate == 0
+    assert res_mid_rem.residual_buckets[0].delta_b == 0.0
+    assert all(math.isfinite(v) for v in res_mid_rem.outputs[0])
+
+    res_hi = cache.query([q_hi])
+    assert res_hi.gates_active == 0 and res_hi.gates_blocked == 1
+    assert res_hi.residual_buckets[0].delta_b == 0.0
+
+    # m == 1 edge case: rem_cap == 0.0
+    c1 = DyadicKVCache(
+        DyadicKVConfig(
+            d=d, S=0, B=1, W_B=1, k=0, theta=low_theta,
+            use_quant=False, use_retrieval=False, use_memory=True,
+            gate_mode=GateMode.REM_CERTIFIED,
+        )
+    )
+    for _ in range(2):
+        c1.push([1.0 + 0.5 * i for i in range(d)], [1.0] * d)
+    r1 = c1.query([q_mid])
+    assert len(r1.residual_buckets) == 1 and r1.residual_buckets[0].m == 1
+    assert r1.residual_buckets[0].delta_b == 0.0
+    assert r1.gates_active + r1.gates_blocked == 1
+    assert all(math.isfinite(v) for v in r1.outputs[0])
+
+
+def test_c99_python_parity_rem_and_bucket_ub() -> None:
+    gcc_path = shutil.which("gcc")
+    if gcc_path is None:
+        pytest.skip("gcc not found on PATH")
+    if os.name == "nt":
+        gcc_dir = os.path.dirname(gcc_path)
+        if os.path.isdir(gcc_dir):
+            os.add_dll_directory(gcc_dir)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    c_wrapper = r"""
+#include "xeno_dyadic_kv.h"
+#ifdef _WIN32
+#define TEXP __declspec(dllexport)
+#else
+#define TEXP
+#endif
+
+TEXP int run_case(
+    uint32_t d, uint32_t S, uint32_t B, uint32_t W_B, uint32_t k,
+    const double *theta, int use_quant, int use_ret, int gate_mode,
+    const float *keys, const float *vals, uint32_t T,
+    const float *q, uint32_t n_q,
+    float *out_y, uint32_t *out_active, uint32_t *out_blocked,
+    double *out_max_delta, double *out_max_ub, uint32_t *out_n_res
+) {
+    XenoDkvConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.d = d; cfg.S = S; cfg.B = B; cfg.W_B = W_B; cfg.k = k;
+    cfg.theta = theta; cfg.use_quant = use_quant; cfg.use_retrieval = use_ret;
+    cfg.use_memory = 1; cfg.gate_mode = gate_mode;
+    cfg.quant_bits_kv = 3u; cfg.quant_bits_desc = 4u;
+    XenoDkvCache cache;
+    int rc = xeno_dkv_init(&cache, &cfg);
+    if (rc != XENO_DKV_OK) return rc;
+    for (uint32_t t = 0u; t < T; ++t) {
+        rc = xeno_dkv_push(&cache, keys + (size_t)t * d, vals + (size_t)t * d, NULL);
+        if (rc != XENO_DKV_OK) { xeno_dkv_free(&cache); return rc; }
+    }
+    XenoDkvStepStats st;
+    memset(&st, 0, sizeof(st));
+    rc = xeno_dkv_query(&cache, q, n_q, -1, out_y, &st);
+    if (rc == XENO_DKV_OK) {
+        *out_active = st.gates_active;
+        *out_blocked = st.gates_blocked;
+        *out_max_delta = st.max_delta_b;
+        *out_max_ub = st.max_bucket_ub;
+        *out_n_res = st.n_residuals;
+    }
+    xeno_dkv_free(&cache);
+    return rc;
+}
+"""
+    td = Path(tempfile.mkdtemp(prefix="xeno_dkv_parity_"))
+    try:
+        ext = ".dll" if os.name == "nt" else ".so"
+        src = td / "parity.c"
+        lib_path = td / f"libparity{ext}"
+        src.write_text(c_wrapper, encoding="utf-8", newline="\n")
+        cmd = [
+            "gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-ffp-contract=off", "-DNDEBUG", "-shared",
+            f"-I{repo_root / 'core'}", str(src), "-o", str(lib_path), "-lm",
+        ]
+        if os.name != "nt":
+            cmd.insert(1, "-fPIC")
+        subprocess.check_call(cmd)
+        lib = ctypes.CDLL(str(lib_path))
+        lib.run_case.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.run_case.restype = ctypes.c_int
+
+        def check_parity(
+            d: int, S: int, B: int, W_B: int, k: int,
+            theta: list[float], use_quant: bool, use_ret: bool, gate_mode: GateMode,
+            keys_list: list[list[float]], vals_list: list[list[float]], qs_list: list[list[float]],
+        ) -> None:
+            T = len(keys_list)
+            n_q = len(qs_list)
+            keys_f = [float(ctypes.c_float(v).value) for row in keys_list for v in row]
+            vals_f = [float(ctypes.c_float(v).value) for row in vals_list for v in row]
+            qs_f = [float(ctypes.c_float(v).value) for row in qs_list for v in row]
+            keys_c = (ctypes.c_float * len(keys_f))(*keys_f)
+            vals_c = (ctypes.c_float * len(vals_f))(*vals_f)
+            qs_c = (ctypes.c_float * len(qs_f))(*qs_f)
+            th_c = (ctypes.c_double * len(theta))(*theta)
+            y_c = (ctypes.c_float * (n_q * d))()
+            act_c, blk_c, nres_c = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32()
+            md_c, mub_c = ctypes.c_double(), ctypes.c_double()
+            rc = lib.run_case(
+                d, S, B, W_B, k, th_c, int(use_quant), int(use_ret), int(gate_mode),
+                keys_c, vals_c, T, qs_c, n_q, y_c,
+                ctypes.byref(act_c), ctypes.byref(blk_c),
+                ctypes.byref(md_c), ctypes.byref(mub_c), ctypes.byref(nres_c),
+            )
+            assert rc == 0
+
+            py_cache = DyadicKVCache(
+                DyadicKVConfig(
+                    d=d, S=S, B=B, W_B=W_B, k=k, theta=theta,
+                    use_quant=use_quant, use_retrieval=use_ret, use_memory=True,
+                    gate_mode=gate_mode,
+                )
+            )
+            for t in range(T):
+                py_cache.push(keys_f[t * d : (t + 1) * d], vals_f[t * d : (t + 1) * d])
+            res = py_cache.query([qs_f[h * d : (h + 1) * d] for h in range(n_q)])
+
+            assert len(res.residual_buckets) == nres_c.value
+            assert res.gates_active == act_c.value
+            assert res.gates_blocked == blk_c.value
+            assert math.isclose(res.max_delta_b, md_c.value, rel_tol=1e-11, abs_tol=1e-12)
+            assert math.isclose(res.max_bucket_ub, mub_c.value, rel_tol=1e-11, abs_tol=1e-12)
+            for h in range(n_q):
+                for i in range(d):
+                    assert math.isclose(res.outputs[h][i], float(y_c[h * d + i]), rel_tol=1e-5, abs_tol=1e-5)
+
+        # 1. Deterministic REM_CERTIFIED vs CERTIFIED regimes
+        d = 16
+        low_theta = [1e-4 * (m + 1) for m in range(d // 2)]
+        keys_det, vals_det = [], []
+        for t in range(24):
+            k0 = [(-1.0 if ((t & i).bit_count() & 1) else 1.0) if t < 16 else 0.25 for i in range(d)]
+            keys_det.append(apply_rope(k0, t, low_theta))
+            vals_det.append([1.0 if i == (t % d) else 0.0 for i in range(d)])
+        for q_scale in (1.0, 4.0, 20.0):
+            for gm in (GateMode.CERTIFIED, GateMode.REM_CERTIFIED):
+                check_parity(d, 0, 8, 1, 0, low_theta, False, False, gm, keys_det, vals_det, [[q_scale] * d])
+
+        # 2. m == 1 boundary under REM_CERTIFIED
+        check_parity(d, 0, 1, 1, 0, low_theta, False, False, GateMode.REM_CERTIFIED,
+                     [[1.0 + 0.5 * i for i in range(d)]] * 2, [[1.0] * d] * 2, [[4.0] * d])
+
+        # 3. Random mixed low/high-freq RoPE sequence with retrieval + quantization
+        rng = random.Random(31415)
+        std_theta = [10000.0 ** (-2.0 * m / d) for m in range(d // 2)]
+        mu = _rand_vec(rng, d, 2.5)
+        keys_r = [apply_rope([mu[i] + rng.gauss(0.0, 0.7) for i in range(d)], t, std_theta) for t in range(70)]
+        vals_r = [_rand_vec(rng, d, 1.0) for _ in range(70)]
+        qs_r = [_rand_vec(rng, d, 1.5) for _ in range(3)]
+        check_parity(d, 2, 7, 2, 2, std_theta, True, True, GateMode.REM_CERTIFIED, keys_r, vals_r, qs_r)
+        check_parity(d, 2, 7, 2, 2, std_theta, True, True, GateMode.CERTIFIED, keys_r, vals_r, qs_r)
+        check_parity(d, 2, 7, 2, 2, std_theta, True, True, GateMode.REM_COV1, keys_r, vals_r, qs_r)
+        check_parity(d, 2, 7, 2, 2, std_theta, False, True, GateMode.REM_COV1, keys_r, vals_r, qs_r)
+
+        # 4. Correlated keys/values + extreme query norm (exercises v_min/v_max clipping & sinc attenuation)
+        keys_c, vals_c = [], []
+        for t in range(48):
+            v = [rng.gauss(0.0, 1.5) for _ in range(d)]
+            k0 = [0.8 * v[i] + rng.gauss(0.0, 0.4) for i in range(d)]
+            keys_c.append(apply_rope(k0, t, std_theta))
+            vals_c.append(v)
+        check_parity(d, 2, 4, 2, 1, std_theta, False, True, GateMode.REM_COV1, keys_c, vals_c, [[x * 50.0 for x in qs_r[0]]])
+        check_parity(d, 2, 4, 2, 1, std_theta, False, True, GateMode.REM_COV1, keys_c, vals_c, [qs_r[0]])
+        check_parity(d, 2, 4, 2, 1, std_theta, False, True, GateMode.OFF, keys_c, vals_c, [qs_r[0]])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_rem_cov1_guards_and_bounds() -> None:
+    rng = random.Random(20261231)
+    d = 16
+    cache = DyadicKVCache(
+        DyadicKVConfig(
+            d=d, S=2, B=4, W_B=2, k=1, rope_base=1e6,
+            use_quant=False, use_retrieval=True, use_memory=True,
+            gate_mode=GateMode.REM_COV1,
+        )
+    )
+    for t in range(40):
+        v = [rng.gauss(0.0, 1.5) for _ in range(d)]
+        k0 = [0.8 * v[i] + rng.gauss(0.0, 0.4) for i in range(d)]
+        cache.push(apply_rope(k0, t, cache.theta), v)
+    q_hi = [rng.gauss(0.0, 200.0) for _ in range(d)]
+    res = cache.query([q_hi])
+    assert res.mass_total == 40
+    assert res.max_delta_b == 0.0
+    assert res.gates_active + res.gates_blocked == len(res.residual_buckets)
+    for rb in res.residual_buckets:
+        assert rb.delta_b == 0.0
+        assert rb.logit_no_m <= rb.ub_b + 1e-12
+    assert all(math.isfinite(x) and abs(x) < 1e2 for x in res.outputs[0])
+
+    # Mutating a mode-0 cache to REM_COV1 fails closed.
+    c0 = DyadicKVCache(DyadicKVConfig(d=d, S=2, B=4, W_B=2, k=1, gate_mode=GateMode.OFF))
+    for _ in range(16):
+        c0.push(_rand_vec(rng, d), _rand_vec(rng, d))
+    c0.cfg.gate_mode = GateMode.REM_COV1
+    with pytest.raises(ValueError):
+        c0.query([_rand_vec(rng, d)])
+
+
 def test_hostile_inputs() -> None:
     with pytest.raises(ValueError):
         DyadicKVConfig(d=0, S=0, B=4, W_B=1, k=1) and DyadicKVCache(DyadicKVConfig(d=0, S=0, B=4, W_B=1, k=1))
@@ -205,6 +479,10 @@ def test_hostile_inputs() -> None:
         DyadicKVCache(DyadicKVConfig(d=8, S=0, B=0, W_B=1, k=1))
     with pytest.raises(ValueError):
         DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=0, k=1))
+    with pytest.raises(ValueError):
+        DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=1, k=1, gate_mode=5))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        DyadicKVCache(DyadicKVConfig(d=8, S=0, B=4, W_B=1, k=1, gate_mode=-1))  # type: ignore[arg-type]
 
     cache = DyadicKVCache(DyadicKVConfig(d=8, S=2, B=4, W_B=1, k=1))
     with pytest.raises(ValueError):

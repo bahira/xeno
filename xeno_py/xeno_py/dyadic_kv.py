@@ -6,7 +6,11 @@ Pure stdlib + optional numpy (zero PyTorch at import). Matches core/xeno_dyadic_
 - Partition H_t, C_t, GQA max-pool block selection B_t, compacted pos map p_tilde_t
 - Online binary-carry dyadic merge forest M_t + inclusion-exclusion M_t (-) U_t
 - Certified Upgrade 1: Pre-RoPE Pi_B-split sound block upper bound UB_block(q_t, b)
-- Certified Upgrade 2: Certified cumulant gate g_b via SO(2)-invariant r_pair_max
+- Certified Upgrade 2: Tightened AABB-arc / SO(2)-invariant UB_b & certified /
+  REM-certified cumulant gates g_b (GateMode.CERTIFIED=2, GateMode.REM_CERTIFIED=3)
+- Opt-in GateMode.REM_COV1=4: O(d) RoPE sinc-attenuated mean logit (delta_b=0,
+  guarded <= UB_b) + exact-IE diagonal Stein cross-moment sum_kv[i] clipped to
+  bucket-level [v_min, v_max]
 """
 
 from __future__ import annotations
@@ -29,6 +33,12 @@ class GateMode(IntEnum):
     OFF = 0
     ALWAYS = 1
     CERTIFIED = 2
+    REM_CERTIFIED = 3
+    REM_COV1 = 4
+
+
+def _sinc_rad(x: float) -> float:
+    return math.sin(x) / x if abs(x) > 1e-12 else 1.0
 
 
 def _to_float_list(x: Sequence[float]) -> Vector:
@@ -219,10 +229,16 @@ class DyadicBucket:
     sum_p: float
     sum_k2: Vector
     r_pair_max: Vector
+    k0_min: Vector = field(default_factory=list)
+    k0_max: Vector = field(default_factory=list)
+    sum_kv: Vector = field(default_factory=list)
+    v_min: Vector = field(default_factory=list)
+    v_max: Vector = field(default_factory=list)
 
     def merge_same_level(self, other: "DyadicBucket") -> "DyadicBucket":
         if self.level != other.level or self.end != other.start:
             raise ValueError("Cannot merge incompatible dyadic buckets")
+        has_cov1 = bool(self.sum_kv and other.sum_kv)
         return DyadicBucket(
             level=self.level + 1,
             start=self.start,
@@ -233,6 +249,11 @@ class DyadicBucket:
             sum_p=self.sum_p + other.sum_p,
             sum_k2=vec_add(self.sum_k2, other.sum_k2),
             r_pair_max=[max(a, b) for a, b in zip(self.r_pair_max, other.r_pair_max)],
+            k0_min=[min(a, b) for a, b in zip(self.k0_min, other.k0_min)] if (self.k0_min and other.k0_min) else [],
+            k0_max=[max(a, b) for a, b in zip(self.k0_max, other.k0_max)] if (self.k0_max and other.k0_max) else [],
+            sum_kv=vec_add(self.sum_kv, other.sum_kv) if has_cov1 else [],
+            v_min=[min(a, b) for a, b in zip(self.v_min, other.v_min)] if has_cov1 else [],
+            v_max=[max(a, b) for a, b in zip(self.v_max, other.v_max)] if has_cov1 else [],
         )
 
 
@@ -325,7 +346,13 @@ class DyadicKVCache:
             raise ValueError(f"d must be positive even, got {cfg.d}")
         if cfg.S < 0 or cfg.k < 0 or cfg.B <= 0 or cfg.W_B <= 0:
             raise ValueError(f"Invalid config: {cfg}")
-        if cfg.gate_mode not in (GateMode.OFF, GateMode.ALWAYS, GateMode.CERTIFIED):
+        if cfg.gate_mode not in (
+            GateMode.OFF,
+            GateMode.ALWAYS,
+            GateMode.CERTIFIED,
+            GateMode.REM_CERTIFIED,
+            GateMode.REM_COV1,
+        ):
             raise ValueError(f"Invalid gate_mode: {cfg.gate_mode}")
         if not (1 <= cfg.quant_bits_kv <= 16) or not (1 <= cfg.quant_bits_desc <= 16):
             raise ValueError("quant_bits must be in [1, 16]")
@@ -385,15 +412,44 @@ class DyadicKVCache:
         return ub + abs(ub) * 1e-12 + 1e-12
 
     def bucket_upper_bound(self, bucket: DyadicBucket, q0_t: Sequence[float], t: int) -> float:
-        """Certified Upgrade 2: SO(2)-invariant UB_b >= max_{j in b} <q_t, k_j> / sqrt(d)."""
+        """Certified Upgrade 2: Tightened AABB-arc intersected with SO(2)-invariant UB_b."""
         inv_sqrt_d = 1.0 / math.sqrt(self.cfg.d)
+        j_mid = 0.5 * (bucket.start + bucket.end - 1)
+        half_span = 0.5 * (bucket.end - 1 - bucket.start)
+        has_aabb = bool(bucket.k0_min and bucket.k0_max)
+        half_pi = math.pi / 2.0
         s = 0.0
         for m, th in enumerate(self.theta):
             i = 2 * m
-            r_q = math.sqrt(q0_t[i] * q0_t[i] + q0_t[i + 1] * q0_t[i + 1])
+            q0r, q0i = q0_t[i], q0_t[i + 1]
+            r_q = math.sqrt(q0r * q0r + q0i * q0i)
             r_k = bucket.r_pair_max[m]
-            slack = (1e-11 + 1e-14 * (t * abs(th) + 1.0)) * r_q * (r_k + 1.0) + 1e-12
-            s += r_q * r_k + slack
+            pair_ub = r_q * r_k
+            th_abs = abs(th)
+            delta = half_span * th_abs
+            if has_aabb and r_q > 0.0 and delta < half_pi:
+                lo0, lo1 = bucket.k0_min[i], bucket.k0_min[i + 1]
+                hi0, hi1 = bucket.k0_max[i], bucket.k0_max[i + 1]
+                ang = (t - j_mid) * th
+                ca, sa = math.cos(ang), math.sin(ang)
+                qt0 = ca * q0r - sa * q0i
+                qt1 = sa * q0r + ca * q0i
+                if delta == 0.0:
+                    box_ub = (qt0 * hi0 if qt0 >= 0.0 else qt0 * lo0) + (
+                        qt1 * hi1 if qt1 >= 0.0 else qt1 * lo1
+                    )
+                else:
+                    box_ub = -math.inf
+                    for v0, v1 in ((lo0, lo1), (lo0, hi1), (hi0, lo1), (hi0, hi1)):
+                        a = qt0 * v0 + qt1 * v1
+                        b = qt1 * v0 - qt0 * v1
+                        cu = _max_sinusoid_arc(a, b, delta)
+                        if cu > box_ub:
+                            box_ub = cu
+                if box_ub < pair_ub:
+                    pair_ub = box_ub
+            slack = (1e-11 + 1e-14 * (t * th_abs + 1.0)) * r_q * (r_k + 1.0) + 1e-12
+            s += pair_ub + slack
         ub = s * inv_sqrt_d
         return ub + abs(ub) * 1e-12 + 1e-12
 
@@ -404,6 +460,7 @@ class DyadicKVCache:
             _outward_up(math.sqrt(k0[2 * m] ** 2 + k0[2 * m + 1] ** 2))
             for m in range(self.cfg.d // 2)
         ]
+        use_cov1 = self.cfg.gate_mode == GateMode.REM_COV1
         bucket = DyadicBucket(
             level=0,
             start=j,
@@ -414,6 +471,11 @@ class DyadicKVCache:
             sum_p=float(j),
             sum_k2=vec_sq(k0),
             r_pair_max=r_pair,
+            k0_min=[_outward_down(x) for x in k0],
+            k0_max=[_outward_up(x) for x in k0],
+            sum_kv=[a * b for a, b in zip(k0, v)] if use_cov1 else [],
+            v_min=list(v) if use_cov1 else [],
+            v_max=list(v) if use_cov1 else [],
         )
         self.forest.append(bucket)
         while len(self.forest) >= 2 and self.forest[-1].level == self.forest[-2].level:
@@ -547,14 +609,18 @@ class DyadicKVCache:
         pos_map = build_compacted_pos_map(t, cfg.S, cfg.B, part.s_t, selected_blocks)
         p_t_tilde = pos_map[t]
 
-        raw_residuals: List[Tuple[DyadicBucket, int, Vector, Vector, float, Vector]] = []
+        use_cov1 = cfg.gate_mode == GateMode.REM_COV1
+        raw_residuals: List[Tuple[DyadicBucket, int, Vector, Vector, float, Vector, Vector]] = []
         if cfg.use_memory and part.s_t > cfg.S:
             for b in self.forest:
+                if use_cov1 and (not b.sum_kv or not b.v_min or not b.v_max):
+                    raise ValueError("REM_COV1 bucket state missing; initialize cache with GateMode.REM_COV1")
                 m_res = b.m
                 sk = list(b.sum_k)
                 sv = list(b.sum_v)
                 sp = b.sum_p
                 sk2 = list(b.sum_k2)
+                skv = list(b.sum_kv) if use_cov1 else []
                 for u_start, u_end in selected_blocks:
                     if u_end <= b.start:
                         continue
@@ -571,8 +637,10 @@ class DyadicKVCache:
                             sk[i] -= k0[i]
                             sv[i] -= vj[i]
                             sk2[i] -= k0[i] * k0[i]
+                            if use_cov1:
+                                skv[i] -= k0[i] * vj[i]
                 if m_res > 0:
-                    raw_residuals.append((b, m_res, sk, sv, sp, sk2))
+                    raw_residuals.append((b, m_res, sk, sv, sp, sk2, skv))
 
         hot_set = set(part.hot_indices)
         all_disc = part.hot_indices + retrieved_indices
@@ -601,7 +669,7 @@ class DyadicKVCache:
             logits: List[float] = [dot(q_t_tilde, kt) * inv_sqrt_d for kt in k_tilde_list]
             vals: List[Vector] = list(v_hat_list)
 
-            for b, m_res, sk, sv, sp, sk2 in raw_residuals:
+            for b, m_res, sk, sv, sp, sk2, skv in raw_residuals:
                 inv_m = 1.0 / m_res
                 k_bar = [x * inv_m for x in sk]
                 v_bar = [x * inv_m for x in sv]
@@ -613,30 +681,74 @@ class DyadicKVCache:
                     min_raw_var_global = b_min_var
 
                 q_tb = apply_rope(q0, t - p_bar, self.theta)
-                mean_logit = dot(q_tb, k_bar) * inv_sqrt_d
                 ub_b = self.bucket_upper_bound(b, q0, t)
                 if ub_b > max_bucket_ub:
                     max_bucket_ub = ub_b
-                delta_cand = (0.5 / d) * sum(q_tb[i] * q_tb[i] * var_pos[i] for i in range(d))
 
-                if cfg.gate_mode == GateMode.ALWAYS:
-                    gate = 1
-                elif cfg.gate_mode == GateMode.CERTIFIED:
-                    gate = 1 if (math.isfinite(delta_cand) and math.isfinite(mean_logit) and mean_logit + delta_cand <= ub_b) else 0
+                if use_cov1:
+                    half_span = 0.5 * float(b.end - 1 - b.start)
+                    q_att = [0.0] * d
+                    for m_i, th in enumerate(self.theta):
+                        sf = _sinc_rad(half_span * abs(th))
+                        idx = 2 * m_i
+                        q_att[idx] = sf * q_tb[idx]
+                        q_att[idx + 1] = sf * q_tb[idx + 1]
+                    mean_logit_raw = dot(q_tb, k_bar) * inv_sqrt_d
+                    mean_logit = dot(q_att, k_bar) * inv_sqrt_d
+                    delta_b = 0.0
+                    if math.isfinite(mean_logit) and mean_logit <= ub_b:
+                        gate = 1
+                        base_logit = mean_logit
+                    elif math.isfinite(mean_logit_raw) and mean_logit_raw <= ub_b:
+                        gate = 0
+                        base_logit = mean_logit_raw
+                    else:
+                        gate = 0
+                        base_logit = ub_b
+                    cov_diag = [skv[i] * inv_m - k_bar[i] * v_bar[i] for i in range(d)]
+                    v_eff = [0.0] * d
+                    for i in range(d):
+                        ve = v_bar[i] + inv_sqrt_d * q_tb[i] * cov_diag[i]
+                        if not math.isfinite(ve):
+                            ve = v_bar[i]
+                        else:
+                            if ve < b.v_min[i]:
+                                ve = b.v_min[i]
+                            if ve > b.v_max[i]:
+                                ve = b.v_max[i]
+                        v_eff[i] = ve
                 else:
-                    gate = 0
+                    mean_logit = dot(q_tb, k_bar) * inv_sqrt_d
+                    delta_cand = (0.5 / d) * sum(q_tb[i] * q_tb[i] * var_pos[i] for i in range(d))
 
-                delta_b = delta_cand if gate else 0.0
-                base_logit = mean_logit + delta_b
+                    if cfg.gate_mode == GateMode.ALWAYS:
+                        gate = 1
+                    elif cfg.gate_mode == GateMode.CERTIFIED:
+                        gate = 1 if (math.isfinite(delta_cand) and math.isfinite(mean_logit) and mean_logit + delta_cand <= ub_b) else 0
+                    elif cfg.gate_mode == GateMode.REM_CERTIFIED:
+                        rem_cap = math.log(m_res) if m_res > 1 else 0.0
+                        gate = 1 if (
+                            math.isfinite(delta_cand)
+                            and math.isfinite(mean_logit)
+                            and delta_cand <= rem_cap
+                            and mean_logit + delta_cand <= ub_b
+                        ) else 0
+                    else:
+                        gate = 0
+
+                    delta_b = delta_cand if gate else 0.0
+                    base_logit = mean_logit + delta_b
+                    v_eff = v_bar
+
                 if gate:
                     gates_active += 1
-                elif cfg.gate_mode == GateMode.CERTIFIED:
+                elif cfg.gate_mode in (GateMode.CERTIFIED, GateMode.REM_CERTIFIED, GateMode.REM_COV1):
                     gates_blocked += 1
                 if delta_b > max_delta_b:
                     max_delta_b = delta_b
 
                 logits.append(math.log(m_res) + base_logit)
-                vals.append(v_bar)
+                vals.append(v_eff)
                 if h_idx == 0:
                     head0_res.append(
                         ResidualBucket(

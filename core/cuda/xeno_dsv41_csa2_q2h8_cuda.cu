@@ -53,8 +53,27 @@ __device__ __forceinline__ float xeno_csa2_h8_bf16_to_f32(uint16_t bits) {
     return __uint_as_float(((uint32_t)bits) << 16);
 }
 
+__device__ __forceinline__ uint16_t xeno_csa2_ld_evict_first_u16(const uint16_t *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t v;
+    asm volatile("ld.global.nc.L1::evict_first.b16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ float xeno_csa2_ld_evict_last_f32(const float *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float v;
+    asm volatile("ld.global.nc.L1::evict_last.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
 __device__ __forceinline__ float xeno_csa2_h8_sign(uint32_t j, uint64_t seed) {
-    if (seed == 0ULL) return 1.0f;
     uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
@@ -111,7 +130,11 @@ __device__ __forceinline__ void xeno_csa2_h8_project_d8(const float x[8], int y[
         }
     }
     if ((sum & 1) != 0) {
-        y[best_i] += (best_diff >= 0.0f) ? 1 : -1;
+        int delta = (best_diff >= 0.0f) ? 1 : -1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i == best_i) y[i] += delta;
+        }
     }
 }
 
@@ -126,35 +149,27 @@ __device__ __forceinline__ void xeno_csa2_h8_project_8(const float x[8], int out
 }
 
 __device__ __forceinline__ int xeno_csa2_h8_find_pat(const uint2 *__restrict__ s_lut, const uint8_t ua[8]) {
+    uint64_t target_be =
+        ((uint64_t)ua[0] << 56) | ((uint64_t)ua[1] << 48) |
+        ((uint64_t)ua[2] << 40) | ((uint64_t)ua[3] << 32) |
+        ((uint64_t)ua[4] << 24) | ((uint64_t)ua[5] << 16) |
+        ((uint64_t)ua[6] << 8)  |  (uint64_t)ua[7];
     int lo = 0;
     int hi = (int)XENO_H8_LUT_SIZE - 1;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
         uint2 p = s_lut[mid];
-        uint8_t cand[8];
-        cand[0] = (uint8_t)(p.x & 0xFFu);
-        cand[1] = (uint8_t)((p.x >> 8) & 0xFFu);
-        cand[2] = (uint8_t)((p.x >> 16) & 0xFFu);
-        cand[3] = (uint8_t)((p.x >> 24) & 0xFFu);
-        cand[4] = (uint8_t)(p.y & 0xFFu);
-        cand[5] = (uint8_t)((p.y >> 8) & 0xFFu);
-        cand[6] = (uint8_t)((p.y >> 16) & 0xFFu);
-        cand[7] = (uint8_t)((p.y >> 24) & 0xFFu);
-        int cmp = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (cand[i] != ua[i]) {
-                cmp = (cand[i] < ua[i]) ? -1 : 1;
-                break;
-            }
-        }
-        if (cmp == 0) return mid;
-        if (cmp < 0) lo = mid + 1;
+        uint32_t hi_be = __byte_perm(p.x, 0u, 0x0123u);
+        uint32_t lo_be = __byte_perm(p.y, 0u, 0x0123u);
+        uint64_t cand_be = ((uint64_t)hi_be << 32) | (uint64_t)lo_be;
+        if (cand_be == target_be) return mid;
+        if (cand_be < target_be) lo = mid + 1;
         else hi = mid - 1;
     }
     return -1;
 }
 
+/* Assumes sub2 in {0, 2, 4, 6} (i.e. ((lane & 3) << 1)). */
 __device__ __forceinline__ void xeno_csa2_h8_decode_pair(
     const uint2 *__restrict__ s_lut,
     uint16_t code,
@@ -165,20 +180,20 @@ __device__ __forceinline__ void xeno_csa2_h8_decode_pair(
 ) {
     uint2 p = s_lut[code & 0xFFu];
     uint32_t s7mask = (code >> 8) & 0x7Fu;
-    int u[8];
-    u[0] = (int)(p.x & 0xFFu);         if (s7mask & 1u)  u[0] = -u[0];
-    u[1] = (int)((p.x >> 8) & 0xFFu);  if (s7mask & 2u)  u[1] = -u[1];
-    u[2] = (int)((p.x >> 16) & 0xFFu); if (s7mask & 4u)  u[2] = -u[2];
-    u[3] = (int)((p.x >> 24) & 0xFFu); if (s7mask & 8u)  u[3] = -u[3];
-    u[4] = (int)(p.y & 0xFFu);         if (s7mask & 16u) u[4] = -u[4];
-    u[5] = (int)((p.y >> 8) & 0xFFu);  if (s7mask & 32u) u[5] = -u[5];
-    u[6] = (int)((p.y >> 16) & 0xFFu); if (s7mask & 64u) u[6] = -u[6];
-    int u7abs = (int)((p.y >> 24) & 0xFFu);
-    int sum06 = u[0] + u[1] + u[2] + u[3] + u[4] + u[5] + u[6];
-    u[7] = (((sum06 + u7abs) & 3) == 0) ? u7abs : -u7abs;
+    /* Odd bytes u in {1,3,5}: u == 1 + 2*b (mod 4) with b = (u>>1)&1; negating flips b.
+     * Bits 2..8 (s7mask<<2) and bits 1,9,17,25 ((p.x^p.y)&0x02020202u) are disjoint. */
+    uint32_t s7_bit = (uint32_t)__popc((s7mask << 2) | ((p.x ^ p.y) & 0x02020202u)) & 1u;
+    uint32_t s8mask = s7mask | (s7_bit << 7);
+    uint32_t pair_idx = (sub2 >> 1) & 3u;
+    uint32_t w = (pair_idx & 2u) ? p.y : p.x;
+    uint32_t sh = (pair_idx & 1u) << 4;
+    uint32_t m0 = (w >> sh) & 0xFFu;
+    uint32_t m1 = (w >> (sh + 8u)) & 0xFFu;
     float s = ((code & 0x8000u) ? XENO_H8_S1 : XENO_H8_S0) * 0.5f * group_scale;
-    out0 = (float)u[sub2] * s;
-    out1 = (float)u[sub2 + 1u] * s;
+    uint32_t neg0 = ((s8mask >> (pair_idx << 1)) & 1u) << 31;
+    uint32_t neg1 = ((s8mask >> ((pair_idx << 1) + 1u)) & 1u) << 31;
+    out0 = __uint_as_float(__float_as_uint((float)m0 * s) ^ neg0);
+    out1 = __uint_as_float(__float_as_uint((float)m1 * s) ^ neg1);
 }
 
 extern "C" __global__ void xeno_csa2_q2h8_inc_seq_kernel(int32_t *d_cur_seq, int32_t delta) {
@@ -206,9 +221,13 @@ extern "C" __global__ void xeno_csa2_q2h8_prepare_q_kernel(
     const float *in = d_q_nope + (size_t)row * XENO_CSA2_H8_NOPE + base;
     float *out = d_q_rot + (size_t)row * XENO_CSA2_H8_NOPE + base;
 
-    uint64_t tseed = (rot_seed != 0ULL) ? (rot_seed ^ (uint64_t)base) : 0ULL;
-    float v0 = in[j0] * xeno_csa2_h8_sign(j0, tseed);
-    float v1 = in[j1] * xeno_csa2_h8_sign(j1, tseed);
+    uint64_t tseed = rot_seed ^ (uint64_t)base;
+    float v0 = in[j0];
+    float v1 = in[j1];
+    if (rot_seed != 0ULL) {
+        v0 *= xeno_csa2_h8_sign(j0, tseed);
+        v1 *= xeno_csa2_h8_sign(j1, tseed);
+    }
     xeno_csa2_h8_warp_fwht64(v0, v1, lane);
     out[j0] = v0;
     out[j1] = v1;
@@ -216,7 +235,7 @@ extern "C" __global__ void xeno_csa2_q2h8_prepare_q_kernel(
 
 /* ============================================================================
  * 2. Append tokens into compact 256 B/tok CSA2 Q2-H8 cache
- *    Grid: (B, n_new, 1), Block: 224 (7 warps x 32 lanes)
+ *    Grid: (n_new, B, 1), Block: 224 (7 warps x 32 lanes)
  *    d_mu_c may be nullptr (disables centering).
  * ========================================================================== */
 extern "C" __global__ void xeno_csa2_q2h8_append_kernel(
@@ -233,8 +252,8 @@ extern "C" __global__ void xeno_csa2_q2h8_append_kernel(
     __half         *__restrict__ d_scales,
     uint16_t       *__restrict__ d_kpe_cache
 ) {
-    uint32_t b = blockIdx.x;
-    uint32_t k_idx = blockIdx.y;
+    uint32_t k_idx = blockIdx.x;
+    uint32_t b = blockIdx.y;
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
     int lane = (int)(tid & 31u);
@@ -249,8 +268,12 @@ extern "C" __global__ void xeno_csa2_q2h8_append_kernel(
         s_lut[i] = d_h8_lut[i];
     }
     if (tid == 0u) {
-        int32_t cur = d_cur_seq ? d_cur_seq[0] : (int32_t)t_start_val;
-        s_t_dst = (cur < 0) ? 0u : ((uint32_t)cur + k_idx);
+        uint32_t base_seq = d_cur_seq
+            ? ((d_cur_seq[0] < 0) ? 0u : (uint32_t)d_cur_seq[0])
+            : t_start_val;
+        s_t_dst = (k_idx < max_seq && base_seq < max_seq - k_idx)
+            ? (base_seq + k_idx)
+            : max_seq;
     }
     __syncthreads();
 
@@ -264,9 +287,11 @@ extern "C" __global__ void xeno_csa2_q2h8_append_kernel(
     float v0 = in[j0] - (d_mu_c ? d_mu_c[base + j0] : 0.0f);
     float v1 = in[j1] - (d_mu_c ? d_mu_c[base + j1] : 0.0f);
 
-    uint64_t tseed = (rot_seed != 0ULL) ? (rot_seed ^ (uint64_t)base) : 0ULL;
-    v0 *= xeno_csa2_h8_sign(j0, tseed);
-    v1 *= xeno_csa2_h8_sign(j1, tseed);
+    uint64_t tseed = rot_seed ^ (uint64_t)base;
+    if (rot_seed != 0ULL) {
+        v0 *= xeno_csa2_h8_sign(j0, tseed);
+        v1 *= xeno_csa2_h8_sign(j1, tseed);
+    }
     xeno_csa2_h8_warp_fwht64(v0, v1, lane);
 
     s_rot[wid][j0] = v0;
@@ -409,7 +434,6 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
     uint32_t wid = tid >> 5;
     int lane = (int)(tid & 31u);
     uint32_t j0 = (uint32_t)(lane * 2);
-    uint32_t j1 = j0 + 1u;
     uint32_t dim0 = wid * 64u + j0;
     uint32_t blk_local = (uint32_t)(lane >> 2);   /* 0..7 */
     uint32_t sub2 = (uint32_t)((lane & 3) << 1);  /* 0, 2, 4, 6 */
@@ -418,8 +442,6 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
     __shared__ uint2 s_lut[XENO_H8_LUT_SIZE];
     __shared__ float s_qpe[XENO_CSA2_H8_GTILE][XENO_CSA2_H8_DROPE];
     __shared__ float s_red[XENO_CSA2_H8_TILES][XENO_CSA2_H8_GTILE];
-    __shared__ float s_m[XENO_CSA2_H8_GTILE];
-    __shared__ float s_l[XENO_CSA2_H8_GTILE];
     __shared__ float s_alpha[XENO_CSA2_H8_GTILE];
     __shared__ float s_beta[XENO_CSA2_H8_GTILE];
     __shared__ uint32_t s_total;
@@ -427,16 +449,15 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
     for (uint32_t i = tid; i < XENO_H8_LUT_SIZE; i += XENO_CSA2_H8_THREADS) {
         s_lut[i] = d_h8_lut[i];
     }
-    if (tid < XENO_CSA2_H8_GTILE) {
-        s_m[tid] = -1e30f;
-        s_l[tid] = 0.0f;
-    }
+    float m_self = -3.402823466e+38f;
+    float l_self = 0.0f;
     if (tid == 0u) {
         if (d_active_tokens != nullptr) {
             s_total = n_active;
         } else {
-            int32_t cur = d_cur_seq ? d_cur_seq[0] : (int32_t)seq_len_val;
-            uint32_t sl = (cur < 0) ? 0u : (uint32_t)cur;
+            uint32_t sl = d_cur_seq
+                ? ((d_cur_seq[0] < 0) ? 0u : (uint32_t)d_cur_seq[0])
+                : seq_len_val;
             s_total = (sl > max_seq) ? max_seq : sl;
         }
     }
@@ -447,8 +468,8 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
     for (uint32_t g = 0u; g < XENO_CSA2_H8_GTILE; ++g) {
         if (g < g_count) {
             const float *qg = d_q_rot + ((size_t)b * (size_t)Hq + (size_t)(h_base + g)) * XENO_CSA2_H8_NOPE + dim0;
-            qn[g][0] = qg[0];
-            qn[g][1] = qg[1];
+            qn[g][0] = xeno_csa2_ld_evict_last_f32(&qg[0]);
+            qn[g][1] = xeno_csa2_ld_evict_last_f32(&qg[1]);
         } else {
             qn[g][0] = 0.0f;
             qn[g][1] = 0.0f;
@@ -461,77 +482,96 @@ extern "C" __global__ void xeno_csa2_q2h8_attend_splitk_kernel(
     }
     __syncthreads();
 
-    uint32_t total = s_total;
-    uint32_t per_split = (total + num_splits - 1u) / num_splits;
-    if (per_split == 0u) per_split = 1u;
-    uint32_t i_lo = split_id * per_split;
-    uint32_t i_hi = i_lo + per_split;
-    if (i_hi > total) i_hi = total;
+    uint64_t total64 = (uint64_t)s_total;
+    uint64_t splits64 = (uint64_t)num_splits;
+    uint64_t per_split = (total64 + splits64 - 1ULL) / splits64;
+    if (per_split == 0ULL) per_split = 1ULL;
+    uint64_t i_lo = (uint64_t)split_id * per_split;
+    uint64_t i_hi = i_lo + per_split;
+    if (i_hi > total64) i_hi = total64;
 
     const uint16_t *b_cd = d_codes    + (size_t)b * (size_t)max_seq * XENO_CSA2_H8_BLOCKS;
     const __half   *b_sc = d_scales   + (size_t)b * (size_t)max_seq * XENO_CSA2_H8_SC_HALF;
     const uint16_t *b_kp = d_kpe_bf16 + (size_t)b * (size_t)max_seq * XENO_CSA2_H8_DROPE;
     const int32_t  *b_act = d_active_tokens ? (d_active_tokens + (size_t)b * (size_t)n_active) : nullptr;
 
-    for (uint32_t idx = i_lo; idx < i_hi; ++idx) {
-        uint32_t t = b_act ? (uint32_t)b_act[idx] : idx;
-        if (t >= max_seq) continue;
+    for (uint64_t idx = i_lo; idx < i_hi; ++idx) {
+        uint32_t t;
+        if (b_act) {
+            int32_t ti = b_act[idx];
+            if (ti < 0 || (uint32_t)ti >= max_seq) continue;
+            t = (uint32_t)ti;
+        } else {
+            t = (uint32_t)idx;
+            if (t >= max_seq) continue;
+        }
 
-        uint16_t code = b_cd[(size_t)t * XENO_CSA2_H8_BLOCKS + wid * 8u + blk_local];
+        uint16_t code = xeno_csa2_ld_evict_first_u16(&b_cd[(size_t)t * XENO_CSA2_H8_BLOCKS + wid * 8u + blk_local]);
         float gsc = __half2float(b_sc[(size_t)t * XENO_CSA2_H8_SC_HALF + wid]);
         float c0 = 0.0f, c1 = 0.0f;
         xeno_csa2_h8_decode_pair(s_lut, code, gsc, sub2, c0, c1);
 
         float kpe_val = (tid < XENO_CSA2_H8_DROPE)
-            ? xeno_csa2_h8_bf16_to_f32(b_kp[(size_t)t * XENO_CSA2_H8_DROPE + tid])
+            ? xeno_csa2_h8_bf16_to_f32(xeno_csa2_ld_evict_first_u16(&b_kp[(size_t)t * XENO_CSA2_H8_DROPE + tid]))
             : 0.0f;
 
-        for (uint32_t g = 0u; g < g_count; ++g) {
-            float acc = fmaf(qn[g][0], c0, qn[g][1] * c1);
-            if (tid < XENO_CSA2_H8_DROPE) {
-                acc = fmaf(s_qpe[g][tid], kpe_val, acc);
-            }
-            acc = xeno_csa2_h8_warp_sum(acc);
-            if (lane == 0) s_red[wid][g] = acc;
-        }
-        __syncthreads();
-
-        if (tid == 0u) {
-            for (uint32_t g = 0u; g < g_count; ++g) {
-                float score = (s_red[0][g] + s_red[1][g] + s_red[2][g] + s_red[3][g] +
-                               s_red[4][g] + s_red[5][g] + s_red[6][g]) * scale;
-                float m_old = s_m[g];
-                float l_old = s_l[g];
-                float m_new = fmaxf(m_old, score);
-                float alpha = (l_old == 0.0f) ? 0.0f : expf(m_old - m_new);
-                float beta  = expf(score - m_new);
-                s_alpha[g] = alpha;
-                s_beta[g]  = beta;
-                s_m[g]     = m_new;
-                s_l[g]     = l_old * alpha + beta;
+        #pragma unroll
+        for (uint32_t g = 0u; g < XENO_CSA2_H8_GTILE; ++g) {
+            if (g < g_count) {
+                float acc = fmaf(qn[g][0], c0, qn[g][1] * c1);
+                if (tid < XENO_CSA2_H8_DROPE) {
+                    acc = fmaf(s_qpe[g][tid], kpe_val, acc);
+                }
+                acc = xeno_csa2_h8_warp_sum(acc);
+                if (lane == 0) s_red[wid][g] = acc;
             }
         }
         __syncthreads();
 
-        for (uint32_t g = 0u; g < g_count; ++g) {
-            float a = s_alpha[g];
-            float bt = s_beta[g];
-            o_acc[g][0] = fmaf(c0, bt, o_acc[g][0] * a);
-            o_acc[g][1] = fmaf(c1, bt, o_acc[g][1] * a);
+        /* Parallelize online softmax across lanes 0..g_count-1 (16 expf in parallel).
+         * s_red is read only here; s_alpha/s_beta are read only after the sync below,
+         * and the next iteration's sync #1 protects s_alpha/s_beta before overwrite. */
+        if (tid < g_count) {
+            float score = (s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid] +
+                           s_red[4][tid] + s_red[5][tid] + s_red[6][tid]) * scale;
+            float m_old = m_self;
+            float l_old = l_self;
+            float m_new = (l_old == 0.0f) ? score : fmaxf(m_old, score);
+            float alpha = (l_old == 0.0f) ? 0.0f : expf(m_old - m_new);
+            float beta  = expf(score - m_new);
+            s_alpha[tid] = alpha;
+            s_beta[tid]  = beta;
+            m_self       = m_new;
+            l_self       = l_old * alpha + beta;
         }
         __syncthreads();
+
+        #pragma unroll
+        for (uint32_t g = 0u; g < XENO_CSA2_H8_GTILE; ++g) {
+            if (g < g_count) {
+                float a = s_alpha[g];
+                float bt = s_beta[g];
+                o_acc[g][0] = fmaf(c0, bt, o_acc[g][0] * a);
+                o_acc[g][1] = fmaf(c1, bt, o_acc[g][1] * a);
+            }
+        }
     }
 
-    for (uint32_t g = 0u; g < g_count; ++g) {
-        size_t h_idx = (size_t)b * (size_t)Hq + (size_t)(h_base + g);
+    if (tid < g_count) {
+        size_t h_idx = (size_t)b * (size_t)Hq + (size_t)(h_base + tid);
         size_t sm_idx = h_idx * (size_t)num_splits + (size_t)split_id;
-        if (tid == 0u) {
-            d_part_m[sm_idx] = s_m[g];
-            d_part_l[sm_idx] = s_l[g];
+        d_part_m[sm_idx] = m_self;
+        d_part_l[sm_idx] = l_self;
+    }
+    #pragma unroll
+    for (uint32_t g = 0u; g < XENO_CSA2_H8_GTILE; ++g) {
+        if (g < g_count) {
+            size_t h_idx = (size_t)b * (size_t)Hq + (size_t)(h_base + g);
+            size_t sm_idx = h_idx * (size_t)num_splits + (size_t)split_id;
+            float *po = d_part_o_rot + sm_idx * XENO_CSA2_H8_NOPE + dim0;
+            po[0] = o_acc[g][0];
+            po[1] = o_acc[g][1];
         }
-        float *po = d_part_o_rot + sm_idx * XENO_CSA2_H8_NOPE + dim0;
-        po[0] = o_acc[g][0];
-        po[1] = o_acc[g][1];
     }
 }
 
@@ -557,7 +597,7 @@ extern "C" __global__ void xeno_csa2_q2h8_merge_inv_fwht_kernel(
     uint32_t j1 = j0 + 1u;
     uint32_t dim0 = base + j0;
 
-    float m_max = -1e30f;
+    float m_max = -3.402823466e+38f;
     for (uint32_t s = 0u; s < num_splits; ++s) {
         size_t sm_idx = (size_t)h_idx * (size_t)num_splits + (size_t)s;
         if (d_part_l[sm_idx] > 0.0f) {
@@ -582,10 +622,12 @@ extern "C" __global__ void xeno_csa2_q2h8_merge_inv_fwht_kernel(
 
     /* Exact inverse: D * H64(o_rot) + mu_c (Identity A!) */
     xeno_csa2_h8_warp_fwht64(o0, o1, lane);
-    uint64_t tseed = (rot_seed != 0ULL) ? (rot_seed ^ (uint64_t)base) : 0ULL;
-    o0 *= xeno_csa2_h8_sign(j0, tseed);
-    o1 *= xeno_csa2_h8_sign(j1, tseed);
-    if (d_mu_c) {
+    uint64_t tseed = rot_seed ^ (uint64_t)base;
+    if (rot_seed != 0ULL) {
+        o0 *= xeno_csa2_h8_sign(j0, tseed);
+        o1 *= xeno_csa2_h8_sign(j1, tseed);
+    }
+    if (d_mu_c && l_tot > 0.0f) {
         o0 += d_mu_c[dim0];
         o1 += d_mu_c[dim0 + 1u];
     }
@@ -631,10 +673,11 @@ extern "C" int xeno_cuda_csa2_q2h8_append(
     void *stream_ptr
 ) {
     if (!d_in_nope || !d_in_kpe_bf16 || !d_h8_lut || !d_codes || !d_scales || !d_kpe_cache ||
-        B == 0u || n_new == 0u || max_seq == 0u) {
+        B == 0u || B > 65535u || n_new == 0u || max_seq == 0u) {
         return -1;
     }
-    dim3 grid(B, n_new, 1u);
+    if (d_cur_seq && update_cur_seq && n_new > 0x7FFFFFFFu) return -1;
+    dim3 grid(n_new, B, 1u);
     cudaStream_t stream = (cudaStream_t)stream_ptr;
     xeno_csa2_q2h8_append_kernel<<<grid, XENO_CSA2_H8_THREADS, 0, stream>>>(
         d_in_nope, d_in_kpe_bf16, d_mu_c, d_h8_lut, rot_seed,

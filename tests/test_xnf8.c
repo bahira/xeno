@@ -11,6 +11,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+  #include <process.h>
+  #define XNF8_TEST_GETPID() ((unsigned long)_getpid())
+#else
+  #include <unistd.h>
+  #define XNF8_TEST_GETPID() ((unsigned long)getpid())
+#endif
+
+static const char *pick_tmp_dir(void) {
+    const char *d = getenv("TMPDIR");
+    if (d && d[0] != '\0') return d;
+    d = getenv("TEMP");
+    if (d && d[0] != '\0') return d;
+    d = getenv("TMP");
+    if (d && d[0] != '\0') return d;
+    return ".";
+}
+
 static uint64_t g_rng = 0xD1B54A32D192ED03ULL;
 static uint32_t rng_u32(void) {
     uint64_t x = g_rng;
@@ -76,8 +94,12 @@ static int test_roundtrip_buf(const char *label, const uint8_t *src, uint32_t ro
 static int test_container_roundtrip(void) {
     const uint32_t total_rows = 200; /* 200 % 64 = 8 (tests partial tail group!) */
     const uint64_t lo = 1000, hi = 1200, full_total = 5000;
-    const char *bin_path = "/tmp/test_xnf8_in.bin";
-    const char *xnf8_path = "/tmp/test_xnf8_out.xnf8";
+    const char *tmpdir = pick_tmp_dir();
+    unsigned long pid = XNF8_TEST_GETPID();
+    char bin_path[512];
+    char xnf8_path[512];
+    snprintf(bin_path, sizeof(bin_path), "%s/test_xnf8_in_%lu.bin", tmpdir, pid);
+    snprintf(xnf8_path, sizeof(xnf8_path), "%s/test_xnf8_out_%lu.xnf8", tmpdir, pid);
 
     uint8_t *raw = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
     if (!raw) return 1;
@@ -442,8 +464,12 @@ static int test_scatter_rows_mt(void) {
     const uint32_t nrows = 2000; /* 2000 % 64 = 16 partial tail */
     const uint64_t lo = 10000, hi = lo + nrows, full_total = 25000;
     const uint32_t gr = 64;
-    const char *bin_path = "/tmp/test_xnf8_scatter_in.bin";
-    const char *xnf8_path = "/tmp/test_xnf8_scatter_out.xnf8";
+    const char *tmpdir = pick_tmp_dir();
+    unsigned long pid = XNF8_TEST_GETPID();
+    char bin_path[512];
+    char xnf8_path[512];
+    snprintf(bin_path, sizeof(bin_path), "%s/test_xnf8_scatter_in_%lu.bin", tmpdir, pid);
+    snprintf(xnf8_path, sizeof(xnf8_path), "%s/test_xnf8_scatter_out_%lu.xnf8", tmpdir, pid);
 
     uint8_t *raw = (uint8_t *)malloc((size_t)nrows * XNF8_ROW_BYTES);
     if (!raw) return 1;
@@ -572,11 +598,14 @@ static int test_scatter_rows_mt(void) {
 }
 
 static int test_merge_roundtrip(const char *label, uint32_t split, uint32_t total_rows, uint32_t gr) {
-    const char *b0 = "/tmp/test_xnf8_m_r0.bin";
-    const char *b1 = "/tmp/test_xnf8_m_r1.bin";
-    const char *x0 = "/tmp/test_xnf8_m_r0.xnf8";
-    const char *x1 = "/tmp/test_xnf8_m_r1.xnf8";
-    const char *xo = "/tmp/test_xnf8_m_out.xnf8";
+    const char *tmpdir = pick_tmp_dir();
+    unsigned long pid = XNF8_TEST_GETPID();
+    char b0[512], b1[512], x0[512], x1[512], xo[512];
+    snprintf(b0, sizeof(b0), "%s/test_xnf8_m_r0_%lu.bin", tmpdir, pid);
+    snprintf(b1, sizeof(b1), "%s/test_xnf8_m_r1_%lu.bin", tmpdir, pid);
+    snprintf(x0, sizeof(x0), "%s/test_xnf8_m_r0_%lu.xnf8", tmpdir, pid);
+    snprintf(x1, sizeof(x1), "%s/test_xnf8_m_r1_%lu.xnf8", tmpdir, pid);
+    snprintf(xo, sizeof(xo), "%s/test_xnf8_m_out_%lu.xnf8", tmpdir, pid);
 
     uint8_t *raw = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
     uint8_t *got = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
@@ -632,6 +661,162 @@ static int test_merge_roundtrip(const char *label, uint32_t split, uint32_t tota
     return 0;
 }
 
+static int file_size_exact_rb(const char *path, uint64_t *out_sz) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    long pos = ftell(fp);
+    fclose(fp);
+    if (pos < 0) return -1;
+    *out_sz = (uint64_t)pos;
+    return 0;
+}
+
+/* Regression test for Windows O_BINARY: dense 0x0A, 0x0D 0x0A, and 0x1A bytes
+ * (including incompressible raw-fallback groups) must never be CRLF-expanded
+ * or truncated at Ctrl-Z during pack, verify, read, or merge. */
+static int test_binary_lf_ctrlz_roundtrip(void) {
+    const uint32_t total_rows = 128u;
+    const uint32_t split = 64u;
+    const char *tmpdir = pick_tmp_dir();
+    unsigned long pid = XNF8_TEST_GETPID();
+    char bin_full[512], x_full[512];
+    char b0[512], b1[512], x0[512], x1[512], x_merged[512];
+    snprintf(bin_full, sizeof(bin_full), "%s/test_xnf8_bin_full_%lu.bin", tmpdir, pid);
+    snprintf(x_full,   sizeof(x_full),   "%s/test_xnf8_bin_full_%lu.xnf8", tmpdir, pid);
+    snprintf(b0,       sizeof(b0),       "%s/test_xnf8_bin_r0_%lu.bin", tmpdir, pid);
+    snprintf(b1,       sizeof(b1),       "%s/test_xnf8_bin_r1_%lu.bin", tmpdir, pid);
+    snprintf(x0,       sizeof(x0),       "%s/test_xnf8_bin_r0_%lu.xnf8", tmpdir, pid);
+    snprintf(x1,       sizeof(x1),       "%s/test_xnf8_bin_r1_%lu.xnf8", tmpdir, pid);
+    snprintf(x_merged, sizeof(x_merged), "%s/test_xnf8_bin_m_%lu.xnf8", tmpdir, pid);
+
+    uint8_t *raw = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
+    uint8_t *got = (uint8_t *)malloc((size_t)total_rows * XNF8_ROW_BYTES);
+    if (!raw || !got) {
+        free(raw);
+        free(got);
+        return 1;
+    }
+
+    /* First 64 rows: Engram-like with injected 0x0A, 0x0D 0x0A, and 0x1A patterns. */
+    fill_engram_like(raw, split);
+    for (uint32_t r = 0u; r < split; ++r) {
+        uint8_t *row = raw + (size_t)r * XNF8_ROW_BYTES;
+        row[0] = 0x0Au;
+        row[1] = 0x0Du;
+        row[2] = 0x0Au;
+        row[3] = 0x1Au;
+        row[XNF8_ROW_VALUES + 0u] = 0x0Au;
+        row[XNF8_ROW_VALUES + 1u] = 0x1Au;
+    }
+
+    /* Second 64 rows: incompressible pseudo-random bytes dense with 0x0A/0x1A
+     * so xnf8_compress_group selects XNF8_MODE_RAW and stores them verbatim. */
+    for (uint32_t r = split; r < total_rows; ++r) {
+        uint8_t *row = raw + (size_t)r * XNF8_ROW_BYTES;
+        for (uint32_t j = 0u; j < XNF8_ROW_BYTES; ++j) {
+            uint32_t v = rng_u32() & 0xFFu;
+            if ((j % 16u) == 0u) v = 0x0Au;
+            else if ((j % 16u) == 1u) v = 0x0Du;
+            else if ((j % 16u) == 2u) v = 0x0Au;
+            else if ((j % 16u) == 3u) v = 0x1Au;
+            row[j] = (uint8_t)v;
+        }
+    }
+
+    int fail = 0;
+    if (write_synth_bin(bin_full, 7u, 0u, total_rows, total_rows, raw) != 0 ||
+        write_synth_bin(b0, 7u, 0u, split, total_rows, raw) != 0 ||
+        write_synth_bin(b1, 7u, split, total_rows, total_rows, raw + (size_t)split * XNF8_ROW_BYTES) != 0) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: write_synth_bin\n");
+        fail = 1;
+        goto cleanup;
+    }
+
+    uint64_t rb = 0u, xb = 0u, disk_sz = 0u;
+    if (xnf8_pack_engram_bin(bin_full, x_full, 32u, 2, 1, &rb, &xb) != XNF8_OK) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: pack full\n");
+        fail = 1;
+        goto cleanup;
+    }
+    if (file_size_exact_rb(x_full, &disk_sz) != 0 || disk_sz != xb) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: full size mismatch disk=%llu xb=%llu\n",
+                (unsigned long long)disk_sz, (unsigned long long)xb);
+        fail = 1;
+        goto cleanup;
+    }
+
+    uint64_t checked = 0u, bad = 0u;
+    if (xnf8_verify_engram_pair(bin_full, x_full, &checked, &bad) != XNF8_OK ||
+        checked != total_rows || bad != 0u) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: verify checked=%llu bad=%llu\n",
+                (unsigned long long)checked, (unsigned long long)bad);
+        fail = 1;
+        goto cleanup;
+    }
+
+    xnf8_file_t xf;
+    if (xnf8_open(x_full, &xf) != XNF8_OK) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: open full\n");
+        fail = 1;
+        goto cleanup;
+    }
+    int rrc = xnf8_read_rows(&xf, 0u, total_rows, got);
+    xnf8_close(&xf);
+    if (rrc != XNF8_OK || memcmp(raw, got, (size_t)total_rows * XNF8_ROW_BYTES) != 0) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: full readback mismatch rc=%d\n", rrc);
+        fail = 1;
+        goto cleanup;
+    }
+
+    uint64_t rb0 = 0u, xb0 = 0u, rb1 = 0u, xb1 = 0u;
+    if (xnf8_pack_engram_bin(b0, x0, 32u, 2, 1, &rb0, &xb0) != XNF8_OK ||
+        xnf8_pack_engram_bin(b1, x1, 32u, 2, 1, &rb1, &xb1) != XNF8_OK) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: pack halves\n");
+        fail = 1;
+        goto cleanup;
+    }
+    uint64_t out_rows = 0u, out_bytes = 0u;
+    if (xnf8_merge_shards(x0, x1, x_merged, 2, 1, &out_rows, &out_bytes) != XNF8_OK ||
+        out_rows != total_rows) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: merge halves\n");
+        fail = 1;
+        goto cleanup;
+    }
+    if (file_size_exact_rb(x_merged, &disk_sz) != 0 || disk_sz != out_bytes) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: merged size mismatch disk=%llu out_bytes=%llu\n",
+                (unsigned long long)disk_sz, (unsigned long long)out_bytes);
+        fail = 1;
+        goto cleanup;
+    }
+    memset(got, 0, (size_t)total_rows * XNF8_ROW_BYTES);
+    if (xnf8_open(x_merged, &xf) != XNF8_OK) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: open merged\n");
+        fail = 1;
+        goto cleanup;
+    }
+    rrc = xnf8_read_rows(&xf, 0u, total_rows, got);
+    xnf8_close(&xf);
+    if (rrc != XNF8_OK || memcmp(raw, got, (size_t)total_rows * XNF8_ROW_BYTES) != 0) {
+        fprintf(stderr, "FAIL [binary_lf_ctrlz]: merged readback mismatch rc=%d\n", rrc);
+        fail = 1;
+        goto cleanup;
+    }
+
+    printf("PASS [binary_lf_ctrlz]: %u rows (0x0A/0x0D0A/0x1A + raw fallback), disk==xb=%llu B, merge=%llu B (memcmp == 0)\n",
+           total_rows, (unsigned long long)xb, (unsigned long long)out_bytes);
+
+cleanup:
+    remove(bin_full); remove(x_full);
+    remove(b0); remove(b1); remove(x0); remove(x1); remove(x_merged);
+    free(raw);
+    free(got);
+    return fail;
+}
+
 int main(void) {
     int fail = 0;
 
@@ -682,6 +867,9 @@ int main(void) {
     /* 10. Zero-download TP=2 -> TP=1 shard merge (odd split & aligned split) */
     fail |= test_merge_roundtrip("merge_odd_split_140", 140u, 300u, 64u);
     fail |= test_merge_roundtrip("merge_aligned_split_128", 128u, 300u, 64u);
+
+    /* 11. Windows O_BINARY regression test (dense 0x0A / 0x0D 0x0A / 0x1A) */
+    fail |= test_binary_lf_ctrlz_roundtrip();
 
     if (fail) {
         fprintf(stderr, "XNF8 TESTS FAILED\n");

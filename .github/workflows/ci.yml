@@ -74,6 +74,11 @@ jobs:
           /tmp/test_dyadic_kv_avx2
           gcc -O2 -DXENO_FORCE_SCALAR=1 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG -Icore tests/test_dyadic_kv.c -o /tmp/test_dyadic_kv_scalar -lm
           /tmp/test_dyadic_kv_scalar
+          # Clean-room CPU runtime: cgroup/affinity auto-tuner, inward-page NUMA arena, shortlist, 4-row GEMV (AVX2+OMP + scalar)
+          gcc -O3 -mavx2 -mfma -fopenmp -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG -Icore tests/test_cpu_runtime.c -o /tmp/test_cpu_runtime_avx2 -lm
+          /tmp/test_cpu_runtime_avx2
+          gcc -O2 -DXENO_FORCE_SCALAR=1 -ffp-contract=off -Wall -Wextra -Werror -std=c99 -DNDEBUG -Icore tests/test_cpu_runtime.c -o /tmp/test_cpu_runtime_scalar -lm
+          /tmp/test_cpu_runtime_scalar
           # the certified silu inside the bench must stay inside its proved bound too
           gcc -O3 -mavx2 -mfma -Icore benchmarks/bench_silu_kernel.c -o /tmp/bench_silu -lm
           /tmp/bench_silu
@@ -275,6 +280,29 @@ jobs:
           gcc -O1 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Wall -Wextra -Werror -std=c99 -Icore tests/test_zipkv.c -o /tmp/test_zipkv_asan -lm
           /tmp/test_zipkv_asan
+      - name: DFlash2 tree & Engram async pool under ASAN/UBSAN
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          gcc -O1 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 -Icore tests/test_dflash_tree.c -o /tmp/test_dflash_tree_asan -lm
+          /tmp/test_dflash_tree_asan
+          gcc -O1 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 -Icore core/xeno_fp8.c tests/test_engram_async.c -o /tmp/test_engram_async_asan -pthread -lm
+          /tmp/test_engram_async_asan
+          gcc -O1 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 -Icore tests/test_cpu_runtime.c -o /tmp/test_cpu_runtime_asan -lm
+          /tmp/test_cpu_runtime_asan
+      - name: XNF8 codec & container under ASAN/UBSAN
+        env:
+          # g_scatter_pool intentionally keeps persistent worker threads alive until process exit
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          gcc -O1 -g -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 -Icore core/xeno_fp8.c tests/test_xnf8.c -o /tmp/test_xnf8_asan -pthread -lm
+          /tmp/test_xnf8_asan
 
   arm64-neon:
     runs-on: ubuntu-24.04-arm
@@ -381,6 +409,10 @@ jobs:
             tests/test_xeno_frontier_spec.py tests/test_xeno_frontier_e2e.py \
             tests/test_xeno_frontier_v02.py tests/test_xeno_frontier_v03.py tests/test_zipkv.py tests/test_deltanet.py \
             tests/test_dsv41_csa2_q2h8_ref.py \
+            tests/test_dyadic_kv_py.py tests/test_kv_gauge_py.py tests/test_dflash_tree.py \
+            tests/test_engram_async_py.py tests/test_mia_v170_real_receipt.py \
+            tests/test_dyadic_cov_study.py \
+            tests/test_cpu_runtime_py.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'
