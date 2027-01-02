@@ -6,7 +6,18 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping
 
-ALLOWED_OBJECTIVES = frozenset({"general", "general-v0.2"})
+ALLOWED_OBJECTIVES = frozenset({"general", "general-v0.2", "general-v0.3"})
+ALLOWED_PRECISIONS = frozenset({"auto", "bf16", "fp16", "fp32"})
+ALLOWED_INFERENCE_BACKENDS = frozenset(
+    {
+        "upstream",
+        "xeno_zipkv",
+        "xeno_deltanet",
+        "xeno_lastkv",
+        "xeno_hkv_l4",
+        "xeno_cuda_auto",
+    }
+)
 SUPPORTED_ARCH_SUFFIXES = ("ForCausalLM", "ForConditionalGeneration")
 
 
@@ -94,7 +105,11 @@ class TrainingSpec:
     kv_cluster_weight: float = 0.0
     seed: int = 42
     bf16: bool = True
+    fp16: bool = False
+    precision: str = "auto"
     gradient_checkpointing: bool = True
+    resume_from_checkpoint: str | None = None
+    export_merged: bool = False
 
     def __post_init__(self) -> None:
         for key in (
@@ -114,6 +129,55 @@ class TrainingSpec:
             raise ValueError("training.val_ratio must be in [0.0, 0.5)")
         if not math.isfinite(self.kv_cluster_weight) or self.kv_cluster_weight < 0.0:
             raise ValueError("training.kv_cluster_weight must be finite and >= 0.0")
+        if self.precision not in ALLOWED_PRECISIONS:
+            raise ValueError(
+                f"training.precision must be one of {sorted(ALLOWED_PRECISIONS)}, got {self.precision!r}"
+            )
+        if self.bf16 and self.fp16:
+            raise ValueError("training.bf16 and training.fp16 cannot both be True")
+
+
+@dataclass(frozen=True)
+class DistillationSpec:
+    enabled: bool = False
+    teacher_model_id: str | None = None
+    teacher_revision: str | None = None
+    temperature: float = 2.0
+    alpha_kd: float = 0.5
+    alpha_ce: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.temperature <= 0:
+            raise ValueError("distillation.temperature must be > 0")
+        if self.alpha_kd < 0 or self.alpha_ce < 0:
+            raise ValueError("distillation loss weights must be >= 0")
+        if self.alpha_kd + self.alpha_ce <= 0:
+            raise ValueError("distillation alpha_kd + alpha_ce must be > 0")
+        if self.enabled and (not self.teacher_model_id or not self.teacher_model_id.strip()):
+            raise ValueError("distillation.teacher_model_id is required when distillation is enabled")
+
+
+@dataclass(frozen=True)
+class HybridSpec:
+    inference_backend: str = "upstream"
+    enable_experimental_moe: bool = False
+    num_experts: int = 4
+    top_k: int = 2
+    moe_layer_indices: tuple[int, ...] = ()
+    require_parity_check: bool = True
+
+    def __post_init__(self) -> None:
+        if self.inference_backend not in ALLOWED_INFERENCE_BACKENDS:
+            raise ValueError(
+                f"hybrid.inference_backend must be one of {sorted(ALLOWED_INFERENCE_BACKENDS)}, "
+                f"got {self.inference_backend!r}"
+            )
+        if self.num_experts < 2:
+            raise ValueError("hybrid.num_experts must be >= 2")
+        if not 1 <= self.top_k <= self.num_experts:
+            raise ValueError("hybrid.top_k must satisfy 1 <= top_k <= num_experts")
+        if any(idx < 0 for idx in self.moe_layer_indices):
+            raise ValueError("hybrid.moe_layer_indices must contain non-negative indices")
 
 
 @dataclass(frozen=True)
@@ -123,6 +187,8 @@ class XenoFrontierSpec:
     backbone: BackboneSpec
     adapter: AdapterSpec = field(default_factory=AdapterSpec)
     training: TrainingSpec = field(default_factory=TrainingSpec)
+    distillation: DistillationSpec = field(default_factory=DistillationSpec)
+    hybrid: HybridSpec = field(default_factory=HybridSpec)
     xeno_features: Mapping[str, bool] = field(
         default_factory=lambda: {
             "lossless_weight_archive": True,
@@ -154,12 +220,20 @@ def from_mapping(data: Mapping[str, Any]) -> XenoFrontierSpec:
             adapter_data["target_modules"] = KV_INVARIANT_DEFAULT_MODULES
         elif "target_modules" in adapter_data and not isinstance(adapter_data["target_modules"], tuple):
             adapter_data["target_modules"] = tuple(adapter_data["target_modules"])
+        distill_data = dict(data.get("distillation", {}))
+        hybrid_data = dict(data.get("hybrid", {}))
+        if "moe_layer_indices" in hybrid_data and not isinstance(
+            hybrid_data["moe_layer_indices"], tuple
+        ):
+            hybrid_data["moe_layer_indices"] = tuple(int(x) for x in hybrid_data["moe_layer_indices"])
         return XenoFrontierSpec(
             name=data.get("name", "XENO-FRONTIER"),
             objective=data.get("objective", "general"),
             backbone=backbone,
             adapter=AdapterSpec(**adapter_data),
             training=TrainingSpec(**data.get("training", {})),
+            distillation=DistillationSpec(**distill_data),
+            hybrid=HybridSpec(**hybrid_data),
             xeno_features=dict(data.get("xeno_features", {})),
         )
     except KeyError as exc:

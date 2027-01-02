@@ -1,10 +1,11 @@
-"""XENO-FRONTIER hybrid model foundation.
+"""XENO-FRONTIER hybrid model engineering platform (v0.3).
 
-This package starts with validated model inspection, configuration contracts,
-dataset/eval tooling, lossless XENO v7 adapter archiving, and Ed25519 receipts.
-It does not silently alter upstream checkpoint weights.
+Provides validated model inspection, reproducible LoRA training, real
+teacher/student knowledge distillation, isolated hybrid/MoE architecture
+wrappers, XENO optimization benchmarks, lossless XV7 archiving, and
+domain-separated Ed25519 experiment receipts.
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .spec import (
     KV_FORBIDDEN_MODULE_SUBSTRINGS,

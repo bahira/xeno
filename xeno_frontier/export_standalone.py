@@ -258,7 +258,7 @@ def export_tier1_standalone(
     out_path.mkdir(parents=True, exist_ok=True)
 
     merged_lora = False
-    if hasattr(model, "merge_and_unload") and callable(model.merge_and_unload):
+    if hasattr(model, "merge_and_unload") and callable(model.merge_and_unload) and getattr(model, "peft_config", None):
         model = model.merge_and_unload()
         merged_lora = True
 
