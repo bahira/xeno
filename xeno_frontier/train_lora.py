@@ -119,6 +119,11 @@ def main() -> int:
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--skip-v7-archive", action="store_true")
     parser.add_argument("--export-standalone-dir", default=None)
+    parser.add_argument(
+        "--kv-invariant",
+        action="store_true",
+        help="Enforce KV-cache-invariant LoRA targets (forbid Q/K/V/indexer projections)",
+    )
     args = parser.parse_args()
 
     try:
@@ -134,7 +139,13 @@ def main() -> int:
 
     t0 = time.monotonic()
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if args.kv_invariant:
+        cfg = dict(cfg or {})
+        adapter_cfg = dict(cfg.get("adapter") or {})
+        adapter_cfg["kv_invariant"] = True
+        cfg["adapter"] = adapter_cfg
     spec = from_mapping(cfg)
+    kv_invariant = bool(spec.adapter.kv_invariant or args.kv_invariant)
 
     output_dir = Path(args.output_dir or spec.training.output_dir)
     max_steps = args.max_steps if args.max_steps > 0 else spec.training.max_steps
@@ -409,6 +420,7 @@ def main() -> int:
             "rank": spec.adapter.rank,
             "alpha": spec.adapter.alpha,
             "target_modules": list(spec.adapter.target_modules),
+            "kv_invariant": kv_invariant,
         },
         "eval_before": eval_before,
         "eval_after": eval_after,
