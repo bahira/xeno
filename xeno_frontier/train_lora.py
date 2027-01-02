@@ -124,6 +124,18 @@ def main() -> int:
         action="store_true",
         help="Enforce KV-cache-invariant LoRA targets (forbid Q/K/V/indexer projections)",
     )
+    parser.add_argument(
+        "--purify-rank",
+        type=int,
+        default=0,
+        help="If > 0, QR-SVD purify saved LoRA adapter to this rank (adapter_purified.npz)",
+    )
+    parser.add_argument(
+        "--purify-soft-shrink",
+        type=float,
+        default=0.0,
+        help="Tail soft-shrinkage fraction in [0, 1) when --purify-rank > 0",
+    )
     args = parser.parse_args()
 
     try:
@@ -392,6 +404,35 @@ def main() -> int:
     ):
         v7_archive = _archive_lora_v7(model, final_dir / "adapter_v7.xeno")
 
+    purified_adapter = None
+    if args.purify_rank > 0 and spec.adapter.method == "lora":
+        from .lora_purify import purify_adapter_bundle, save_lora_npz
+
+        raw_pairs: dict[str, dict[str, Any]] = {}
+        for pname, param in sorted(model.named_parameters()):
+            if ".lora_A." in pname:
+                mod_key = pname.split(".lora_A.", 1)[0]
+                raw_pairs.setdefault(mod_key, {})["A"] = param.detach().to(device="cpu", dtype=torch.float32).numpy()
+            elif ".lora_B." in pname:
+                mod_key = pname.split(".lora_B.", 1)[0]
+                raw_pairs.setdefault(mod_key, {})["B"] = param.detach().to(device="cpu", dtype=torch.float32).numpy()
+        bundle = {k: (v["A"], v["B"]) for k, v in raw_pairs.items() if "A" in v and "B" in v}
+        if bundle:
+            pur_bundle, pur_report = purify_adapter_bundle(
+                bundle,
+                target_rank=args.purify_rank,
+                soft_shrink_frac=args.purify_soft_shrink,
+                kv_invariant_only=kv_invariant,
+            )
+            pur_path = final_dir / "adapter_purified.npz"
+            save_lora_npz(pur_path, pur_bundle)
+            purified_adapter = {
+                "path": str(pur_path),
+                "target_rank": int(args.purify_rank),
+                "soft_shrink_frac": float(args.purify_soft_shrink),
+                "modules_purified": pur_report["modules_purified"],
+            }
+
     wall_time_s = round(time.monotonic() - t0, 3)
     eval_history = [
         {k: v for k, v in entry.items() if k in ("step", "eval_loss", "loss")}
@@ -427,6 +468,7 @@ def main() -> int:
         "comparison": comparison,
         "log_history": eval_history,
         "v7_archive": v7_archive,
+        "purified_adapter": purified_adapter,
     }
     (final_dir / "xeno_run_manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",

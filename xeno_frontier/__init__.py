@@ -19,12 +19,22 @@ __all__ = [
     "is_kv_invariant_module",
     "orthonormalize_columns",
     "qr_svd_purify_lora",
+    "purify_adapter_bundle",
     "merge_orthogonal_loras",
+    "load_lora_gguf",
+    "save_lora_gguf",
 ]
 
 
 def __getattr__(name: str):
-    if name in ("orthonormalize_columns", "qr_svd_purify_lora", "merge_orthogonal_loras"):
+    if name in (
+        "orthonormalize_columns",
+        "qr_svd_purify_lora",
+        "purify_adapter_bundle",
+        "merge_orthogonal_loras",
+        "load_lora_gguf",
+        "save_lora_gguf",
+    ):
         from . import lora_purify
 
         return getattr(lora_purify, name)

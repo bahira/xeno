@@ -178,6 +178,82 @@ class LoRAPurifyTests(unittest.TestCase):
             self.assertEqual(loaded_m[mod][0].shape, (8, 32))
             self.assertEqual(loaded_m[mod][1].shape, (40, 8))
 
+    def test_gguf_v3_lora_roundtrip_damp_and_ed25519_receipt(self) -> None:
+        import os
+        from xeno_frontier.lora_purify import load_lora_gguf, save_lora_gguf
+
+        rng = np.random.default_rng(77)
+        m1 = "blk.3.ffn_down.weight"
+        m2 = "blk.35.attn_output.weight"
+        adapter = {
+            m1: (rng.standard_normal((24, 32)).astype(np.float32), rng.standard_normal((48, 24)).astype(np.float32)),
+            m2: (rng.standard_normal((24, 32)).astype(np.float32), rng.standard_normal((48, 24)).astype(np.float32)),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            g_in = Path(tmp) / "raw.lora.gguf"
+            g_out = Path(tmp) / "pur.lora.gguf"
+            g_mrg = Path(tmp) / "mrg.lora.gguf"
+            info_in = save_lora_gguf(g_in, adapter, architecture="qwen4", lora_alpha=16.0, kv_invariant=True)
+            self.assertEqual(info_in["tensors_written"], 4)
+            loaded, meta = load_lora_gguf(g_in)
+            self.assertEqual(meta["architecture"], "qwen4")
+            self.assertAlmostEqual(meta["lora_alpha"], 16.0, places=5)
+            np.testing.assert_allclose(loaded[m1][0], adapter[m1][0], rtol=0.0, atol=0.0)
+            np.testing.assert_allclose(loaded[m2][1], adapter[m2][1], rtol=0.0, atol=0.0)
+
+            env = os.environ.copy()
+            signed = False
+            try:
+                from xeno_frontier.receipts import generate_ed25519_keypair, verify_receipt
+
+                priv_b64, pub_b64 = generate_ed25519_keypair()
+                env["XENO_TEST_PURIFY_KEY"] = priv_b64
+                signed = True
+            except RuntimeError:
+                pub_b64 = ""
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "xeno_frontier.lora_purify",
+                "purify",
+                str(g_in),
+                "--out",
+                str(g_out),
+                "--rank",
+                "8",
+                "--damp-layers",
+                "35:0.35",
+                "--kv-invariant-only",
+                "--json",
+            ]
+            if signed:
+                cmd.extend(["--sign-key-env", "XENO_TEST_PURIFY_KEY"])
+            r_pur = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
+            data = json.loads(r_pur.stdout)
+            if signed:
+                vr = verify_receipt(data, expected_public_key_b64=pub_b64)
+                self.assertTrue(vr["valid"])
+                payload = data["payload"]
+            else:
+                payload = data
+            self.assertEqual(payload["modules_purified"], 2)
+            self.assertEqual(payload["per_module"][m2]["layer_damp"], 0.35)
+            pur_loaded, _ = load_lora_gguf(g_out)
+            self.assertEqual(pur_loaded[m1][0].shape, (8, 32))
+            self.assertEqual(pur_loaded[m2][1].shape, (48, 8))
+
+            r_mrg = subprocess.run(
+                [sys.executable, "-m", "xeno_frontier.lora_purify", "merge", str(g_in), str(g_out), "--out", str(g_mrg), "--rank", "6", "--json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            jm = json.loads(r_mrg.stdout)
+            self.assertEqual(jm["modules_merged"], 2)
+            ml, _ = load_lora_gguf(g_mrg)
+            self.assertEqual(ml[m1][0].shape, (6, 32))
+
 
 if __name__ == "__main__":
     unittest.main()

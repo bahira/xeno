@@ -7,7 +7,11 @@ weight matrix. Pure NumPy FP64 internally (zero mandatory PyTorch dependency).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import re
+import struct
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -20,9 +24,12 @@ __all__ = [
     "is_kv_invariant_module",
     "orthonormalize_columns",
     "qr_svd_purify_lora",
+    "purify_adapter_bundle",
     "merge_orthogonal_loras",
     "load_lora_npz",
     "save_lora_npz",
+    "load_lora_gguf",
+    "save_lora_gguf",
     "main",
 ]
 
@@ -367,56 +374,357 @@ def load_lora_npz(path: str | Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         raw.close()
 
 
+_GGUF_MAGIC = b"GGUF"
+_GGML_F32 = 0
+_GGML_F16 = 1
+_GGML_BF16 = 30
+_GGUF_FMT: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),
+    1: ("<b", 1),
+    2: ("<H", 2),
+    3: ("<h", 2),
+    4: ("<I", 4),
+    5: ("<i", 4),
+    6: ("<f", 4),
+    7: ("<B", 1),
+    10: ("<Q", 8),
+    11: ("<q", 8),
+    12: ("<d", 8),
+}
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:blk|layers)\.(\d+)\.")
+
+
+def _parse_damp_layers(spec: str) -> dict[int, float]:
+    out: dict[int, float] = {}
+    for tok in spec.split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        if ":" not in s:
+            raise ValueError(f"invalid --damp-layers entry {s!r}; expected LAYER:FACTOR")
+        lk, lv = s.split(":", 1)
+        out[int(lk.strip())] = float(lv.strip())
+    return out
+
+
+def purify_adapter_bundle(
+    adapter: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    target_rank: int,
+    soft_shrink_frac: float = 0.0,
+    gain: float = 1.0,
+    layer_damping: Mapping[int, float] | None = None,
+    protected_bases: Mapping[str, np.ndarray] | None = None,
+    kv_invariant_only: bool = False,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+    """Apply QR-SVD purification across every module in a ``{mod: (A, B)}`` adapter dict."""
+    purified: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    stats_map: dict[str, dict[str, Any]] = {}
+    skipped: list[str] = []
+    max_leak = 0.0
+    for mod, (a_mat, b_mat) in sorted(adapter.items()):
+        if kv_invariant_only and not is_kv_invariant_module(mod):
+            skipped.append(mod)
+            continue
+        damp = 1.0
+        if layer_damping:
+            m = _LAYER_IDX_RE.search(mod)
+            if m and int(m.group(1)) in layer_damping:
+                damp = float(layer_damping[int(m.group(1))])
+        prot = protected_bases.get(mod) if protected_bases else None
+        a_new, b_new, st = qr_svd_purify_lora(
+            a_mat,
+            b_mat,
+            target_rank=target_rank,
+            soft_shrink_frac=soft_shrink_frac,
+            gain=gain,
+            protected_basis=prot,
+            layer_damp=damp,
+        )
+        purified[mod] = (a_new, b_new)
+        stats_map[mod] = st
+        max_leak = max(max_leak, float(st["max_protected_leak_fp32"]))
+
+    report: dict[str, Any] = {
+        "modules_purified": len(purified),
+        "skipped_forbidden_modules": skipped,
+        "max_protected_leak_fp32": max_leak,
+        "per_module": stats_map,
+    }
+    return purified, report
+
+
+def _gguf_read_exact(fh, n: int) -> bytes:
+    data = fh.read(n)
+    if len(data) != n:
+        raise ValueError(f"truncated GGUF: expected {n} bytes, got {len(data)}")
+    return data
+
+
+def _gguf_read_str(fh) -> str:
+    (slen,) = struct.unpack("<Q", _gguf_read_exact(fh, 8))
+    if slen > 16 * 1024 * 1024:
+        raise ValueError(f"GGUF string too large: {slen}")
+    return _gguf_read_exact(fh, slen).decode("utf-8", errors="replace")
+
+
+def _gguf_read_val(fh, vtype: int, depth: int = 0) -> Any:
+    if depth > 8:
+        raise ValueError("GGUF metadata nesting too deep")
+    if vtype in _GGUF_FMT:
+        fmt, sz = _GGUF_FMT[vtype]
+        return struct.unpack(fmt, _gguf_read_exact(fh, sz))[0]
+    if vtype == 8:
+        return _gguf_read_str(fh)
+    if vtype == 9:
+        etype, count = struct.unpack("<IQ", _gguf_read_exact(fh, 12))
+        if count > 16 * 1024 * 1024:
+            raise ValueError(f"GGUF array too large: {count}")
+        if etype in _GGUF_FMT:
+            _, sz = _GGUF_FMT[etype]
+            _gguf_read_exact(fh, sz * count)
+        else:
+            for _ in range(count):
+                _gguf_read_val(fh, etype, depth + 1)
+        return None
+    raise ValueError(f"unknown GGUF metadata type: {vtype}")
+
+
+def _gguf_pack_kv_str(key: str, val: str) -> bytes:
+    kb, vb = key.encode("utf-8"), val.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<IQ", 8, len(vb)) + vb
+
+
+def _gguf_pack_kv_u32(key: str, val: int) -> bytes:
+    kb = key.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<II", 4, int(val))
+
+
+def _gguf_pack_kv_f32(key: str, val: float) -> bytes:
+    kb = key.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<If", 6, float(val))
+
+
+def _gguf_pack_kv_bool(key: str, val: bool) -> bytes:
+    kb = key.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<IB", 7, 1 if val else 0)
+
+
+def load_lora_gguf(path: str | Path) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+    """Load a GGUF v2/v3 LoRA adapter (``F32``/``F16``/``BF16``) into ``{mod: (A [r,d_in], B [d_out,r])}``."""
+    p = Path(path)
+    file_size = p.stat().st_size
+    if file_size < 24:
+        raise ValueError(f"file too small to be a valid GGUF: {file_size}")
+
+    meta: dict[str, Any] = {}
+    alignment = 32
+    tensors: list[dict[str, Any]] = []
+    with p.open("rb") as fh:
+        magic = _gguf_read_exact(fh, 4)
+        if magic != _GGUF_MAGIC:
+            raise ValueError(f"invalid GGUF magic: {magic!r}")
+        version, n_tensors, n_kv = struct.unpack("<IQQ", _gguf_read_exact(fh, 20))
+        if version not in (2, 3):
+            raise ValueError(f"unsupported GGUF version: {version}")
+        for _ in range(n_kv):
+            key = _gguf_read_str(fh)
+            (vtype,) = struct.unpack("<I", _gguf_read_exact(fh, 4))
+            val = _gguf_read_val(fh, vtype)
+            if val is not None:
+                meta[key] = val
+            if key == "general.alignment" and isinstance(val, int) and val > 0:
+                alignment = val
+        for _ in range(n_tensors):
+            tname = _gguf_read_str(fh)
+            (n_dims,) = struct.unpack("<I", _gguf_read_exact(fh, 4))
+            if n_dims != 2:
+                raise ValueError(f"expected 2D LoRA tensor, got {n_dims}D for {tname!r}")
+            dims = struct.unpack("<2Q", _gguf_read_exact(fh, 16))
+            gtype, rel_off = struct.unpack("<IQ", _gguf_read_exact(fh, 12))
+            tensors.append({"name": tname, "dims": dims, "ggml_type": gtype, "offset": rel_off})
+        header_end = fh.tell()
+        data_start = ((header_end + alignment - 1) // alignment) * alignment
+
+        pairs: dict[str, dict[str, np.ndarray]] = {}
+        for ti in tensors:
+            tname = ti["name"]
+            if tname.endswith(".lora_a"):
+                mod = tname[: -len(".lora_a")]
+                slot = "A"
+            elif tname.endswith(".lora_b"):
+                mod = tname[: -len(".lora_b")]
+                slot = "B"
+            else:
+                continue
+            ne0, ne1 = int(ti["dims"][0]), int(ti["dims"][1])  # GGUF [cols, rows]
+            n_elems = ne0 * ne1
+            gtype = int(ti["ggml_type"])
+            off = data_start + int(ti["offset"])
+            fh.seek(off)
+            if gtype == _GGML_F32:
+                buf = _gguf_read_exact(fh, n_elems * 4)
+                arr = np.frombuffer(buf, dtype="<f4").reshape(ne1, ne0).copy()
+            elif gtype == _GGML_F16:
+                buf = _gguf_read_exact(fh, n_elems * 2)
+                arr = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(ne1, ne0).copy()
+            elif gtype == _GGML_BF16:
+                buf = _gguf_read_exact(fh, n_elems * 2)
+                u16 = np.frombuffer(buf, dtype="<u2").astype(np.uint32)
+                arr = (u16 << 16).view(np.float32).reshape(ne1, ne0).copy()
+            else:
+                raise ValueError(f"unsupported LoRA GGML type {gtype} for {tname!r}")
+            pairs.setdefault(mod, {})[slot] = arr
+
+    adapter: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for mod, parts in sorted(pairs.items()):
+        if "A" not in parts or "B" not in parts:
+            raise ValueError(f"incomplete GGUF LoRA pair for {mod!r}")
+        adapter[mod] = (parts["A"], parts["B"])
+    info = {
+        "gguf_version": int(version),
+        "architecture": meta.get("general.architecture", "unknown"),
+        "lora_alpha": float(meta.get("adapter.lora.alpha", 1.0)),
+        "alignment": int(alignment),
+        "metadata": meta,
+    }
+    return adapter, info
+
+
+def save_lora_gguf(
+    path: str | Path,
+    adapter: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    architecture: str = "llama",
+    lora_alpha: float = 1.0,
+    kv_invariant: bool = False,
+    alignment: int = 32,
+) -> dict[str, Any]:
+    """Write a spec-compliant GGUF v3 LoRA adapter (``F32`` tensors, aligned data)."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    kvs = [
+        _gguf_pack_kv_str("general.architecture", str(architecture)),
+        _gguf_pack_kv_str("general.type", "adapter"),
+        _gguf_pack_kv_str("adapter.type", "lora"),
+        _gguf_pack_kv_f32("adapter.lora.alpha", float(lora_alpha)),
+        _gguf_pack_kv_u32("general.alignment", int(alignment)),
+        _gguf_pack_kv_bool("xeno.kv_invariant", bool(kv_invariant)),
+    ]
+    t_table = bytearray()
+    t_blobs = bytearray()
+    tensors_written = 0
+
+    for mod, (a_raw, b_raw) in sorted(adapter.items()):
+        a_f32 = np.ascontiguousarray(a_raw, dtype="<f4")  # [r, d_in]
+        b_f32 = np.ascontiguousarray(b_raw, dtype="<f4")  # [d_out, r]
+        _validate_ab(a_f32, b_f32)
+        for suffix, arr in ((".lora_a", a_f32), (".lora_b", b_f32)):
+            pad = (-len(t_blobs)) % alignment
+            t_blobs.extend(b"\x00" * pad)
+            rel_off = len(t_blobs)
+            t_blobs.extend(arr.tobytes(order="C"))
+            tname_b = f"{mod}{suffix}".encode("utf-8")
+            ne1, ne0 = arr.shape  # GGUF dims = [ne0 (cols), ne1 (rows)]
+            t_table += struct.pack("<Q", len(tname_b)) + tname_b
+            t_table += struct.pack("<IQQ", 2, ne0, ne1)
+            t_table += struct.pack("<IQ", _GGML_F32, rel_off)
+            tensors_written += 1
+
+    header = bytearray()
+    header += _GGUF_MAGIC
+    header += struct.pack("<IQQ", 3, tensors_written, len(kvs))
+    prefix = bytes(header) + b"".join(kvs) + bytes(t_table)
+    pad_hdr = (-len(prefix)) % alignment
+    blob = prefix + b"\x00" * pad_hdr + bytes(t_blobs)
+    out.write_bytes(blob)
+    return {
+        "path": str(out),
+        "size_bytes": len(blob),
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "tensors_written": tensors_written,
+    }
+
+
+def _load_adapter_auto(path: str | Path) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+    if str(path).lower().endswith(".gguf"):
+        return load_lora_gguf(path)
+    return load_lora_npz(path), {"architecture": "llama", "lora_alpha": 1.0}
+
+
+def _save_adapter_auto(
+    path: str | Path,
+    adapter: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    meta: Mapping[str, Any] | None = None,
+    kv_invariant: bool = False,
+) -> dict[str, Any]:
+    if str(path).lower().endswith(".gguf"):
+        m = meta or {}
+        return save_lora_gguf(
+            path,
+            adapter,
+            architecture=str(m.get("architecture", "llama")),
+            lora_alpha=float(m.get("lora_alpha", 1.0)),
+            kv_invariant=kv_invariant,
+        )
+    save_lora_npz(path, adapter)
+    p = Path(path)
+    raw = p.read_bytes()
+    return {
+        "path": str(p),
+        "size_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "tensors_written": len(adapter) * 2,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_pur = sub.add_parser("purify", help="QR-SVD denoise and truncate an .npz LoRA bundle")
-    p_pur.add_argument("input", help="Input .npz LoRA bundle")
-    p_pur.add_argument("--out", required=True, help="Output .npz LoRA bundle")
+    p_pur = sub.add_parser("purify", help="QR-SVD denoise and truncate an .npz or .lora.gguf LoRA bundle")
+    p_pur.add_argument("input", help="Input .npz or .gguf LoRA bundle")
+    p_pur.add_argument("--out", required=True, help="Output .npz or .gguf LoRA bundle")
     p_pur.add_argument("--rank", type=int, required=True, help="Target rank")
     p_pur.add_argument("--soft-shrink", type=float, default=0.0)
     p_pur.add_argument("--gain", type=float, default=1.0)
+    p_pur.add_argument("--damp-layers", default="", help="Optional comma-separated LAYER:FACTOR damping map")
     p_pur.add_argument("--kv-invariant-only", action="store_true")
+    p_pur.add_argument("--sign-key-env", default="", help="Optional env var with base64 32-byte Ed25519 key to sign receipt")
     p_pur.add_argument("--json", action="store_true")
 
-    p_mrg = sub.add_parser("merge", help="Orthogonally merge 2+ .npz LoRA bundles")
-    p_mrg.add_argument("inputs", nargs="+", help="Input .npz LoRA bundles")
-    p_mrg.add_argument("--out", required=True, help="Output .npz LoRA bundle")
+    p_mrg = sub.add_parser("merge", help="Orthogonally merge 2+ .npz or .lora.gguf LoRA bundles")
+    p_mrg.add_argument("inputs", nargs="+", help="Input .npz or .gguf LoRA bundles")
+    p_mrg.add_argument("--out", required=True, help="Output .npz or .gguf LoRA bundle")
     p_mrg.add_argument("--weights", default="", help="Comma-separated scaling weights")
     p_mrg.add_argument("--rank", type=int, default=0, help="Optional post-merge target rank")
     p_mrg.add_argument("--kv-invariant-only", action="store_true")
+    p_mrg.add_argument("--sign-key-env", default="", help="Optional env var with base64 32-byte Ed25519 key to sign receipt")
     p_mrg.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "purify":
-        src = load_lora_npz(args.input)
-        purified: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        stats_map: dict[str, dict[str, Any]] = {}
-        skipped: list[str] = []
-        for mod, (a_mat, b_mat) in sorted(src.items()):
-            if args.kv_invariant_only and not is_kv_invariant_module(mod):
-                skipped.append(mod)
-                continue
-            a_new, b_new, st = qr_svd_purify_lora(
-                a_mat,
-                b_mat,
-                target_rank=args.rank,
-                soft_shrink_frac=args.soft_shrink,
-                gain=args.gain,
-            )
-            purified[mod] = (a_new, b_new)
-            stats_map[mod] = st
-        save_lora_npz(args.out, purified)
-        report: dict[str, Any] = {
-            "command": "purify",
-            "output": args.out,
-            "modules_purified": len(purified),
-            "skipped_forbidden_modules": skipped,
-            "per_module": stats_map,
-        }
+        src, meta = _load_adapter_auto(args.input)
+        damps = _parse_damp_layers(args.damp_layers) if args.damp_layers else None
+        purified, report = purify_adapter_bundle(
+            src,
+            target_rank=args.rank,
+            soft_shrink_frac=args.soft_shrink,
+            gain=args.gain,
+            layer_damping=damps,
+            kv_invariant_only=args.kv_invariant_only,
+        )
+        out_info = _save_adapter_auto(
+            args.out, purified, meta=meta, kv_invariant=args.kv_invariant_only
+        )
+        report["command"] = "purify"
+        report["output"] = args.out
+        report["output_artifact"] = out_info
     else:
-        bundles = [load_lora_npz(p) for p in args.inputs]
+        loaded = [_load_adapter_auto(p) for p in args.inputs]
+        bundles = [x[0] for x in loaded]
+        meta0 = loaded[0][1] if loaded else {"architecture": "llama", "lora_alpha": 1.0}
         wts = (
             [float(x.strip()) for x in args.weights.split(",") if x.strip()]
             if args.weights
@@ -428,12 +736,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_rank=(args.rank if args.rank > 0 else None),
             kv_invariant_only=args.kv_invariant_only,
         )
-        save_lora_npz(args.out, merged)
+        out_info = _save_adapter_auto(
+            args.out, merged, meta=meta0, kv_invariant=args.kv_invariant_only
+        )
         report["command"] = "merge"
         report["output"] = args.out
+        report["output_artifact"] = out_info
+
+    emitted: dict[str, Any] = report
+    if args.sign_key_env:
+        priv_b64 = os.environ.get(args.sign_key_env)
+        if not priv_b64:
+            raise ValueError(f"signing key env var {args.sign_key_env!r} is empty or unset")
+        from .receipts import sign_receipt
+
+        emitted = sign_receipt(report, private_key_b64=priv_b64)
 
     if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(emitted, indent=2, sort_keys=True))
     else:
         print(f"xeno_frontier.lora_purify {report['command']}: wrote {args.out}")
     return 0
