@@ -577,7 +577,7 @@ static inline double xeno_dinkelbach_plan_k_fork(
 
             /* Update fork candidate pool for future budgets m' > m (strictly causal) */
             if (p_second) {
-                double p2 = xeno_ds41_clamp_f64(p_second[d], 0.0, 1.0);
+                double p2 = xeno_ds41_clamp_f64(p_second[d], 0.0, 1.0 - p1);
                 double fg = surv_prev * p2;
                 if (fg > best_fork_gain) {
                     best_fork_gain = fg;

@@ -47,6 +47,8 @@ typedef enum {
     XVM_OP_HALT,
     XVM_OP_GEMV_XBT1,
     XVM_OP_GEMV_TCQ8,
+    XVM_OP_GEMV_Q4_SPEAR,
+    XVM_OP_GEMV_Q2_H8,
     XVM_OP_PROVE_STEP
 } XvmOpCode;
 

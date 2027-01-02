@@ -43,6 +43,10 @@ __all__ = [
     "dinkelbach_plan_k_fork",
     "TetrisAllocation",
     "MoeTetrisAllocator",
+    "int8_split_nibble_v2",
+    "int8_join_nibble_v2",
+    "dinkelbach_plan_k_fork_v2",
+    "moe_tetris_alloc_v2",
     "higham_dot_gamma_f32",
     "higham_can_prune_subpage",
     "NumericalFaultError",
@@ -229,7 +233,7 @@ def philox4x32_u52(
         k0 = (k0 + _PHILOX_W0) & _U32_MASK
         k1 = (k1 + _PHILOX_W1) & _U32_MASK
 
-    return (((c0 << 32) | c1) >> 12) & _U52_MAX
+    return ((c1 << 32) | c0) & _U52_MAX
 
 
 def _gumbel_exact_scalar(u: int) -> float:
@@ -916,3 +920,145 @@ class NumericQuarantineGuard:
         cb = self._reset_callbacks.get(sid)
         if cb is not None:
             cb()
+
+
+# ---------------------------------------------------------------------------
+# 7. C-Canonical v2 Parity APIs (matching core/xeno_ds41_jewels.h bit-exact)
+# ---------------------------------------------------------------------------
+
+
+def int8_split_nibble_v2(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """C-canonical split matching ``xeno_int8_split_nibble``: ``8 * hi4_q + lo4_q == x``."""
+    arr = np.asarray(x, dtype=np.int8)
+    u = np.bitwise_xor(arr.view(np.uint8), np.uint8(0x80)).astype(np.int32)
+    hi4_q = (2 * (u >> 4) - 15).astype(np.int8)
+    lo4_q = ((u & 0x0F) - 8).astype(np.int8)
+    return hi4_q, lo4_q
+
+
+def int8_join_nibble_v2(hi4_q: np.ndarray, lo4_q: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`int8_split_nibble_v2`, matching ``xeno_int8_join_nibble``."""
+    hi = np.asarray(hi4_q, dtype=np.int32)
+    lo = np.asarray(lo4_q, dtype=np.int32)
+    return (8 * hi + lo).astype(np.int8)
+
+
+def _clamp_f64_c(x: float, lo: float, hi: float) -> float:
+    if not math.isfinite(x):
+        return lo
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+
+def dinkelbach_plan_k_fork_v2(
+    p_primary: Sequence[float],
+    p_second: Optional[Sequence[float]] = None,
+    step_cost_ms: Optional[Sequence[float]] = None,
+) -> Tuple[int, int, float]:
+    """C-canonical 1-row fork Dinkelbach planner matching ``xeno_dinkelbach_plan_k_fork``."""
+    k_max = len(p_primary)
+    if k_max == 0:
+        return 0, -1, 0.0
+    best_k = 1
+    best_fork = -1
+    lam = 0.0
+    for _ in range(32):
+        cand_k = 1
+        cand_fork = -1
+        cand_gain = 1.0
+        cand_cost = 1.0
+        best_obj = -1e300
+        surv_prev = 1.0
+        chain_exp = 1.0
+        best_fork_gain = 0.0
+        best_fork_idx = -1
+        for m in range(1, k_max + 1):
+            d = m - 1
+            p1 = _clamp_f64_c(float(p_primary[d]), 0.0, 1.0)
+            surv_cur = surv_prev * p1
+            cost = 1.0 + 0.05 * float(m)
+            if step_cost_ms is not None:
+                c = float(step_cost_ms[d])
+                cost = c if (math.isfinite(c) and c > 0.0) else 1.0
+            gain_chain = chain_exp + surv_cur
+            obj_chain = gain_chain - lam * cost
+            if obj_chain > best_obj + 1e-15:
+                best_obj = obj_chain
+                cand_k = m
+                cand_fork = -1
+                cand_gain = gain_chain
+                cand_cost = cost
+            if m >= 2 and best_fork_idx >= 0 and best_fork_gain > 0.0:
+                gain_fork = chain_exp + best_fork_gain
+                obj_fork = gain_fork - lam * cost
+                if obj_fork > best_obj + 1e-15:
+                    best_obj = obj_fork
+                    cand_k = m
+                    cand_fork = best_fork_idx
+                    cand_gain = gain_fork
+                    cand_cost = cost
+            if p_second is not None:
+                p2 = _clamp_f64_c(float(p_second[d]), 0.0, 1.0 - p1)
+                fg = surv_prev * p2
+                if fg > best_fork_gain:
+                    best_fork_gain = fg
+                    best_fork_idx = d
+            chain_exp += surv_cur
+            surv_prev = surv_cur
+        next_lam = cand_gain / cand_cost
+        best_k = cand_k
+        best_fork = cand_fork
+        if abs(best_obj) <= 1e-12 or abs(next_lam - lam) <= 1e-12:
+            lam = next_lam
+            break
+        lam = next_lam
+    return best_k, best_fork, lam
+
+
+def moe_tetris_alloc_v2(
+    masks: Sequence[int],
+    surv: np.ndarray,
+    n_seqs: int,
+    n_depths: int,
+    budget: int,
+    marginal_weight: float,
+) -> Tuple[int, np.ndarray, int]:
+    """C-canonical prefix-closed MoE-TETRIS allocator matching ``xeno_moe_tetris_alloc``."""
+    full_384 = (1 << 384) - 1
+    out_selected = np.zeros((n_seqs, n_depths), dtype=np.uint8)
+    if n_seqs == 0 or n_depths == 0 or budget == 0:
+        return 0, out_selected, 0
+    w = float(np.float32(marginal_weight)) if (math.isfinite(marginal_weight) and marginal_weight > 0.0) else 0.0
+    surv_f32 = np.asarray(surv, dtype=np.float32).reshape(n_seqs, n_depths)
+    u = 0
+    total_selected = 0
+    for d in range(n_depths):
+        if total_selected >= budget:
+            break
+        while total_selected < budget:
+            best_b = -1
+            best_score = np.float32(0.0)
+            for b in range(n_seqs):
+                if out_selected[b, d]:
+                    continue
+                if d > 0 and not out_selected[b, d - 1]:
+                    continue
+                s = np.float32(surv_f32[b, d])
+                if not math.isfinite(float(s)) or float(s) <= 0.0:
+                    continue
+                m = int(masks[b * n_depths + d]) & full_384
+                marg = (m & ~u).bit_count()
+                denom = np.float32(np.float32(1.0) + np.float32(np.float32(w) * np.float32(marg)))
+                score = np.float32(s / denom)
+                if best_b < 0 or float(score) > float(best_score):
+                    best_score = score
+                    best_b = b
+            if best_b < 0:
+                break
+            out_selected[best_b, d] = np.uint8(1)
+            u |= int(masks[best_b * n_depths + d]) & full_384
+            total_selected += 1
+    return total_selected, out_selected, u

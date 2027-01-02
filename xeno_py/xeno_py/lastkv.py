@@ -113,13 +113,18 @@ class LastKVCache:
         last_kv = self.current[-1]
         if last_kv is None:
             raise ValueError("Cannot commit empty chunk")
+        if last_kv[0].shape[1] != self.chunk_size or last_kv[1].shape[1] != self.chunk_size:
+            raise ValueError(
+                f"Cannot commit partial chunk: expected length {self.chunk_size}, "
+                f"got K={last_kv[0].shape[1]} V={last_kv[1].shape[1]}"
+            )
         # Append final layer's K/V to shared deep history.
         self.deep = _cat_kv(self.deep, last_kv)
         # If L4 archives are attached, spill anything older than the most recent
         # completed chunk (which stays hot for blending into `previous`).
         if self.l4_archives is not None and self.deep is not None:
             dk, dv = self.deep
-            old_len = dk.shape[1] - self.chunk_size
+            old_len = max(0, dk.shape[1] - self.chunk_size)
             if old_len > 0:
                 n_kv = dk.shape[0]
                 if len(self.l4_archives) != n_kv:
@@ -283,10 +288,19 @@ class LastKVAttention:
         if cache.deep is not None:
             dk, dv = cache.deep
             old_len = dk.shape[1] - cfg.chunk_size
+            if old_len < 0:
+                raise ValueError(
+                    f"cache.deep length {dk.shape[1]} < chunk_size {cfg.chunk_size}"
+                )
             if old_len > 0:
                 old_k = dk[:, :old_len]
                 old_v = dv[:, :old_len]
-            pk_loc, pv_loc = cache.previous[self.layer_idx]  # type: ignore[misc]
+            prev_pair = cache.previous[self.layer_idx]
+            if prev_pair is None:
+                raise ValueError(
+                    f"cache.previous[{self.layer_idx}] is None while cache.deep is populated"
+                )
+            pk_loc, pv_loc = prev_pair
             alpha = _sigmoid(self.prev_chunk_alphas).astype(np.float32)[:, None, None]
             dvs = self.deep_v_scale[:, None, None] if cfg.deep_kv_rescale else np.ones((G, 1, 1), dtype=np.float32)
             prev_k = alpha * dk[:, old_len:] + (1.0 - alpha) * pk_loc
@@ -303,15 +317,25 @@ class LastKVAttention:
             # Optional L4 cold retrieval over offloaded shared deep history
             if cache.l4_archives is not None and l4_top_k > 0 and cache.l4_archives[g].n_tok > 0:
                 arch = cache.l4_archives[g]
-                _ps, _ss, lk, lv, _st = arch.query_exact_topk(q[h, -1], k=l4_top_k)
-                if arch.mode == "bf16_v7":
-                    lk = bf16_u16_to_f32(lk)
-                    lv = bf16_u16_to_f32(lv)
-                if ok_g is not None:
-                    ok_g = np.concatenate([lk, ok_g], axis=0)
-                    ov_g = np.concatenate([lv, ov_g], axis=0)
-                else:
-                    ok_g, ov_g = lk, lv
+                seen_pos: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+                for qt in range(t_len):
+                    ps, _ss, lk_t, lv_t, _st = arch.query_exact_topk(q[h, qt], k=l4_top_k)
+                    if arch.mode == "bf16_v7":
+                        lk_t = bf16_u16_to_f32(lk_t)
+                        lv_t = bf16_u16_to_f32(lv_t)
+                    for idx_p, pos_val in enumerate(np.asarray(ps).tolist()):
+                        pi = int(pos_val)
+                        if pi not in seen_pos:
+                            seen_pos[pi] = (lk_t[idx_p], lv_t[idx_p])
+                if seen_pos:
+                    ordered_keys = sorted(seen_pos.keys())
+                    lk = np.stack([seen_pos[pi][0] for pi in ordered_keys], axis=0)
+                    lv = np.stack([seen_pos[pi][1] for pi in ordered_keys], axis=0)
+                    if ok_g is not None:
+                        ok_g = np.concatenate([lk, ok_g], axis=0)
+                        ov_g = np.concatenate([lv, ov_g], axis=0)
+                    else:
+                        ok_g, ov_g = lk, lv
 
             pk_g = prev_k[g] if prev_k is not None else None
             pv_g = prev_v[g] if prev_v is not None else None

@@ -47,6 +47,10 @@ static inline void xeno_spear_topk_fast_reject_f32(
     uint8_t * restrict keep_mask,
     size_t * restrict pruned_out
 ) {
+    if (n > 0u && (x == NULL || keep_mask == NULL)) {
+        if (pruned_out != NULL) *pruned_out = 0u;
+        return;
+    }
     if (isnan(threshold)) {
         for (size_t i = 0u; i < n; ++i) {
             keep_mask[i] = 1u;
@@ -99,17 +103,21 @@ static inline size_t xeno_spear_learned_predict_pos_f32(
     size_t n,
     XenoSpearCdfModel model
 ) {
-    if (n <= 1u || q <= kmin) return 0u;
+    if (n <= 1u || isnan(q) || isnan(kmin) || isnan(kmax) || kmax <= kmin || q <= kmin) return 0u;
     if (q >= kmax) return n - 1u;
-    const float span = kmax - kmin;
-    const float inv_span = 1.0f / ((span > 1.0e-12f) ? span : 1.0e-12f);
-    float u = (q - kmin) * inv_span;
-    if (u < 0.0f) u = 0.0f;
-    if (u > 1.0f) u = 1.0f;
-    float p_norm = xeno_spear_cdf_eval_f32(u, model);
-    if (p_norm < 0.0f) p_norm = 0.0f;
-    if (p_norm > 1.0f) p_norm = 1.0f;
-    return (size_t)lrintf(p_norm * (float)(n - 1u));
+    const double span = (double)kmax - (double)kmin;
+    if (!isfinite(span) || span <= 0.0) return 0u;
+    double u = ((double)q - (double)kmin) / ((span > 1.0e-12) ? span : 1.0e-12);
+    if (!isfinite(u) || u <= 0.0) return 0u;
+    if (u >= 1.0) return n - 1u;
+    double p_norm = xeno_spear_cdf_eval_f64(u, model);
+    if (!isfinite(p_norm) || p_norm <= 0.0) return 0u;
+    if (p_norm >= 1.0) return n - 1u;
+    const double pos = p_norm * (double)(n - 1u);
+    if (!isfinite(pos) || pos <= 0.0) return 0u;
+    if (pos >= (double)(n - 1u)) return n - 1u;
+    size_t pred = (size_t)llround(pos);
+    return (pred >= n) ? (n - 1u) : pred;
 }
 
 static inline size_t xeno_spear_learned_compute_err_f32(
@@ -117,7 +125,7 @@ static inline size_t xeno_spear_learned_compute_err_f32(
     size_t n,
     XenoSpearCdfModel model
 ) {
-    if (n <= 1u) return 0u;
+    if (n <= 1u || keys == NULL) return 0u;
     const float kmin = keys[0];
     const float kmax = keys[n - 1u];
     size_t max_err = 0u;
@@ -138,7 +146,7 @@ static inline size_t xeno_spear_learned_lower_bound_f32(
     size_t * restrict cmp_out
 ) {
     size_t cmps = 0u;
-    if (n == 0u || q <= keys[0]) {
+    if (n == 0u || keys == NULL || isnan(q) || isnan(keys[0]) || isnan(keys[n - 1u]) || q <= keys[0]) {
         if (cmp_out != NULL) *cmp_out = 0u;
         return 0u;
     }
@@ -146,7 +154,8 @@ static inline size_t xeno_spear_learned_lower_bound_f32(
         if (cmp_out != NULL) *cmp_out = 0u;
         return n;
     }
-    const size_t pred = xeno_spear_learned_predict_pos_f32(q, keys[0], keys[n - 1u], n, model);
+    const size_t pred_raw = xeno_spear_learned_predict_pos_f32(q, keys[0], keys[n - 1u], n, model);
+    const size_t pred = (pred_raw >= n) ? (n - 1u) : pred_raw;
     size_t lo = (pred > exact_err) ? (pred - exact_err) : 0u;
     size_t hi = (exact_err < n - pred - 1u) ? (pred + exact_err + 1u) : n;
 
@@ -178,17 +187,21 @@ static inline size_t xeno_spear_learned_predict_pos_u64(
     size_t n,
     XenoSpearCdfModel model
 ) {
-    if (n <= 1u || q <= kmin) return 0u;
+    if (n <= 1u || kmax <= kmin || q <= kmin) return 0u;
     if (q >= kmax) return n - 1u;
     const uint64_t span = kmax - kmin;
     if (span == 0u) return 0u;
     double u = (double)(q - kmin) / (double)span;
-    if (u < 0.0) u = 0.0;
-    if (u > 1.0) u = 1.0;
+    if (!isfinite(u) || u <= 0.0) return 0u;
+    if (u >= 1.0) return n - 1u;
     double p_norm = xeno_spear_cdf_eval_f64(u, model);
-    if (p_norm < 0.0) p_norm = 0.0;
-    if (p_norm > 1.0) p_norm = 1.0;
-    return (size_t)llround(p_norm * (double)(n - 1u));
+    if (!isfinite(p_norm) || p_norm <= 0.0) return 0u;
+    if (p_norm >= 1.0) return n - 1u;
+    const double pos = p_norm * (double)(n - 1u);
+    if (!isfinite(pos) || pos <= 0.0) return 0u;
+    if (pos >= (double)(n - 1u)) return n - 1u;
+    size_t pred = (size_t)llround(pos);
+    return (pred >= n) ? (n - 1u) : pred;
 }
 
 static inline size_t xeno_spear_learned_compute_err_u64(
@@ -196,7 +209,7 @@ static inline size_t xeno_spear_learned_compute_err_u64(
     size_t n,
     XenoSpearCdfModel model
 ) {
-    if (n <= 1u) return 0u;
+    if (n <= 1u || keys == NULL) return 0u;
     const uint64_t kmin = keys[0];
     const uint64_t kmax = keys[n - 1u];
     size_t max_err = 0u;
@@ -217,7 +230,7 @@ static inline size_t xeno_spear_learned_lower_bound_u64(
     size_t * restrict cmp_out
 ) {
     size_t cmps = 0u;
-    if (n == 0u || q <= keys[0]) {
+    if (n == 0u || keys == NULL || q <= keys[0]) {
         if (cmp_out != NULL) *cmp_out = 0u;
         return 0u;
     }
@@ -225,7 +238,8 @@ static inline size_t xeno_spear_learned_lower_bound_u64(
         if (cmp_out != NULL) *cmp_out = 0u;
         return n;
     }
-    const size_t pred = xeno_spear_learned_predict_pos_u64(q, keys[0], keys[n - 1u], n, model);
+    const size_t pred_raw = xeno_spear_learned_predict_pos_u64(q, keys[0], keys[n - 1u], n, model);
+    const size_t pred = (pred_raw >= n) ? (n - 1u) : pred_raw;
     size_t lo = (pred > exact_err) ? (pred - exact_err) : 0u;
     size_t hi = (exact_err < n - pred - 1u) ? (pred + exact_err + 1u) : n;
 

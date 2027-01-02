@@ -47,8 +47,27 @@ extern "C" {
 
 typedef enum {
     XVM_CODEC_XBT1 = 1,
-    XVM_CODEC_TCQ8 = 2
+    XVM_CODEC_TCQ8 = 2,
+    XVM_CODEC_Q4_SPEAR = 3,
+    XVM_CODEC_Q2_H8 = 4
 } XvmV6Codec;
+
+static inline int xvm_v6_codec_valid(uint32_t c) {
+    return (c == (uint32_t)XVM_CODEC_XBT1 ||
+            c == (uint32_t)XVM_CODEC_TCQ8 ||
+            c == (uint32_t)XVM_CODEC_Q4_SPEAR ||
+            c == (uint32_t)XVM_CODEC_Q2_H8);
+}
+
+static inline const char *xvm_v6_codec_name(XvmV6Codec c) {
+    switch (c) {
+        case XVM_CODEC_XBT1:     return "xbt1";
+        case XVM_CODEC_TCQ8:     return "tcq8";
+        case XVM_CODEC_Q4_SPEAR: return "q4_spear";
+        case XVM_CODEC_Q2_H8:    return "q2_h8";
+        default:                 return "unknown";
+    }
+}
 
 typedef struct {
     uint64_t offset;
@@ -816,6 +835,434 @@ static inline int xvm_tcq8_gemv_tile(float *out, const uint8_t *tile, size_t til
     return 0;
 }
 
+/* ---------- Q4-SPEAR Codec (LUT-free cubic 4-bit, G=64, 4.25 bpp, 0.265625x vs BF16) ---------- */
+/* Matches bahira/xeno/core/xeno_spear_policy.h: g(u) = u * (0.5 + 0.5 * u^2), u = k*(2/15) - 1. */
+
+static inline float xvm_q4_spear_level(uint32_t k) {
+    float u = (float)(k & 0x0Fu) * (2.0f / 15.0f) - 1.0f;
+    return u * (0.5f + 0.5f * (u * u));
+}
+
+static inline size_t xvm_q4_spear_pack_tile(const uint16_t *w_bf16, size_t rows, size_t cols,
+                                            uint8_t *out, size_t cap) {
+    if (!w_bf16 || !out || (cols & 63u) != 0u) return 0u;
+    size_t bpr = cols >> 6;
+    size_t n_blocks = rows * bpr;
+    size_t nib_bytes = n_blocks * 32u;
+    size_t total = nib_bytes + n_blocks * 2u;
+    if (total > cap) return 0u;
+
+    float lut[16];
+    for (uint32_t k = 0u; k < 16u; ++k) lut[k] = xvm_q4_spear_level(k);
+
+    uint8_t *nib = out;
+    uint8_t *scales_u8 = out + nib_bytes;
+    for (size_t r = 0u; r < rows; ++r) {
+        const uint16_t *wrow = w_bf16 + r * cols;
+        for (size_t b = 0u; b < bpr; ++b) {
+            size_t bi = r * bpr + b;
+            const uint16_t *grp = wrow + b * 64u;
+            float amax = 0.0f;
+            float wf[64];
+            for (int j = 0; j < 64; ++j) {
+                float v = xvm_v6_bf16_f32(grp[j]);
+                wf[j] = v;
+                float av = fabsf(v);
+                if (av > amax) amax = av;
+            }
+            uint16_t sc_bf16 = xvm_v6_f32_bf16_rn(amax);
+            float sc_q = xvm_v6_bf16_f32(sc_bf16);
+            float inv_sc = (sc_q > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+            uint8_t *dst = nib + bi * 32u;
+            for (int j = 0; j < 32; ++j) {
+                uint8_t lo = 7u, hi = 7u;
+                if (inv_sc > 0.0f) {
+                    float v0 = wf[2 * j];
+                    float v1 = wf[2 * j + 1];
+                    float n0 = v0 * inv_sc;
+                    float n1 = v1 * inv_sc;
+                    if (n0 <= -1.0f) lo = 0u;
+                    else if (n0 >= 1.0f) lo = 15u;
+                    else {
+                        float bd = 1e30f;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            float d = fabsf(n0 - lut[k]);
+                            if (d < bd) { bd = d; lo = (uint8_t)k; }
+                        }
+                    }
+                    if (n1 <= -1.0f) hi = 0u;
+                    else if (n1 >= 1.0f) hi = 15u;
+                    else {
+                        float bd = 1e30f;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            float d = fabsf(n1 - lut[k]);
+                            if (d < bd) { bd = d; hi = (uint8_t)k; }
+                        }
+                    }
+                }
+                dst[j] = (uint8_t)((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+            }
+            xvm_v6_wr16(scales_u8 + bi * 2u, sc_bf16);
+        }
+    }
+    return total;
+}
+
+static inline int xvm_q4_spear_gemv_tile(float *out, const uint8_t *tile, size_t tile_len,
+                                         const float *x, size_t rows, size_t cols,
+                                         double *out_check) {
+    if (!out || !tile || !x || (cols & 63u) != 0u) return -1;
+    size_t bpr = cols >> 6;
+    size_t n_blocks = rows * bpr;
+    size_t nib_bytes = n_blocks * 32u;
+    size_t exact_len = nib_bytes + n_blocks * 2u;
+    if (tile_len < exact_len) return -2;
+
+    static const float k_lut[16] = {
+        -1.0f,
+        -0.75214815f, -0.55674074f, -0.40533333f,
+        -0.28948148f, -0.20074074f, -0.13066667f, -0.07081481f,
+         0.07081481f,  0.13066667f,  0.20074074f,  0.28948148f,
+         0.40533333f,  0.55674074f,  0.75214815f,  1.0f
+    };
+    const uint8_t *nib = tile;
+    const uint8_t *scales_u8 = tile + nib_bytes;
+    double check = 0.0;
+    for (size_t r = 0u; r < rows; ++r) {
+        float acc = 0.0f;
+        for (size_t b = 0u; b < bpr; ++b) {
+            size_t bi = r * bpr + b;
+            float sc = xvm_v6_bf16_f32(xvm_v6_rd16(scales_u8 + bi * 2u));
+            if (sc == 0.0f) continue;
+            const uint8_t *in_b = nib + bi * 32u;
+            const float *xb = x + b * 64u;
+            float bacc = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                uint8_t byte = in_b[j];
+                bacc += k_lut[byte & 0x0Fu] * xb[2 * j] +
+                        k_lut[(byte >> 4) & 0x0Fu] * xb[2 * j + 1];
+            }
+            acc += sc * bacc;
+        }
+        out[r] = acc;
+        check += (double)acc * (double)(r + 1u);
+    }
+    if (out_check) *out_check = check;
+    return 0;
+}
+
+/* ---------- Q2-H8-HADAMARD Codec (2.25 bpp, 0.140625x vs BF16, Block-64 FWHT + H8 LUT) ---------- */
+/* Matches bahira/xeno/core/xeno_e8_codec.h and xeno_e8_cuda.cu; zero heap allocations (shell sort). */
+
+#define XVM_H8_LUT_SIZE 256u
+#define XVM_H8_S0       0.72f
+#define XVM_H8_S1       1.22f
+#define XVM_H8_SEED     0x58564D364838ULL
+
+typedef struct {
+    uint32_t n2;
+    uint8_t u[8];
+} XvmH8PatItem;
+
+static int g_xvm_h8_ready = 0;
+static uint8_t g_xvm_h8_pat[XVM_H8_LUT_SIZE][8];
+
+static inline int xvm_h8_item_less(const XvmH8PatItem *a, const XvmH8PatItem *b) {
+    if (a->n2 != b->n2) return a->n2 < b->n2;
+    for (int i = 0; i < 8; ++i) {
+        if (a->u[i] != b->u[i]) return a->u[i] < b->u[i];
+    }
+    return 0;
+}
+
+static inline int xvm_h8_u8_less(const uint8_t a[8], const uint8_t b[8]) {
+    for (int i = 0; i < 8; ++i) {
+        if (a[i] != b[i]) return a[i] < b[i];
+    }
+    return 0;
+}
+
+static inline void xvm_h8_init(void) {
+    if (g_xvm_h8_ready) return;
+    static const uint8_t vals[3] = {1u, 3u, 5u};
+    XvmH8PatItem items[512];
+    uint32_t count = 0u;
+    for (uint32_t code = 0u; code < 6561u; ++code) {
+        uint32_t t = code, n2 = 0u;
+        uint8_t u[8];
+        for (int i = 7; i >= 0; --i) {
+            uint8_t v = vals[t % 3u];
+            t /= 3u;
+            u[i] = v;
+            n2 += (uint32_t)v * (uint32_t)v;
+        }
+        if (n2 <= 48u && count < 512u) {
+            items[count].n2 = n2;
+            memcpy(items[count].u, u, 8);
+            count++;
+        }
+    }
+    /* In-place shell sort by (n2, u[0..7]) — zero heap allocations. */
+    for (uint32_t gap = count >> 1; gap > 0u; gap >>= 1) {
+        for (uint32_t i = gap; i < count; ++i) {
+            XvmH8PatItem tmp = items[i];
+            uint32_t j = i;
+            while (j >= gap && xvm_h8_item_less(&tmp, &items[j - gap])) {
+                items[j] = items[j - gap];
+                j -= gap;
+            }
+            items[j] = tmp;
+        }
+    }
+    for (uint32_t i = 0u; i < XVM_H8_LUT_SIZE; ++i) {
+        memcpy(g_xvm_h8_pat[i], items[i].u, 8);
+    }
+    /* Lexicographic shell sort for O(8) binary search. */
+    for (uint32_t gap = XVM_H8_LUT_SIZE >> 1; gap > 0u; gap >>= 1) {
+        for (uint32_t i = gap; i < XVM_H8_LUT_SIZE; ++i) {
+            uint8_t tmp[8];
+            memcpy(tmp, g_xvm_h8_pat[i], 8);
+            uint32_t j = i;
+            while (j >= gap && xvm_h8_u8_less(tmp, g_xvm_h8_pat[j - gap])) {
+                memcpy(g_xvm_h8_pat[j], g_xvm_h8_pat[j - gap], 8);
+                j -= gap;
+            }
+            memcpy(g_xvm_h8_pat[j], tmp, 8);
+        }
+    }
+    g_xvm_h8_ready = 1;
+}
+
+static inline float xvm_h8_sign_f32(uint32_t j, uint64_t seed) {
+    uint64_t z = seed + (uint64_t)(j + 1u) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return (z & 1ULL) ? -1.0f : 1.0f;
+}
+
+static inline void xvm_fwht64_blk(float v[64]) {
+    for (int len = 1; len < 64; len <<= 1) {
+        for (int i = 0; i < 64; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 64; ++i) v[i] *= 0.125f; /* 1 / sqrt(64) */
+}
+
+static inline int xvm_h8_find_pat(const uint8_t u_abs[8]) {
+    int lo = 0, hi = (int)XVM_H8_LUT_SIZE - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        int cmp = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (u_abs[i] != g_xvm_h8_pat[mid][i]) {
+                cmp = (u_abs[i] < g_xvm_h8_pat[mid][i]) ? -1 : 1;
+                break;
+            }
+        }
+        if (cmp == 0) return mid;
+        if (cmp < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return -1;
+}
+
+static inline uint16_t xvm_h8_encode8(const float z[8], float out_q[8]) {
+    static const float mults[2] = {XVM_H8_S0, XVM_H8_S1};
+    float best_err = 1e30f;
+    uint16_t best_code = 0u;
+    float best_q[8];
+    for (int k = 0; k < 8; ++k) best_q[k] = 0.0f;
+
+    /* Search direct nearest in 256-entry positive-octant LUT with parity-fixed coord 7. */
+    uint32_t sgn_bits = 0u;
+    float az[8];
+    for (int j = 0; j < 8; ++j) {
+        if (z[j] < 0.0f) { sgn_bits |= (1u << j); az[j] = -z[j]; }
+        else az[j] = z[j];
+    }
+    for (uint32_t s_sel = 0u; s_sel < 2u; ++s_sel) {
+        float sc = mults[s_sel] * 0.5f;
+        float inv_sc = 1.0f / sc;
+        uint8_t cand_u[8];
+        for (int j = 0; j < 8; ++j) {
+            float t = az[j] * inv_sc;
+            if (t < 2.0f) cand_u[j] = 1u;
+            else if (t < 4.0f) cand_u[j] = 3u;
+            else cand_u[j] = 5u;
+        }
+        int exact_idx = xvm_h8_find_pat(cand_u);
+        uint32_t start = (exact_idx >= 0) ? (uint32_t)exact_idx : 0u;
+        uint32_t end = (exact_idx >= 0) ? (uint32_t)exact_idx + 1u : XVM_H8_LUT_SIZE;
+        for (uint32_t pi = start; pi < end; ++pi) {
+            const uint8_t *u = g_xvm_h8_pat[pi];
+            int sum = 0;
+            uint32_t sb = sgn_bits & 0x7Fu;
+            for (int j = 0; j < 7; ++j) {
+                int sv = (int)u[j];
+                if ((sb >> j) & 1u) sv = -sv;
+                sum += sv;
+            }
+            /* Choose sign of coord 7 so (sum + s7*u[7]) % 4 == 0. */
+            int s7 = (((sum + (int)u[7]) & 3) == 0) ? 1 : -1;
+            float err = 0.0f;
+            float qtmp[8];
+            for (int j = 0; j < 8; ++j) {
+                float sgn = (j < 7) ? (((sb >> j) & 1u) ? -1.0f : 1.0f) : (float)s7;
+                float qv = sgn * (float)u[j] * sc;
+                qtmp[j] = qv;
+                float d = z[j] - qv;
+                err += d * d;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_code = (uint16_t)(pi | (sb << 8) | (s_sel << 15));
+                for (int j = 0; j < 8; ++j) best_q[j] = qtmp[j];
+            }
+        }
+        /* If exact pattern missed or had bad parity, also scan full LUT for optimal candidate. */
+        if (exact_idx >= 0) {
+            for (uint32_t pi = 0u; pi < XVM_H8_LUT_SIZE; ++pi) {
+                const uint8_t *u = g_xvm_h8_pat[pi];
+                int sum = 0;
+                uint32_t sb = sgn_bits & 0x7Fu;
+                for (int j = 0; j < 7; ++j) {
+                    int sv = (int)u[j];
+                    if ((sb >> j) & 1u) sv = -sv;
+                    sum += sv;
+                }
+                int s7 = (((sum + (int)u[7]) & 3) == 0) ? 1 : -1;
+                float err = 0.0f;
+                float qtmp[8];
+                for (int j = 0; j < 8; ++j) {
+                    float sgn = (j < 7) ? (((sb >> j) & 1u) ? -1.0f : 1.0f) : (float)s7;
+                    float qv = sgn * (float)u[j] * sc;
+                    qtmp[j] = qv;
+                    float d = z[j] - qv;
+                    err += d * d;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_code = (uint16_t)(pi | (sb << 8) | (s_sel << 15));
+                    for (int j = 0; j < 8; ++j) best_q[j] = qtmp[j];
+                }
+            }
+        }
+    }
+    for (int j = 0; j < 8; ++j) out_q[j] = best_q[j];
+    return best_code;
+}
+
+static inline size_t xvm_q2_h8_pack_tile(const uint16_t *w_bf16, size_t rows, size_t cols,
+                                         uint8_t *out, size_t cap) {
+    if (!w_bf16 || !out || (cols & 63u) != 0u) return 0u;
+    xvm_h8_init();
+    size_t bpr = cols >> 6;
+    size_t n_blocks = rows * bpr;
+    size_t code_bytes = n_blocks * 16u;
+    size_t total = code_bytes + n_blocks * 2u;
+    if (total > cap) return 0u;
+
+    uint8_t *codes_u8 = out;
+    uint8_t *scales_u8 = out + code_bytes;
+    for (size_t r = 0u; r < rows; ++r) {
+        const uint16_t *wrow = w_bf16 + r * cols;
+        for (size_t b = 0u; b < bpr; ++b) {
+            size_t bi = r * bpr + b;
+            uint32_t base = (uint32_t)(b * 64u);
+            float blk[64];
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                blk[j] = xvm_v6_bf16_f32(wrow[base + j]) * xvm_h8_sign_f32(base + j, XVM_H8_SEED);
+            }
+            xvm_fwht64_blk(blk);
+            double ss = 0.0;
+            for (int j = 0; j < 64; ++j) ss += (double)blk[j] * (double)blk[j];
+            float rms = (float)sqrt(ss / 64.0);
+            if (rms < 1e-12f) {
+                memset(codes_u8 + bi * 16u, 0, 16u);
+                xvm_v6_wr16(scales_u8 + bi * 2u, 0u);
+                continue;
+            }
+            float inv_rms = 1.0f / rms;
+            double dwq = 0.0, dqq = 0.0;
+            uint8_t *dst = codes_u8 + bi * 16u;
+            for (int s8 = 0; s8 < 8; ++s8) {
+                float z[8], q[8];
+                for (int j = 0; j < 8; ++j) z[j] = blk[s8 * 8 + j] * inv_rms;
+                uint16_t code = xvm_h8_encode8(z, q);
+                xvm_v6_wr16(dst + s8 * 2, code);
+                for (int j = 0; j < 8; ++j) {
+                    dwq += (double)blk[s8 * 8 + j] * (double)q[j];
+                    dqq += (double)q[j] * (double)q[j];
+                }
+            }
+            float opt_sc = (dqq > 1e-12 && dwq > 0.0) ? (float)(dwq / dqq) : rms;
+            xvm_v6_wr16(scales_u8 + bi * 2u, xvm_v6_f32_bf16_rn(opt_sc));
+        }
+    }
+    return total;
+}
+
+static inline int xvm_q2_h8_gemv_tile(float *out, const uint8_t *tile, size_t tile_len,
+                                      const float *x, size_t rows, size_t cols,
+                                      double *out_check) {
+    if (!out || !tile || !x || (cols & 63u) != 0u || cols > 1024u) return -1;
+    xvm_h8_init();
+    size_t bpr = cols >> 6;
+    size_t n_blocks = rows * bpr;
+    size_t code_bytes = n_blocks * 16u;
+    size_t exact_len = code_bytes + n_blocks * 2u;
+    if (tile_len < exact_len) return -2;
+
+    const uint8_t *codes_u8 = tile;
+    const uint8_t *scales_u8 = tile + code_bytes;
+
+    float xh[1024];
+    for (size_t c = 0u; c < cols; ++c) {
+        xh[c] = x[c] * xvm_h8_sign_f32((uint32_t)c, XVM_H8_SEED);
+    }
+    for (size_t c = 0u; c < cols; c += 64u) xvm_fwht64_blk(xh + c);
+
+    double check = 0.0;
+    for (size_t r = 0u; r < rows; ++r) {
+        float acc = 0.0f;
+        for (size_t b = 0u; b < bpr; ++b) {
+            size_t bi = r * bpr + b;
+            float sc = xvm_v6_bf16_f32(xvm_v6_rd16(scales_u8 + bi * 2u));
+            if (sc == 0.0f) continue;
+            const uint8_t *in_b = codes_u8 + bi * 16u;
+            const float *xb = xh + b * 64u;
+            float bacc = 0.0f;
+            for (int s8 = 0; s8 < 8; ++s8) {
+                uint16_t code = xvm_v6_rd16(in_b + s8 * 2);
+                const uint8_t *u = g_xvm_h8_pat[code & 0xFFu];
+                uint32_t sb = (code >> 8) & 0x7Fu;
+                float mult = ((code >> 15) & 1u) ? (XVM_H8_S1 * 0.5f) : (XVM_H8_S0 * 0.5f);
+                int sum = 0;
+                float dot8 = 0.0f;
+                for (int j = 0; j < 7; ++j) {
+                    int sv = (sb & (1u << j)) ? -(int)u[j] : (int)u[j];
+                    sum += sv;
+                    dot8 += (float)sv * xb[s8 * 8 + j];
+                }
+                int s7 = (((sum + (int)u[7]) & 3) == 0) ? (int)u[7] : -(int)u[7];
+                dot8 += (float)s7 * xb[s8 * 8 + 7];
+                bacc += mult * dot8;
+            }
+            acc += sc * bacc;
+        }
+        out[r] = acc;
+        check += (double)acc * (double)(r + 1u);
+    }
+    if (out_check) *out_check = check;
+    return 0;
+}
+
 /* ---------- XV6B Bank Packer, Loader, Verifier ---------- */
 
 static inline float xvm_v6_tile_max_row_l2(const uint16_t *w_bf16, size_t rows, size_t cols) {
@@ -836,7 +1283,7 @@ static inline float xvm_v6_tile_max_row_l2(const uint16_t *w_bf16, size_t rows, 
 static inline int xvm_v6_pack_bank(const char *raw_bf16_path, const char *out_xv6b_path,
                             XvmV6Codec codec) {
     if (!raw_bf16_path || !out_xv6b_path) return -1;
-    if (codec != XVM_CODEC_XBT1 && codec != XVM_CODEC_TCQ8) return -1;
+    if (!xvm_v6_codec_valid((uint32_t)codec)) return -1;
     FILE *in = fopen(raw_bf16_path, "rb");
     if (!in) return -1;
     if (fseek(in, 0, SEEK_END) != 0) { fclose(in); return -1; }
@@ -865,8 +1312,12 @@ static inline int xvm_v6_pack_bank(const char *raw_bf16_path, const char *out_xv
         size_t written = 0u;
         if (codec == XVM_CODEC_XBT1) {
             written = xvm_xbt1_pack_tile(raw_tile, tile_elems, payload + pay_off, payload_cap - pay_off);
-        } else {
+        } else if (codec == XVM_CODEC_TCQ8) {
             written = xvm_tcq8_pack_tile(raw_tile, 256u, 1024u, payload + pay_off, payload_cap - pay_off);
+        } else if (codec == XVM_CODEC_Q4_SPEAR) {
+            written = xvm_q4_spear_pack_tile(raw_tile, 256u, 1024u, payload + pay_off, payload_cap - pay_off);
+        } else {
+            written = xvm_q2_h8_pack_tile(raw_tile, 256u, 1024u, payload + pay_off, payload_cap - pay_off);
         }
         if (written == 0u) { rc = -3; break; }
         /* Pad each tile payload to a 4-byte boundary for aligned Lazarus bursts. */
@@ -961,7 +1412,7 @@ static inline XvmV6InspectStatus xvm_v6_inspect_prefix(
     uint32_t page_bytes = xvm_v6_rd32(buf + 20);
     uint64_t virtual_bf16_bytes = xvm_v6_rd64(buf + 24);
     if (version != XVM_V6_VERSION ||
-        (codec != XVM_CODEC_XBT1 && codec != XVM_CODEC_TCQ8) ||
+        !xvm_v6_codec_valid(codec) ||
         n_tiles == 0u || page_bytes != XVM_V6_PAGE_BYTES) {
         return XVM_INSPECT_BAD_HEADER;
     }
@@ -1029,7 +1480,7 @@ static inline int xvm_v6_bank_open(XvmV6Bank *b, const char *xv6b_path) {
     uint32_t n_tiles = xvm_v6_rd32(hdr + 12);
     uint32_t total_pages = xvm_v6_rd32(hdr + 16);
     uint32_t page_bytes = xvm_v6_rd32(hdr + 20);
-    if ((codec != XVM_CODEC_XBT1 && codec != XVM_CODEC_TCQ8) ||
+    if (!xvm_v6_codec_valid(codec) ||
         n_tiles == 0u || page_bytes != XVM_V6_PAGE_BYTES) {
         fclose(f); return -2;
     }

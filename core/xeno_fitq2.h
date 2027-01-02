@@ -717,14 +717,33 @@ static inline void fitq2_decode_tile_avx2(const fitq2_code_type *c, const uint32
  * 4. Normative block-128 dynamic A8 quantization & FP64 Hadamard FWHT
  * ========================================================================= */
 
+static inline int fitq2_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
+static inline float fitq2_roundeven_f32(float x) {
+    if (!isfinite(x)) return x;
+    double d = (double)x;
+    double f = floor(d);
+    double diff = d - f;
+    if (diff < 0.5) return (float)f;
+    if (diff > 0.5) return (float)(f + 1.0);
+    double h = f * 0.5;
+    return (floor(h) == h) ? (float)f : (float)(f + 1.0);
+}
+
 static inline int fitq2_effective_a8_block(int K, int a8_block_size) {
     if (K <= 0) return 0;
     if (a8_block_size <= 0) return K;
+    if ((a8_block_size & (a8_block_size - 1)) != 0) return 0;
     int lowbit = K & -K; /* largest power-of-two divisor of K */
-    return (a8_block_size < lowbit) ? a8_block_size : lowbit;
+    int b = (a8_block_size < lowbit) ? a8_block_size : lowbit;
+    return (b > 0 && (K % b) == 0) ? b : 0;
 }
 
-static inline void fitq2_quantize_a8_blocks(
+static inline int fitq2_quantize_a8_blocks(
     const float *x,
     int K,
     int block_size,
@@ -732,16 +751,17 @@ static inline void fitq2_quantize_a8_blocks(
     float *scale_out,
     int32_t *sum_out
 ) {
+    if (!x || !a_out || !scale_out || K <= 0) return -1;
     int b_a8 = fitq2_effective_a8_block(K, block_size);
-    if (b_a8 <= 0) return;
-    int prev_round = fegetround();
-    fesetround(FE_TONEAREST);
+    if (b_a8 <= 0 || (K % b_a8) != 0) return -1;
     int n_blocks = K / b_a8;
     for (int b = 0; b < n_blocks; b++) {
         int b0 = b * b_a8;
         float amax = 0.0f;
         for (int i = 0; i < b_a8; i++) {
-            float v = fabsf(x[b0 + i]);
+            float xi = x[b0 + i];
+            if (!isfinite(xi)) return -1;
+            float v = fabsf(xi);
             if (v > amax) amax = v;
         }
         if (amax < 1e-8f) amax = 1e-8f;
@@ -749,7 +769,8 @@ static inline void fitq2_quantize_a8_blocks(
         scale_out[b] = amax / 127.0f;
         int32_t sm = 0;
         for (int i = 0; i < b_a8; i++) {
-            float r = nearbyintf(x[b0 + i] * s_inv);
+            float r = fitq2_roundeven_f32(x[b0 + i] * s_inv);
+            if (!isfinite(r)) r = (x[b0 + i] < 0.0f) ? -127.0f : 127.0f;
             if (r < -127.0f) r = -127.0f;
             if (r > 127.0f) r = 127.0f;
             int8_t qv = (int8_t)((int)r);
@@ -758,17 +779,17 @@ static inline void fitq2_quantize_a8_blocks(
         }
         if (sum_out) sum_out[b] = sm;
     }
-    fesetround(prev_round);
+    return 0;
 }
 
-static inline void fitq2_quantize_a8_block128(
+static inline int fitq2_quantize_a8_block128(
     const float *x,
     int K,
     int8_t *a_out,
     float *scale_out,
     int32_t *sum_out
 ) {
-    fitq2_quantize_a8_blocks(x, K, 128, a_out, scale_out, sum_out);
+    return fitq2_quantize_a8_blocks(x, K, 128, a_out, scale_out, sum_out);
 }
 
 static inline void fitq2_apply_signs_f64(double *buf, int n, const uint32_t *sign_words) {
@@ -781,8 +802,10 @@ static inline void fitq2_apply_signs_f64(double *buf, int n, const uint32_t *sig
 }
 
 /* Normalized Sylvester Walsh-Hadamard transform along blocks of size `block` (FP64). */
-static inline void fitq2_fwht_f64(double *buf, int n, int block) {
-    if (block <= 1) return;
+static inline int fitq2_fwht_f64(double *buf, int n, int block) {
+    if (!buf || n < 0 || block < 0) return -1;
+    if (block <= 1) return 0;
+    if ((block & (block - 1)) != 0 || block > n || (n % block) != 0) return -1;
     double inv_sqrt = 1.0 / sqrt((double)block);
     for (int base = 0; base < n; base += block) {
         double *xb = buf + base;
@@ -799,6 +822,7 @@ static inline void fitq2_fwht_f64(double *buf, int n, int block) {
         }
         for (int i = 0; i < block; i++) xb[i] *= inv_sqrt;
     }
+    return 0;
 }
 
 /* =========================================================================
@@ -821,7 +845,7 @@ static inline int fitq2_linear_a8_ref(
     if (!c || !streams_in_major || !s_row || !xq || !xscale || !y_rot) return -1;
     if (M <= 0 || K <= 0 || N <= 0 || (K & 15) || (N & 15)) return -1;
     int b_a8 = fitq2_effective_a8_block(K, block_size);
-    if (b_a8 <= 0 || (b_a8 & 15)) return -1;
+    if (b_a8 <= 0 || (b_a8 & 15) || (K % b_a8) != 0) return -1;
     int n_blocks = K / b_a8;
     int n_ti = N >> 4;
     int tiles_per_blk = b_a8 >> 4;
@@ -903,8 +927,9 @@ static inline int fitq2_linear_a8_avx2(
     if (!c || !streams_in_major || !s_row || !xq || !xscale || !y_rot) return -1;
     if (M <= 0 || K <= 0 || N <= 0 || (K & 15) || (N & 15)) return -1;
     int b_a8 = fitq2_effective_a8_block(K, block_size);
-    if (b_a8 <= 0 || (b_a8 & 15)) return -1;
-    if (b_a8 == 16) {
+    if (b_a8 <= 0 || (b_a8 & 15) || (K % b_a8) != 0) return -1;
+    const int tiles_per_blk = b_a8 >> 4;
+    if (b_a8 == 16 || (tiles_per_blk & 1) != 0 || (b_a8 & 31) != 0) {
         return fitq2_linear_a8_ref(
             c, streams_in_major, unit, s_row, xq, xscale, xsum,
             M, K, N, block_size, y_rot, dot_u8_out
@@ -913,18 +938,23 @@ static inline int fitq2_linear_a8_avx2(
 
     const int n_blocks = K / b_a8;
     const int n_ti = N >> 4;
-    const int tiles_per_blk = b_a8 >> 4;
     const int W = c->W;
     const int use_xor = fitq2_needs_signed_xor(c);
     const double eff_centre = use_xor ? ((double)c->centre - 128.0) : (double)c->centre;
     const __m256i ones = _mm256_set1_epi16(1);
     const __m256i xmask80 = _mm256_set1_epi8((char)0x80);
 
-    double *weighted_sum_a = (double *)malloc((size_t)M * sizeof(double));
+    size_t ws_bytes = 0u, xs_elems = 0u, xs_bytes = 0u;
+    if (fitq2_mul_size((size_t)M, sizeof(double), &ws_bytes) != 0 ||
+        fitq2_mul_size((size_t)M, (size_t)n_blocks, &xs_elems) != 0 ||
+        fitq2_mul_size(xs_elems, sizeof(int32_t), &xs_bytes) != 0) {
+        return -2;
+    }
+    double *weighted_sum_a = (double *)malloc(ws_bytes);
     int32_t *xsum_local = NULL;
     if (!weighted_sum_a) return -2;
     if (!xsum) {
-        xsum_local = (int32_t *)malloc((size_t)M * (size_t)n_blocks * sizeof(int32_t));
+        xsum_local = (int32_t *)malloc(xs_bytes);
         if (!xsum_local) { free(weighted_sum_a); return -2; }
     }
     const int32_t *xs_ptr = xsum ? xsum : xsum_local;
@@ -1005,8 +1035,16 @@ static inline int fitq2_linear_a8_avx2(
         }
     } else {
         /* M > 1: decode each (ti, b) [16, b_a8] strip once and reuse across all M tokens. */
-        uint8_t *strip = (uint8_t *)malloc((size_t)16 * (size_t)b_a8);
-        double *wacc = (double *)malloc((size_t)M * 16 * sizeof(double));
+        size_t strip_bytes = 0u, wacc_elems = 0u, wacc_bytes = 0u;
+        if (fitq2_mul_size(16u, (size_t)b_a8, &strip_bytes) != 0 ||
+            fitq2_mul_size((size_t)M, 16u, &wacc_elems) != 0 ||
+            fitq2_mul_size(wacc_elems, sizeof(double), &wacc_bytes) != 0) {
+            free(xsum_local);
+            free(weighted_sum_a);
+            return -2;
+        }
+        uint8_t *strip = (uint8_t *)malloc(strip_bytes);
+        double *wacc = (double *)malloc(wacc_bytes);
         if (!strip || !wacc) {
             free(strip);
             free(wacc);
@@ -1016,7 +1054,7 @@ static inline int fitq2_linear_a8_avx2(
         }
         for (int ti = 0; ti < n_ti; ti++) {
             const int row_base = ti << 4;
-            memset(wacc, 0, (size_t)M * 16 * sizeof(double));
+            memset(wacc, 0, wacc_bytes);
             for (int b = 0; b < n_blocks; b++) {
                 int tj0 = b * tiles_per_blk;
                 for (int lt = 0; lt < tiles_per_blk; lt += 2) {
@@ -1111,7 +1149,7 @@ static inline int fitq2_plain8_linear_a8_ref(
     if (!u8 || !s_row || !xq || !xscale || !y_rot) return -1;
     if (M <= 0 || K <= 0 || N <= 0) return -1;
     int b_a8 = fitq2_effective_a8_block(K, block_size);
-    if (b_a8 <= 0) return -1;
+    if (b_a8 <= 0 || (K % b_a8) != 0) return -1;
     int n_blocks = K / b_a8;
     for (int m = 0; m < M; m++) {
         const int8_t *xm = xq + (size_t)m * K;
@@ -1150,7 +1188,8 @@ static inline int fitq2_plain8_linear_a8_avx2(
     if (!u8 || !s_row || !xq || !xscale || !y_rot) return -1;
     if (M <= 0 || K <= 0 || N <= 0) return -1;
     int b_a8 = fitq2_effective_a8_block(K, block_size);
-    if (b_a8 <= 0 || (b_a8 & 31)) {
+    if (b_a8 <= 0 || (K % b_a8) != 0) return -1;
+    if ((b_a8 & 31) != 0) {
         return fitq2_plain8_linear_a8_ref(u8, s_row, xq, xscale, M, K, N, block_size, y_rot);
     }
     const int n_blocks = K / b_a8;
@@ -1199,52 +1238,73 @@ static inline int fitq2_linear_e2e_f32(
 ) {
     if (!c || !streams_in_major || !s_row || !x || !y) return -1;
     if (M <= 0 || K <= 0 || N <= 0 || (K & 15) || (N & 15)) return -1;
+    if (rot_in < 0 || rot_out < 0) return -1;
+    if (rot_in > 1 && ((rot_in & (rot_in - 1)) != 0 || rot_in > K || (K % rot_in) != 0)) return -1;
+    if (rot_out > 1 && ((rot_out & (rot_out - 1)) != 0 || rot_out > N || (N % rot_out) != 0)) return -1;
     int b_a8 = fitq2_effective_a8_block(K, a8_block_size);
-    if (b_a8 <= 0 || (b_a8 & 15)) return -1;
+    if (b_a8 <= 0 || (b_a8 & 15) || (K % b_a8) != 0) return -1;
     int n_blocks = K / b_a8;
 
-    float *x_rot = (float *)malloc((size_t)M * K * sizeof(float));
-    int8_t *xq = (int8_t *)malloc((size_t)M * K);
-    float *xscale = (float *)malloc((size_t)M * n_blocks * sizeof(float));
-    int32_t *xsum = (int32_t *)malloc((size_t)M * n_blocks * sizeof(int32_t));
-    float *y_rot = (float *)malloc((size_t)M * N * sizeof(float));
+    size_t mk = 0u, mk_f32 = 0u, mnb = 0u, mnb_f32 = 0u, mnb_i32 = 0u;
+    size_t mn = 0u, mn_f32 = 0u, tmp_bytes = 0u;
     int max_dim = (K > N) ? K : N;
-    double *tmp = (double *)malloc((size_t)max_dim * sizeof(double));
+    if (fitq2_mul_size((size_t)M, (size_t)K, &mk) != 0 ||
+        fitq2_mul_size(mk, sizeof(float), &mk_f32) != 0 ||
+        fitq2_mul_size((size_t)M, (size_t)n_blocks, &mnb) != 0 ||
+        fitq2_mul_size(mnb, sizeof(float), &mnb_f32) != 0 ||
+        fitq2_mul_size(mnb, sizeof(int32_t), &mnb_i32) != 0 ||
+        fitq2_mul_size((size_t)M, (size_t)N, &mn) != 0 ||
+        fitq2_mul_size(mn, sizeof(float), &mn_f32) != 0 ||
+        fitq2_mul_size((size_t)max_dim, sizeof(double), &tmp_bytes) != 0) {
+        return -2;
+    }
+
+    float *x_rot = (float *)malloc(mk_f32);
+    int8_t *xq = (int8_t *)malloc(mk);
+    float *xscale = (float *)malloc(mnb_f32);
+    int32_t *xsum = (int32_t *)malloc(mnb_i32);
+    float *y_rot = (float *)malloc(mn_f32);
+    double *tmp = (double *)malloc(tmp_bytes);
     if (!x_rot || !xq || !xscale || !xsum || !y_rot || !tmp) {
         free(x_rot); free(xq); free(xscale); free(xsum); free(y_rot); free(tmp);
         return -2;
     }
 
+    int rc = 0;
     for (int m = 0; m < M; m++) {
         const float *xm = x + (size_t)m * K;
         float *xrm = x_rot + (size_t)m * K;
         if (rot_in > 1) {
             for (int i = 0; i < K; i++) tmp[i] = (double)xm[i];
             fitq2_apply_signs_f64(tmp, K, sign_in);
-            fitq2_fwht_f64(tmp, K, rot_in);
+            if (fitq2_fwht_f64(tmp, K, rot_in) != 0) { rc = -1; break; }
             for (int i = 0; i < K; i++) xrm[i] = (float)tmp[i];
         } else {
             memcpy(xrm, xm, (size_t)K * sizeof(float));
         }
-        fitq2_quantize_a8_blocks(
-            xrm, K, a8_block_size,
-            xq + (size_t)m * K,
-            xscale + (size_t)m * n_blocks,
-            xsum + (size_t)m * n_blocks
-        );
+        if (fitq2_quantize_a8_blocks(
+                xrm, K, a8_block_size,
+                xq + (size_t)m * K,
+                xscale + (size_t)m * n_blocks,
+                xsum + (size_t)m * n_blocks) != 0) {
+            rc = -1;
+            break;
+        }
     }
 
-    int rc = fitq2_linear_a8_avx2(
-        c, streams_in_major, unit, s_row,
-        xq, xscale, xsum, M, K, N, a8_block_size, y_rot, NULL
-    );
+    if (rc == 0) {
+        rc = fitq2_linear_a8_avx2(
+            c, streams_in_major, unit, s_row,
+            xq, xscale, xsum, M, K, N, a8_block_size, y_rot, NULL
+        );
+    }
     if (rc == 0) {
         for (int m = 0; m < M; m++) {
             const float *yrm = y_rot + (size_t)m * N;
             float *ym = y + (size_t)m * N;
             if (rot_out > 1) {
                 for (int i = 0; i < N; i++) tmp[i] = (double)yrm[i];
-                fitq2_fwht_f64(tmp, N, rot_out);
+                if (fitq2_fwht_f64(tmp, N, rot_out) != 0) { rc = -1; break; }
                 fitq2_apply_signs_f64(tmp, N, sign_out);
                 for (int i = 0; i < N; i++) ym[i] = (float)tmp[i];
             } else {
@@ -1386,8 +1446,8 @@ static inline float fitq2_step_mse(
             float base = (float)(c->sc * (int)((cw >> (8 * e)) & 0xFFu));
             float qval = base;
             if (c->f_bits > 0) {
-                float fi = nearbyintf((tgt_step[v] - base) * inv_delta);
-                if (fi < 0.0f) fi = 0.0f;
+                float fi = fitq2_roundeven_f32((tgt_step[v] - base) * inv_delta);
+                if (!isfinite(fi) || fi < 0.0f) fi = 0.0f;
                 if (fi > (float)fmax) fi = (float)fmax;
                 if (best_fine_out) best_fine_out[v] = (uint8_t)((int)fi);
                 qval = base + (float)c->delta * fi;
@@ -1400,6 +1460,7 @@ static inline float fitq2_step_mse(
 }
 
 static inline void fitq2_beam_insert(fitq2_beam_node *beam, int *count, int keep, fitq2_beam_node cand) {
+    if (!beam || !count || keep <= 0 || isnan(cand.err)) return;
     if (*count < keep) {
         int i = (*count)++;
         while (i > 0 && cand.err < beam[i - 1].err) {
@@ -1436,19 +1497,22 @@ static inline int fitq2_encode_ring_single(
     if (eff_keep < 1) eff_keep = 1;
     if (c->kS_c >= 12 && eff_keep > 16) eff_keep = 16;
 
-    size_t hist_cap = (size_t)n_steps * (size_t)eff_keep;
+    size_t hist_cap = 0u, cur_bytes = 0u, bits_bytes = 0u, fine_bytes = 0u;
+    if (fitq2_mul_size((size_t)n_steps, (size_t)eff_keep, &hist_cap) != 0 ||
+        fitq2_mul_size((size_t)eff_keep, sizeof(fitq2_beam_node), &cur_bytes) != 0 ||
+        fitq2_mul_size((size_t)n_steps, sizeof(uint16_t), &bits_bytes) != 0 ||
+        fitq2_mul_size((size_t)n_steps, 4u, &fine_bytes) != 0) {
+        return -2;
+    }
     fitq2_beam_node *hist = (fitq2_beam_node *)calloc(hist_cap, sizeof(fitq2_beam_node));
-    fitq2_beam_node *cur = (fitq2_beam_node *)malloc((size_t)eff_keep * sizeof(fitq2_beam_node));
-    fitq2_beam_node *nxt = (fitq2_beam_node *)malloc((size_t)eff_keep * sizeof(fitq2_beam_node));
-    uint16_t *bits_seq = (uint16_t *)malloc((size_t)n_steps * sizeof(uint16_t));
-    uint8_t *fine_seq = (uint8_t *)malloc((size_t)n_steps * 4);
+    fitq2_beam_node *cur = (fitq2_beam_node *)malloc(cur_bytes);
+    fitq2_beam_node *nxt = (fitq2_beam_node *)malloc(cur_bytes);
+    uint16_t *bits_seq = (uint16_t *)malloc(bits_bytes);
+    uint8_t *fine_seq = (uint8_t *)malloc(fine_bytes);
     if (!hist || !cur || !nxt || !bits_seq || !fine_seq) {
         free(hist); free(cur); free(nxt); free(bits_seq); free(fine_seq);
         return -2;
     }
-
-    int prev_round = fegetround();
-    fesetround(FE_TONEAREST);
 
     /* Pass 1: unconstrained warmup to choose closing ring-tail state s0. */
     cur[0].state = 0u;
@@ -1576,7 +1640,6 @@ static inline int fitq2_encode_ring_single(
         fitq2_pack_fine_words(c, n_steps, fine_seq, out_w + wc);
     }
 
-    fesetround(prev_round);
     if (out_sse) *out_sse = best_sse;
     free(hist); free(cur); free(nxt); free(bits_seq); free(fine_seq);
     return 0;

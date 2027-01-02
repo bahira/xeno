@@ -156,6 +156,13 @@ def _parse_ptxas_log(log_text: str) -> Dict[str, Any]:
         failures.append(
             "ptxas log contained 0 parsed kernel lines for xeno_dsv41_csa2_q2h8_cuda.cu"
         )
+    else:
+        seen_names = {entry["kernel"] for entry in kernels}
+        missing_kernels = sorted(Q2H8_KERNEL_NAMES - seen_names)
+        if missing_kernels:
+            failures.append(
+                f"ptxas log missing required Q2H8 kernel(s): {missing_kernels}"
+            )
     max_stack = 0
     max_stores = 0
     max_loads = 0
@@ -248,7 +255,12 @@ def _extract_inline_speedup(
             raw_sp = cfg[key]
             if not _is_finite_number(raw_sp) or float(raw_sp) <= 0.0:
                 return None, base_us, f"invalid {key}={raw_sp!r} for {label}"
-            return float(raw_sp), base_us, None
+            sp = float(raw_sp)
+            if base_us is not None:
+                computed = base_us / q2h8_us
+                if abs(sp - computed) > 1e-2:
+                    return None, base_us, f"{key}={sp:.6f} disagrees with computed {computed:.6f} (>1e-2)"
+            return sp, base_us, None
     if base_us is not None:
         return base_us / q2h8_us, base_us, None
     return None, None, None
@@ -268,6 +280,10 @@ def _load_gb10_health() -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
 
 
 def evaluate_csa2_q2h8_receipt(
@@ -312,8 +328,9 @@ def evaluate_csa2_q2h8_receipt(
     if not _is_strict_int(zero_copy) or zero_copy != 0:
         errors.append(f"GB10 rule violated: zero_copy={zero_copy!r} (must be integer 0)")
 
-    if not _is_strict_int(data["bytes_per_tok"]) or data["bytes_per_tok"] <= 0:
-        errors.append(f"invalid bytes_per_tok={data['bytes_per_tok']!r}")
+    bpt = data["bytes_per_tok"]
+    if not _is_strict_int(bpt) or bpt != 256:
+        errors.append(f"invalid bytes_per_tok={bpt!r} (expected integer 256)")
 
     top_float_fields = (
         "ratio_vs_fp8_584b",
@@ -324,6 +341,24 @@ def evaluate_csa2_q2h8_receipt(
     for field in top_float_fields:
         if not _is_finite_number(data[field]):
             errors.append(f"non-finite or invalid top-level field {field}={data[field]!r}")
+
+    if _is_strict_int(bpt) and bpt > 0:
+        if _is_finite_number(data["ratio_vs_fp8_584b"]):
+            exp_fp8 = float(bpt) / 584.0
+            exp_fp8_inv = 584.0 / float(bpt)
+            got_fp8 = float(data["ratio_vs_fp8_584b"])
+            if min(abs(got_fp8 - exp_fp8), abs(got_fp8 - exp_fp8_inv)) > 1e-2:
+                errors.append(
+                    f"ratio_vs_fp8_584b={got_fp8:.6f} disagrees with {exp_fp8:.6f} (or {exp_fp8_inv:.6f})"
+                )
+        if _is_finite_number(data["ratio_vs_q4_368b"]):
+            exp_q4 = float(bpt) / 368.0
+            exp_q4_inv = 368.0 / float(bpt)
+            got_q4 = float(data["ratio_vs_q4_368b"])
+            if min(abs(got_q4 - exp_q4), abs(got_q4 - exp_q4_inv)) > 1e-2:
+                errors.append(
+                    f"ratio_vs_q4_368b={got_q4:.6f} disagrees with {exp_q4:.6f} (or {exp_q4_inv:.6f})"
+                )
 
     parity_pass = data["parity_pass"]
     if not isinstance(parity_pass, bool) or parity_pass is not True:
@@ -374,6 +409,21 @@ def evaluate_csa2_q2h8_receipt(
                 h8_us = float(duel["h8_lut_2kib_us"])
                 q2_us = float(duel["q2_lut256_half2_us"])
                 e8_us = float(duel["e8_branchless_analytical_us"])
+                decl_h8_q2 = float(duel["h8_vs_q2_lut256_speedup_x"])
+                decl_lut_e8 = float(duel["lut_speedup_vs_analytical_x"])
+                comp_h8_q2 = q2_us / h8_us
+                comp_h8_e8 = e8_us / h8_us
+                comp_q2_e8 = e8_us / q2_us
+                if abs(decl_h8_q2 - comp_h8_q2) > 1e-2:
+                    errors.append(
+                        f"lut_vs_analytical_duel.h8_vs_q2_lut256_speedup_x={decl_h8_q2:.6f} "
+                        f"disagrees with computed q2/h8={comp_h8_q2:.6f} (>1e-2)"
+                    )
+                if min(abs(decl_lut_e8 - comp_h8_e8), abs(decl_lut_e8 - comp_q2_e8)) > 1e-2:
+                    errors.append(
+                        f"lut_vs_analytical_duel.lut_speedup_vs_analytical_x={decl_lut_e8:.6f} "
+                        f"disagrees with computed e8/h8={comp_h8_e8:.6f} or e8/q2={comp_q2_e8:.6f} (>1e-2)"
+                    )
                 duel_summary = {
                     "layout": str(duel["layout"]),
                     "n_tokens": int(duel["n_tokens"]),
@@ -386,17 +436,26 @@ def evaluate_csa2_q2h8_receipt(
                     "h8_lut_2kib_us": h8_us,
                     "q2_lut256_half2_us": q2_us,
                     "e8_branchless_analytical_us": e8_us,
-                    "h8_vs_q2_lut256_speedup_x": float(duel["h8_vs_q2_lut256_speedup_x"]),
-                    "lut_speedup_vs_analytical_x": float(duel["lut_speedup_vs_analytical_x"]),
-                    "e8_vs_q2_lut256_ratio_x": e8_us / q2_us,
-                    "computed_h8_vs_q2_lut256_x": q2_us / h8_us,
-                    "computed_h8_vs_e8_x": e8_us / h8_us,
+                    "h8_vs_q2_lut256_speedup_x": decl_h8_q2,
+                    "lut_speedup_vs_analytical_x": decl_lut_e8,
+                    "e8_vs_q2_lut256_ratio_x": comp_q2_e8,
+                    "computed_h8_vs_q2_lut256_x": comp_h8_q2,
+                    "computed_h8_vs_e8_x": comp_h8_e8,
                 }
 
     ref_map: Optional[Dict[Tuple[int, int, int], Dict[str, Any]]] = None
     if ref_kv_data is not None:
         ref_map, ref_errors = _index_ref_kv(ref_kv_data)
         errors.extend(ref_errors)
+        if isinstance(ref_kv_data, dict):
+            if "device" in ref_kv_data and ref_kv_data["device"] != data["device"]:
+                errors.append(
+                    f"ref_kv device mismatch: receipt={data['device']!r} vs ref_kv={ref_kv_data['device']!r}"
+                )
+            if "compute_cap" in ref_kv_data and ref_kv_data["compute_cap"] != data["compute_cap"]:
+                errors.append(
+                    f"ref_kv compute_cap mismatch: receipt={data['compute_cap']!r} vs ref_kv={ref_kv_data['compute_cap']!r}"
+                )
 
     if ptxas_log_text is not None:
         ptxas_summary = _parse_ptxas_log(ptxas_log_text)
@@ -498,6 +557,8 @@ def evaluate_csa2_q2h8_receipt(
                     row_err = f"no matching ref_kv config for (Hq={hq}, T={t_len}, n_active={n_active})"
                 elif "sparse" in ref_row and isinstance(ref_row["sparse"], bool) and ref_row["sparse"] != sparse:
                     row_err = f"sparse flag mismatch for {key}: q2h8={sparse} vs ref_kv={ref_row['sparse']}"
+                elif "splits" in ref_row and _is_strict_int(ref_row["splits"]) and ref_row["splits"] != splits:
+                    row_err = f"splits mismatch for {key}: q2h8={splits} vs ref_kv={ref_row['splits']}"
                 else:
                     fp8_us = float(ref_row["fp8_584b_us"])
                     q4_us = float(ref_row["q4_spear_368b_us"])
@@ -701,9 +762,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        data = json.loads(args.receipt.read_text(encoding="utf-8"))
+        data = json.loads(args.receipt.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         ref_kv_data = (
-            json.loads(args.ref_kv.read_text(encoding="utf-8"))
+            json.loads(args.ref_kv.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             if args.ref_kv is not None
             else None
         )
@@ -713,16 +774,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             else None
         )
         health_before = (
-            json.loads(args.health_before.read_text(encoding="utf-8"))
+            json.loads(args.health_before.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             if args.health_before is not None
             else None
         )
         health_after = (
-            json.loads(args.health_after.read_text(encoding="utf-8"))
+            json.loads(args.health_after.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             if args.health_after is not None
             else None
         )
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 

@@ -1429,9 +1429,17 @@ def split3_bf16(
     finite = np.isfinite(w)
 
     w1 = f32_to_bf16_u16(w)
-    r1 = np.where(finite, w - bf16_u16_to_f32(w1), np.float32(0.0)).astype(np.float32)
+    f1 = bf16_u16_to_f32(w1)
+    overflow = finite & ~np.isfinite(f1)
+    if bool(np.any(overflow)):
+        w1_trunc = (w.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+        w1 = np.where(overflow, w1_trunc, w1).astype(np.uint16, copy=False)
+        f1 = bf16_u16_to_f32(w1)
+    w_safe = np.where(finite, w, np.float32(0.0))
+    f1_safe = np.where(finite, f1, np.float32(0.0))
+    r1 = (w_safe - f1_safe).astype(np.float32)
     w2 = f32_to_bf16_u16(r1)
-    r2 = np.where(finite, r1 - bf16_u16_to_f32(w2), np.float32(0.0)).astype(np.float32)
+    r2 = (r1 - bf16_u16_to_f32(w2)).astype(np.float32)
     w3 = f32_to_bf16_u16(r2)
 
     if bool(np.all((w2 & np.uint16(0x7FFF)) == 0) and np.all((w3 & np.uint16(0x7FFF)) == 0)):
@@ -1484,9 +1492,9 @@ def gemv_split3_bf16(
 
     assert m_dim is not None
     out_shape = (m_dim,) if x_u16.ndim == 1 else (int(x_u16.shape[0]), m_dim)
-    acc = np.zeros(out_shape, dtype=np.float32)
 
     if n_terms == 1:
+        acc = np.zeros(out_shape, dtype=np.float32)
         w1 = w_f32_list[0]
         for k0 in range(0, k_dim, ck):
             k1 = min(k0 + ck, k_dim)
@@ -1495,14 +1503,17 @@ def gemv_split3_bf16(
         return acc
 
     w1, w2, w3 = w_f32_list
+    total3 = np.zeros(out_shape, dtype=np.float32)
+    total2 = np.zeros(out_shape, dtype=np.float32)
+    total1 = np.zeros(out_shape, dtype=np.float32)
     for k0 in range(0, k_dim, ck):
         k1 = min(k0 + ck, k_dim)
         x_c = x_f32[..., k0:k1]
         c3 = (x_c @ w3[:, k0:k1].T).astype(np.float32)
         c2 = (x_c @ w2[:, k0:k1].T).astype(np.float32)
         c1 = (x_c @ w1[:, k0:k1].T).astype(np.float32)
-        # Sum smallest residual terms first before adding dominant term & accumulator.
-        small = (c3 + c2).astype(np.float32)
-        chunk_sum = (small + c1).astype(np.float32)
-        acc = (acc + chunk_sum).astype(np.float32)
-    return acc
+        total3 = (total3 + c3).astype(np.float32)
+        total2 = (total2 + c2).astype(np.float32)
+        total1 = (total1 + c1).astype(np.float32)
+    # Match core/xeno_loop_engine.h: (total3 + total2) + total1 at end of loop.
+    return ((total3 + total2).astype(np.float32) + total1).astype(np.float32)

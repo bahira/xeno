@@ -645,42 +645,57 @@ def q3_gauss_pack(x: np.ndarray) -> bytes:
         return b""
 
     n_blocks = arr.size // Q3_GROUP
-    blk = arr.reshape(n_blocks, Q3_GROUP)
+    blk_f32 = arr.reshape(n_blocks, Q3_GROUP)
+    blk = np.where(np.isfinite(blk_f32), blk_f32, np.float32(0.0)).astype(np.float64)
 
-    sum2 = np.zeros(n_blocks, dtype=np.float32)
+    amax = np.max(np.abs(blk), axis=1)
+    nz = amax > 0.0
+    safe_amax = np.where(nz, amax, 1.0)
+    inv_amax = np.where(nz, 1.0 / safe_amax, 0.0)
+    u = blk * inv_amax[:, None]
+
+    sum2 = np.zeros(n_blocks, dtype=np.float64)
     for j in range(Q3_GROUP):
-        xj = blk[:, j]
-        sum2 = sum2 + (xj * xj)
-    sigma = np.sqrt(sum2 * np.float32(1.0 / 64.0))
-    sig_ok = sigma > np.float32(1e-12)
-    safe_sigma = np.where(sig_ok, sigma, np.float32(1.0))
-    inv_s = np.where(sig_ok, np.float32(1.0) / safe_sigma, np.float32(0.0))
+        uj = u[:, j]
+        sum2 = sum2 + (uj * uj)
+    sigma_u = np.sqrt(sum2 * (1.0 / 64.0))
+    sig_ok = sigma_u > 1e-12
+    safe_sigma = np.where(sig_ok, sigma_u, 1.0)
+    inv_su = np.where(sig_ok, 1.0 / safe_sigma, 0.0)
 
-    z = blk * inv_s[:, None]
-    ge3 = z >= _Q3_BOUNDS[3]
-    ge5 = z >= _Q3_BOUNDS[5]
-    ge6 = z >= _Q3_BOUNDS[6]
-    ge4 = z >= _Q3_BOUNDS[4]
-    ge1 = z >= _Q3_BOUNDS[1]
-    ge2 = z >= _Q3_BOUNDS[2]
-    ge0 = z >= _Q3_BOUNDS[0]
+    z = u * inv_su[:, None]
+    bounds_f64 = _Q3_BOUNDS.astype(np.float64)
+    levels_f64 = _Q3_LEVELS.astype(np.float64)
+    ge3 = z >= bounds_f64[3]
+    ge5 = z >= bounds_f64[5]
+    ge6 = z >= bounds_f64[6]
+    ge4 = z >= bounds_f64[4]
+    ge1 = z >= bounds_f64[1]
+    ge2 = z >= bounds_f64[2]
+    ge0 = z >= bounds_f64[0]
     q = np.where(
-        ge3,
-        np.where(ge5, np.where(ge6, 7, 6), np.where(ge4, 5, 4)),
-        np.where(ge1, np.where(ge2, 3, 2), np.where(ge0, 1, 0)),
+        nz[:, None],
+        np.where(
+            ge3,
+            np.where(ge5, np.where(ge6, 7, 6), np.where(ge4, 5, 4)),
+            np.where(ge1, np.where(ge2, 3, 2), np.where(ge0, 1, 0)),
+        ),
+        0,
     ).astype(np.uint8)
 
-    lv = _Q3_LEVELS[q]
-    sxq = np.zeros(n_blocks, dtype=np.float32)
-    sq2 = np.zeros(n_blocks, dtype=np.float32)
+    lv = levels_f64[q]
+    sxq_u = np.zeros(n_blocks, dtype=np.float64)
+    sq2 = np.zeros(n_blocks, dtype=np.float64)
     for j in range(Q3_GROUP):
         lvj = lv[:, j]
-        sxq = sxq + (blk[:, j] * lvj)
+        sxq_u = sxq_u + (u[:, j] * lvj)
         sq2 = sq2 + (lvj * lvj)
 
-    sq2_ok = sq2 > np.float32(1e-12)
-    safe_sq2 = np.where(sq2_ok, sq2, np.float32(1.0))
-    d = np.where(sq2_ok, sxq / safe_sq2, np.float32(0.0)).astype(np.float32)
+    sq2_ok = sq2 > 1e-12
+    safe_sq2 = np.where(sq2_ok, sq2, 1.0)
+    d_f64 = np.where(sq2_ok & nz, (sxq_u / safe_sq2) * amax, 0.0)
+    d_f64 = np.clip(np.where(np.isfinite(d_f64), d_f64, 0.0), -65504.0, 65504.0)
+    d = d_f64.astype(np.float32)
     d_f16 = f32_to_f16_bits(d)
 
     q_lo = (q.reshape(n_blocks, 16, 4) & np.uint8(3))

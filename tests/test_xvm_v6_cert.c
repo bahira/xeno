@@ -243,13 +243,65 @@ int main(void) {
            (double)bt.buf_len / (double)bt.virtual_bf16_bytes,
            (uint64_t)st2->tiles_touched, (uint64_t)st2->tiles_skipped, rcpt_healed.freivalds_ok);
 
+    /* 8. Q4-SPEAR (4.25 bpp) GEMV + Lazarus heal + E2E XVM-CERT */
+    const char *q4_path = "tmp_v6_q4_spear.xv6b";
+    assert(xvm_v6_pack_bank(raw_path, q4_path, XVM_CODEC_Q4_SPEAR) == 0);
+    XvmV6Bank bq4;
+    assert(xvm_v6_bank_open(&bq4, q4_path) == 0);
+    float y_q4[XVM_ROWS];
+    double c_q4 = 0.0;
+    assert(xvm_q4_spear_gemv_tile(y_q4, bq4.buf + bq4.dirs[0].offset, bq4.dirs[0].byte_len, x, XVM_ROWS, XVM_COLS, &c_q4) == 0);
+    double q4_cos = cosine_sim(y_ref, y_q4, XVM_ROWS);
+    double q4_ratio = (double)bq4.buf_len / (double)bq4.virtual_bf16_bytes;
+    assert(q4_cos > 0.99 && q4_ratio < 0.27);
+    assert(xvm_build_v6_program(prog, bq4.n_tiles, 2, XVM_CODEC_Q4_SPEAR, XVM_MODE_BERNSTEIN_CERT, 1e-6f, XVM_ACT_GELU, 1) == 0);
+    assert(xvm_v6_exec(st, &rcpt_clean, prog, &bq4, x, 1, 1) == 0);
+    assert(xvm_v6_verify_receipt(&rcpt_clean, x, st->reg[6], bq4.codec, XVM_MODE_BERNSTEIN_CERT) == 1);
+    bq4.buf[bq4.dirs[0].offset + 16] ^= 0xDEu;
+    bq4.buf[bq4.dirs[0].offset + 17] ^= 0xADu;
+    bq4.buf[bq4.dirs[0].offset + 18] ^= 0xBEu;
+    bq4.buf[bq4.dirs[0].offset + 19] ^= 0xEFu;
+    assert(xvm_v6_exec(st2, &rcpt_healed, prog, &bq4, x, 1, 1) == 0);
+    assert(st2->tiles_healed == 1u && st2->out_hash == st->out_hash);
+    assert(xvm_v6_verify_receipt(&rcpt_healed, x, st2->reg[6], bq4.codec, XVM_MODE_BERNSTEIN_CERT) == 1);
+    printf("[PASS] 8. Q4-SPEAR E2E XVM-CERT: ratio=%.4f (4.25 bpp) gemv_cos=%.4f healed=1/1 (0-drift) freivalds=%d\n",
+           q4_ratio, q4_cos, rcpt_healed.freivalds_ok);
+
+    /* 9. Q2-H8-HADAMARD (2.25 bpp) GEMV + Lazarus heal + E2E XVM-CERT */
+    const char *h8_path = "tmp_v6_q2_h8.xv6b";
+    assert(xvm_v6_pack_bank(raw_path, h8_path, XVM_CODEC_Q2_H8) == 0);
+    XvmV6Bank bh8;
+    assert(xvm_v6_bank_open(&bh8, h8_path) == 0);
+    float y_h8[XVM_ROWS];
+    double c_h8 = 0.0;
+    assert(xvm_q2_h8_gemv_tile(y_h8, bh8.buf + bh8.dirs[0].offset, bh8.dirs[0].byte_len, x, XVM_ROWS, XVM_COLS, &c_h8) == 0);
+    double h8_cos = cosine_sim(y_ref, y_h8, XVM_ROWS);
+    double h8_ratio = (double)bh8.buf_len / (double)bh8.virtual_bf16_bytes;
+    assert(h8_cos > 0.95 && h8_ratio < 0.145);
+    assert(xvm_build_v6_program(prog, bh8.n_tiles, 2, XVM_CODEC_Q2_H8, XVM_MODE_BERNSTEIN_CERT, 1e-6f, XVM_ACT_GELU, 1) == 0);
+    assert(xvm_v6_exec(st, &rcpt_clean, prog, &bh8, x, 1, 1) == 0);
+    assert(xvm_v6_verify_receipt(&rcpt_clean, x, st->reg[6], bh8.codec, XVM_MODE_BERNSTEIN_CERT) == 1);
+    bh8.buf[bh8.dirs[0].offset + 16] ^= 0xCAu;
+    bh8.buf[bh8.dirs[0].offset + 17] ^= 0xFEu;
+    bh8.buf[bh8.dirs[0].offset + 18] ^= 0xBAu;
+    bh8.buf[bh8.dirs[0].offset + 19] ^= 0xBEu;
+    assert(xvm_v6_exec(st2, &rcpt_healed, prog, &bh8, x, 1, 1) == 0);
+    assert(st2->tiles_healed == 1u && st2->out_hash == st->out_hash);
+    assert(xvm_v6_verify_receipt(&rcpt_healed, x, st2->reg[6], bh8.codec, XVM_MODE_BERNSTEIN_CERT) == 1);
+    printf("[PASS] 9. Q2-H8-HADAMARD E2E XVM-CERT: ratio=%.4f (2.25 bpp) gemv_cos=%.4f healed=1/1 (0-drift) freivalds=%d\n",
+           h8_ratio, h8_cos, rcpt_healed.freivalds_ok);
+
     printf("XVM-V6 + XVM-CERT: ALL CHECKS PASS\n");
 
     xvm_v6_bank_close(&bx);
     xvm_v6_bank_close(&bt);
+    xvm_v6_bank_close(&bq4);
+    xvm_v6_bank_close(&bh8);
     free(prog); free(st); free(st2); free(raw_tiles);
     remove(raw_path);
     remove(xbt1_path);
     remove(tcq8_path);
+    remove(q4_path);
+    remove(h8_path);
     return 0;
 }

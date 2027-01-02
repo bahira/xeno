@@ -40,29 +40,67 @@
 extern "C" {
 #endif
 
+#include <stdlib.h>
+
+static inline int xeno_lastkv_all_finite_f32(const float *x, size_t n) {
+    if (n > 0u && !x) return 0;
+    for (size_t i = 0u; i < n; ++i) {
+        if (!isfinite(x[i])) return 0;
+    }
+    return 1;
+}
+
+static inline int xeno_lastkv_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0u && b > UINT64_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int xeno_lastkv_mul_sz(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
 /* ============================================================================
  * 1. Post-RoPE Q/K RMSNorm
  * ========================================================================== */
 
-static inline void xeno_lastkv_rmsnorm_f32(
+static inline int xeno_lastkv_rmsnorm_f32(
     const float *x,
     const float *weight, /* NULL => unit weight */
     uint32_t     d,
     float        eps,
     float       *out
 ) {
-    if (!x || !out || d == 0u) return;
-    double ss = 0.0;
+    if (!x || !out || d == 0u || !isfinite(eps) || eps < 0.0f) return -1;
+    if (!xeno_lastkv_all_finite_f32(x, (size_t)d)) return -1;
+    if (weight && !xeno_lastkv_all_finite_f32(weight, (size_t)d)) return -1;
+    double amax = 0.0;
     uint32_t i = 0u;
     for (; i < d; ++i) {
-        double v = (double)x[i];
-        ss += v * v;
+        double a = fabs((double)x[i]);
+        if (a > amax) amax = a;
     }
-    double inv_rms = 1.0 / sqrt(ss / (double)d + (double)eps);
+    double ms = 0.0;
+    if (amax > 0.0) {
+        double inv_a = 1.0 / amax;
+        double ss = 0.0;
+        for (i = 0u; i < d; ++i) {
+            double u = (double)x[i] * inv_a;
+            ss += u * u;
+        }
+        ms = (ss / (double)d) * amax * amax;
+    }
+    double denom = ms + (double)eps;
+    if (!isfinite(denom) || denom <= 0.0) return -1;
+    double inv_rms = 1.0 / sqrt(denom);
+    if (!isfinite(inv_rms)) return -1;
     for (i = 0u; i < d; ++i) {
         double w = weight ? (double)weight[i] : 1.0;
         out[i] = (float)((double)x[i] * inv_rms * w);
     }
+    return 0;
 }
 
 /* ============================================================================
@@ -71,7 +109,7 @@ static inline void xeno_lastkv_rmsnorm_f32(
  *    out_v = a * (v_scale * src_v) + (1 - a) * loc_v
  * ========================================================================== */
 
-static inline void xeno_lastkv_fused_blend_f32(
+static inline int xeno_lastkv_fused_blend_f32(
     const float *src_k,
     const float *src_v,
     const float *loc_k,
@@ -84,16 +122,24 @@ static inline void xeno_lastkv_fused_blend_f32(
     float       *out_k,
     float       *out_v
 ) {
-    if (!src_k || !src_v || !loc_k || !loc_v || !out_k || !out_v) return;
-    const size_t n = (size_t)n_tokens * (size_t)d_h;
-    if (n == 0u) return;
+    if (!src_k || !src_v || !loc_k || !loc_v || !out_k || !out_v) return -1;
+    if (!isfinite(alpha_logit) || !isfinite(k_scale) || !isfinite(v_scale)) return -1;
+    size_t n = 0u;
+    if (xeno_lastkv_mul_sz((size_t)n_tokens, (size_t)d_h, &n) != 0) return -2;
+    if (n == 0u) return 0;
+    if (!xeno_lastkv_all_finite_f32(src_k, n) || !xeno_lastkv_all_finite_f32(src_v, n) ||
+        !xeno_lastkv_all_finite_f32(loc_k, n) || !xeno_lastkv_all_finite_f32(loc_v, n)) {
+        return -1;
+    }
 
     double ad = 1.0 / (1.0 + exp(-(double)alpha_logit));
-    float a = (float)ad;
+    double aks_d = ad * (double)k_scale;
+    double avs_d = ad * (double)v_scale;
+    if (!isfinite(ad) || !isfinite(aks_d) || !isfinite(avs_d)) return -1;
     float oma = (float)(1.0 - ad);
-    float aks = (float)(ad * (double)k_scale);
-    float avs = (float)(ad * (double)v_scale);
-    (void)a;
+    float aks = (float)aks_d;
+    float avs = (float)avs_d;
+    if (!isfinite(oma) || !isfinite(aks) || !isfinite(avs)) return -1;
 
     size_t i = 0u;
 #if XENO_LASTKV_USE_AVX2
@@ -115,6 +161,7 @@ static inline void xeno_lastkv_fused_blend_f32(
         out_k[i] = aks * src_k[i] + oma * loc_k[i];
         out_v[i] = avs * src_v[i] + oma * loc_v[i];
     }
+    return 0;
 }
 
 /* ============================================================================
@@ -214,13 +261,31 @@ static inline int xeno_lastkv_attend_shared_v_f32(
     float       *out           /* [t_q * d_h] */
 ) {
     if (!q || !out || d_h == 0u || t_q == 0u || d_h > 4096u) return -1;
+    if (!isfinite(attn_scale) || !isfinite(deep_v_scale)) return -1;
     if (n_curr < t_q) return -1;
     if (n_old > 0u && (!old_k || !old_v)) return -1;
     if (n_prev > 0u && (!prev_k || !prev_v)) return -1;
     if (n_curr > 0u && (!curr_k || !curr_v)) return -1;
 
-    double num_old[4096];
-    double num_loc[4096];
+    size_t q_n = 0u, old_n = 0u, prev_n = 0u, curr_n = 0u, scratch_bytes = 0u;
+    if (xeno_lastkv_mul_sz((size_t)t_q, (size_t)d_h, &q_n) != 0 ||
+        xeno_lastkv_mul_sz((size_t)n_old, (size_t)d_h, &old_n) != 0 ||
+        xeno_lastkv_mul_sz((size_t)n_prev, (size_t)d_h, &prev_n) != 0 ||
+        xeno_lastkv_mul_sz((size_t)n_curr, (size_t)d_h, &curr_n) != 0 ||
+        xeno_lastkv_mul_sz((size_t)d_h, 2u * sizeof(double), &scratch_bytes) != 0) {
+        return -2;
+    }
+    if (!xeno_lastkv_all_finite_f32(q, q_n) ||
+        (old_n > 0u && (!xeno_lastkv_all_finite_f32(old_k, old_n) || !xeno_lastkv_all_finite_f32(old_v, old_n))) ||
+        (prev_n > 0u && (!xeno_lastkv_all_finite_f32(prev_k, prev_n) || !xeno_lastkv_all_finite_f32(prev_v, prev_n))) ||
+        (curr_n > 0u && (!xeno_lastkv_all_finite_f32(curr_k, curr_n) || !xeno_lastkv_all_finite_f32(curr_v, curr_n)))) {
+        return -1;
+    }
+
+    double *scratch = (double *)malloc(scratch_bytes);
+    if (!scratch) return -2;
+    double *num_old = scratch;
+    double *num_loc = scratch + (size_t)d_h;
     const double s_d = (double)attn_scale;
     const double dvs = (double)deep_v_scale;
     const uint32_t curr_offset = n_curr - t_q;
@@ -235,6 +300,7 @@ static inline int xeno_lastkv_attend_shared_v_f32(
             memset(num_old, 0, (size_t)d_h * sizeof(double));
             for (uint32_t t = 0u; t < n_old; ++t) {
                 double sc = xeno_lastkv_dot_f32(qr, old_k + (size_t)t * d_h, d_h) * s_d;
+                if (!isfinite(sc)) { free(scratch); return -1; }
                 if (sc > m_old) {
                     double corr = (l_old > 0.0) ? exp(m_old - sc) : 0.0;
                     l_old = l_old * corr + 1.0;
@@ -255,6 +321,7 @@ static inline int xeno_lastkv_attend_shared_v_f32(
 
         for (uint32_t t = 0u; t < n_prev; ++t) {
             double sc = xeno_lastkv_dot_f32(qr, prev_k + (size_t)t * d_h, d_h) * s_d;
+            if (!isfinite(sc)) { free(scratch); return -1; }
             if (sc > m_loc) {
                 double corr = (l_loc > 0.0) ? exp(m_loc - sc) : 0.0;
                 l_loc = l_loc * corr + 1.0;
@@ -270,6 +337,7 @@ static inline int xeno_lastkv_attend_shared_v_f32(
         const uint32_t curr_limit = curr_offset + r + 1u;
         for (uint32_t t = 0u; t < curr_limit; ++t) {
             double sc = xeno_lastkv_dot_f32(qr, curr_k + (size_t)t * d_h, d_h) * s_d;
+            if (!isfinite(sc)) { free(scratch); return -1; }
             if (sc > m_loc) {
                 double corr = (l_loc > 0.0) ? exp(m_loc - sc) : 0.0;
                 l_loc = l_loc * corr + 1.0;
@@ -302,6 +370,7 @@ static inline int xeno_lastkv_attend_shared_v_f32(
             }
         }
     }
+    free(scratch);
     return 0;
 }
 
@@ -331,12 +400,27 @@ static inline int xeno_lastkv_memory_stats(
         return -1;
     }
     memset(out, 0, sizeof(*out));
-    const uint64_t bytes_per_tok_layer = (uint64_t)2u * n_kv_heads * d_h * elem_bytes;
-    const uint64_t full = bytes_per_tok_layer * (uint64_t)n_layers * seq_len;
-    const uint64_t ring_toks = (seq_len < (uint64_t)2u * chunk_size) ? seq_len : ((uint64_t)2u * chunk_size);
-    const uint64_t hot_ring = bytes_per_tok_layer * (uint64_t)n_layers * ring_toks;
+    uint64_t bytes_per_tok_layer = 0u;
+    uint64_t bptl_all = 0u;
+    uint64_t full = 0u;
+    uint64_t two_chunk = 0u;
+    uint64_t hot_ring = 0u;
+    uint64_t cold_deep = 0u;
+    if (xeno_lastkv_mul_u64(2u, (uint64_t)n_kv_heads, &bytes_per_tok_layer) != 0 ||
+        xeno_lastkv_mul_u64(bytes_per_tok_layer, (uint64_t)d_h, &bytes_per_tok_layer) != 0 ||
+        xeno_lastkv_mul_u64(bytes_per_tok_layer, (uint64_t)elem_bytes, &bytes_per_tok_layer) != 0 ||
+        xeno_lastkv_mul_u64(bytes_per_tok_layer, (uint64_t)n_layers, &bptl_all) != 0 ||
+        xeno_lastkv_mul_u64(bptl_all, seq_len, &full) != 0 ||
+        xeno_lastkv_mul_u64(2u, (uint64_t)chunk_size, &two_chunk) != 0) {
+        return -2;
+    }
+    const uint64_t ring_toks = (seq_len < two_chunk) ? seq_len : two_chunk;
     const uint64_t old_toks = (seq_len > (uint64_t)chunk_size) ? (seq_len - (uint64_t)chunk_size) : 0u;
-    const uint64_t cold_deep = bytes_per_tok_layer * old_toks;
+    if (xeno_lastkv_mul_u64(bptl_all, ring_toks, &hot_ring) != 0 ||
+        xeno_lastkv_mul_u64(bytes_per_tok_layer, old_toks, &cold_deep) != 0 ||
+        hot_ring > UINT64_MAX - cold_deep) {
+        return -2;
+    }
 
     out->standard_full_kv_bytes = full;
     out->lastkv_hot_ring_bytes = hot_ring;

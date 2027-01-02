@@ -170,10 +170,30 @@ int main(int argc, char **argv) {
     uint8_t *mut_buf = (uint8_t *)malloc(bank_len);
     if (!mut_buf) { rc = 5; goto done; }
 
+    /* Pre-warm Q4-SPEAR and Q2-H8 tiles outside the allocation gate. */
+    uint16_t h_w[64u * 64u];
+    float h_x[64u], h_y[64u];
+    uint8_t h_q4[64u * 34u], h_h8[64u * 18u];
+    for (size_t i = 0u; i < 64u * 64u; ++i) {
+        h_w[i] = xvm_v6_f32_bf16_rn((float)((int)(i % 19u) - 9) * 0.05f);
+    }
+    for (size_t i = 0u; i < 64u; ++i) h_x[i] = 0.1f * (float)((int)(i % 7u) - 3);
+    xvm_h8_init();
+    size_t h_q4_len = xvm_q4_spear_pack_tile(h_w, 64u, 64u, h_q4, sizeof h_q4);
+    size_t h_h8_len = xvm_q2_h8_pack_tile(h_w, 64u, 64u, h_h8, sizeof h_h8);
+    if (h_q4_len == 0u || h_h8_len == 0u) { rc = 13; goto done; }
+
 #ifdef XVM_TEST_WRAP_ALLOC
     g_alloc_calls = 0;
     g_alloc_gate = 1;
 #endif
+
+    /* Zero-alloc hot-path GEMV checks for Q4-SPEAR and Q2-H8-HADAMARD */
+    if (xvm_q4_spear_gemv_tile(h_y, h_q4, h_q4_len, h_x, 64u, 64u, NULL) != 0 ||
+        xvm_q2_h8_gemv_tile(h_y, h_h8, h_h8_len, h_x, 64u, 64u, NULL) != 0) {
+        fprintf(stderr, "FAIL: zero-alloc Q4-SPEAR/Q2-H8 GEMV failed\n");
+        rc = 14; goto done_gate;
+    }
 
     XvmV6InspectInfo info;
     for (size_t n = 0u; n < (size_t)hdr_table_bytes; ++n) {

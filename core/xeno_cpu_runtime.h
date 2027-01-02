@@ -428,11 +428,13 @@ static inline int xeno_cpu_parse_proc_cgroup_v1_cpu_path(const char *content, ch
  * Rejects empty/malformed/reversed ranges and overflow; returns 0 on error.
  */
 static inline int xeno_cpu_parse_cpulist(const char *cpulist) {
+    uint64_t seen[1024];
     const char *p;
     int total = 0;
     if (!cpulist) {
         return 0;
     }
+    memset(seen, 0, sizeof(seen));
     p = xeno_cpu_skip_ws(cpulist);
     if (*p == '\0') {
         return 0;
@@ -441,6 +443,7 @@ static inline int xeno_cpu_parse_cpulist(const char *cpulist) {
         char *endp = NULL;
         long lo;
         long hi;
+        long c;
         if (!(*p >= '0' && *p <= '9')) {
             return 0;
         }
@@ -463,10 +466,14 @@ static inline int xeno_cpu_parse_cpulist(const char *cpulist) {
             }
             p = endp;
         }
-        if (hi - lo + 1 > INT_MAX - total) {
-            return 0;
+        for (c = lo; c <= hi; ++c) {
+            uint64_t mask = (uint64_t)1u << (unsigned)(c & 63L);
+            size_t word = (size_t)(c >> 6);
+            if ((seen[word] & mask) == 0u) {
+                seen[word] |= mask;
+                ++total;
+            }
         }
-        total += (int)(hi - lo + 1);
         p = xeno_cpu_skip_ws(p);
         if (*p == ',') {
             p = xeno_cpu_skip_ws(p + 1);
@@ -515,100 +522,105 @@ static inline int xeno_cpu_match_kv_int(const char *line, size_t line_len, const
     return 1;
 }
 
+typedef struct {
+    int phys_ids[XENO_CPU_MAX_WORKERS];
+    int core_ids[XENO_CPU_MAX_WORKERS];
+    int n_unique;
+    int cur_phys;
+    int cur_core;
+    int in_block;
+    int overflowed;
+} XenoCpuPhysTracker;
+
+static inline void xeno_cpu_phys_init(XenoCpuPhysTracker *tr) {
+    tr->n_unique = 0;
+    tr->cur_phys = -1;
+    tr->cur_core = -1;
+    tr->in_block = 0;
+    tr->overflowed = 0;
+}
+
+static inline void xeno_cpu_phys_flush(XenoCpuPhysTracker *tr) {
+    if (tr->in_block && tr->cur_phys >= 0 && tr->cur_core >= 0) {
+        int found = 0;
+        int i;
+        for (i = 0; i < tr->n_unique; ++i) {
+            if (tr->phys_ids[i] == tr->cur_phys && tr->core_ids[i] == tr->cur_core) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            if (tr->n_unique < XENO_CPU_MAX_WORKERS) {
+                tr->phys_ids[tr->n_unique] = tr->cur_phys;
+                tr->core_ids[tr->n_unique] = tr->cur_core;
+                ++tr->n_unique;
+            } else {
+                tr->overflowed = 1;
+            }
+        }
+    }
+    tr->cur_phys = -1;
+    tr->cur_core = -1;
+    tr->in_block = 0;
+}
+
+static inline void xeno_cpu_phys_feed_line(XenoCpuPhysTracker *tr, const char *p, size_t line_len) {
+    size_t trim_len = line_len;
+    while (trim_len > 0u && (p[trim_len - 1u] == '\r' || p[trim_len - 1u] == ' ' || p[trim_len - 1u] == '\t')) {
+        --trim_len;
+    }
+    if (trim_len == 0u) {
+        xeno_cpu_phys_flush(tr);
+    } else {
+        int val = 0;
+        if (trim_len >= 9u && memcmp(p, "processor", 9u) == 0 && memchr(p, ':', trim_len) != NULL) {
+            tr->in_block = 1;
+        } else if (xeno_cpu_match_kv_int(p, trim_len, "physical id", &val)) {
+            tr->cur_phys = val;
+            tr->in_block = 1;
+        } else if (xeno_cpu_match_kv_int(p, trim_len, "core id", &val)) {
+            tr->cur_core = val;
+            tr->in_block = 1;
+        }
+    }
+}
+
+static inline int xeno_cpu_phys_finish(XenoCpuPhysTracker *tr, int logical_hint) {
+    xeno_cpu_phys_flush(tr);
+    if (tr->overflowed || tr->n_unique <= 0) {
+        return 0;
+    }
+    if (logical_hint > 0 && tr->n_unique > logical_hint) {
+        return 0;
+    }
+    return tr->n_unique;
+}
+
 /*
  * Parse unique (physical id, core id) pairs from `/proc/cpuinfo`.
  * Uses a fixed stack array (zero VLAs). Returns 0 if incomplete or invalid.
  */
 static inline int xeno_cpu_parse_cpuinfo_physical(const char *content, int logical_hint) {
-    int phys_ids[XENO_CPU_MAX_WORKERS];
-    int core_ids[XENO_CPU_MAX_WORKERS];
-    int n_unique = 0;
-    int cur_phys = -1;
-    int cur_core = -1;
-    int in_block = 0;
-    int overflowed = 0;
+    XenoCpuPhysTracker tr;
     const char *p = content;
-
     if (!content) {
         return 0;
     }
+    xeno_cpu_phys_init(&tr);
     while (1) {
         const char *eol = strchr(p, '\n');
         size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
-        size_t trim_len = line_len;
-        while (trim_len > 0u && (p[trim_len - 1u] == '\r' || p[trim_len - 1u] == ' ' || p[trim_len - 1u] == '\t')) {
-            --trim_len;
-        }
-        if (trim_len == 0u) {
-            if (in_block && cur_phys >= 0 && cur_core >= 0) {
-                int found = 0;
-                int i;
-                for (i = 0; i < n_unique; ++i) {
-                    if (phys_ids[i] == cur_phys && core_ids[i] == cur_core) {
-                        found = 1;
-                        break;
-                    }
-                }
-                if (!found) {
-                    if (n_unique < XENO_CPU_MAX_WORKERS) {
-                        phys_ids[n_unique] = cur_phys;
-                        core_ids[n_unique] = cur_core;
-                        ++n_unique;
-                    } else {
-                        overflowed = 1;
-                    }
-                }
-            }
-            cur_phys = -1;
-            cur_core = -1;
-            in_block = 0;
-        } else {
-            int val = 0;
-            if (memcmp(p, "processor", 9u) == 0 && memchr(p, ':', trim_len) != NULL) {
-                in_block = 1;
-            } else if (xeno_cpu_match_kv_int(p, trim_len, "physical id", &val)) {
-                cur_phys = val;
-                in_block = 1;
-            } else if (xeno_cpu_match_kv_int(p, trim_len, "core id", &val)) {
-                cur_core = val;
-                in_block = 1;
-            }
-        }
+        xeno_cpu_phys_feed_line(&tr, p, line_len);
         if (!eol) {
-            if (in_block && cur_phys >= 0 && cur_core >= 0) {
-                int found = 0;
-                int i;
-                for (i = 0; i < n_unique; ++i) {
-                    if (phys_ids[i] == cur_phys && core_ids[i] == cur_core) {
-                        found = 1;
-                        break;
-                    }
-                }
-                if (!found) {
-                    if (n_unique < XENO_CPU_MAX_WORKERS) {
-                        phys_ids[n_unique] = cur_phys;
-                        core_ids[n_unique] = cur_core;
-                        ++n_unique;
-                    } else {
-                        overflowed = 1;
-                    }
-                }
-            }
             break;
         }
         p = eol + 1;
     }
-
-    if (overflowed || n_unique <= 0) {
-        return 0;
-    }
-    if (logical_hint > 0 && n_unique > logical_hint) {
-        return 0;
-    }
-    return n_unique;
+    return xeno_cpu_phys_finish(&tr, logical_hint);
 }
 
-/* Parse `MemAvailable: <N> kB` from Linux `/proc/meminfo` -> bytes, or 0 if absent. */
+/* Parse `MemAvailable: <N> kB` from Linux `/proc/meminfo` -> bytes, or 0 if absent or wrong unit. */
 static inline uint64_t xeno_cpu_parse_memavailable_bytes(const char *meminfo_content) {
     const char *p = meminfo_content;
     if (!meminfo_content) {
@@ -618,18 +630,32 @@ static inline uint64_t xeno_cpu_parse_memavailable_bytes(const char *meminfo_con
         const char *eol = strchr(p, '\n');
         size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
         if (line_len >= 13u && memcmp(p, "MemAvailable:", 13u) == 0) {
+            const char *line_end = p + line_len;
             const char *val = p + 13;
             char *endp = NULL;
             unsigned long long kb;
-            while (val < p + line_len && (*val == ' ' || *val == '\t')) {
+            while (val < line_end && (*val == ' ' || *val == '\t')) {
                 ++val;
             }
-            if (*val < '0' || *val > '9') {
+            if (val >= line_end || *val < '0' || *val > '9') {
                 return 0u;
             }
             errno = 0;
             kb = strtoull(val, &endp, 10);
-            if (errno != 0 || !endp || endp == val) {
+            if (errno != 0 || !endp || endp == val || endp > line_end) {
+                return 0u;
+            }
+            while (endp < line_end && (*endp == ' ' || *endp == '\t')) {
+                ++endp;
+            }
+            if ((size_t)(line_end - endp) < 2u || endp[0] != 'k' || endp[1] != 'B') {
+                return 0u;
+            }
+            endp += 2;
+            while (endp < line_end && (*endp == ' ' || *endp == '\t' || *endp == '\r')) {
+                ++endp;
+            }
+            if (endp != line_end) {
                 return 0u;
             }
             if (kb > (unsigned long long)(UINT64_MAX / 1024u)) {
@@ -660,6 +686,7 @@ typedef struct {
 static inline size_t xeno_cpu_read_file_text(const char *path, char *buf, size_t cap) {
     FILE *fp;
     size_t n;
+    int err;
     if (!path || !buf || cap < 2u) {
         return 0u;
     }
@@ -668,9 +695,47 @@ static inline size_t xeno_cpu_read_file_text(const char *path, char *buf, size_t
         return 0u;
     }
     n = fread(buf, 1u, cap - 1u, fp);
+    err = ferror(fp);
     fclose(fp);
+    if (err != 0) {
+        buf[0] = '\0';
+        return 0u;
+    }
     buf[n] = '\0';
     return n;
+}
+
+static inline int xeno_cpu_read_linux_cpuinfo_physical(const char *path, int logical_hint) {
+    FILE *fp;
+    char line[4096];
+    XenoCpuPhysTracker tr;
+    if (!path) {
+        return 0;
+    }
+    fp = fopen(path, "rb");
+    if (!fp) {
+        return 0;
+    }
+    xeno_cpu_phys_init(&tr);
+    while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        if (len > 0u && line[len - 1u] == '\n') {
+            xeno_cpu_phys_feed_line(&tr, line, len - 1u);
+        } else {
+            xeno_cpu_phys_feed_line(&tr, line, len);
+            if (!feof(fp)) {
+                int ch;
+                while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+                }
+            }
+        }
+    }
+    if (ferror(fp)) {
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    return xeno_cpu_phys_finish(&tr, logical_hint);
 }
 
 static inline int xeno_cpu_read_linux_affinity(void) {
@@ -701,10 +766,53 @@ static inline int xeno_cpu_read_linux_affinity(void) {
     return 0;
 }
 
+static inline int xeno_cpu_read_cgroup_v2_hierarchy_quota(const char *cgroup_root, const char *rel_path) {
+    char cur[512];
+    char full_path[1024];
+    char fbuf[128];
+    int best = 0;
+    size_t len;
+    if (!cgroup_root || !rel_path) {
+        return 0;
+    }
+    len = strlen(rel_path);
+    if (len >= sizeof(cur)) {
+        return 0;
+    }
+    memcpy(cur, rel_path, len + 1u);
+    while (len > 1u && cur[len - 1u] == '/') {
+        cur[--len] = '\0';
+    }
+    for (;;) {
+        const char *sub = (len == 0u || (len == 1u && cur[0] == '/')) ? "" : cur;
+        int n = snprintf(full_path, sizeof(full_path), "%s%s/cpu.max", cgroup_root, sub);
+        if (n > 0 && (size_t)n < sizeof(full_path) &&
+            xeno_cpu_read_file_text(full_path, fbuf, sizeof(fbuf)) > 0u) {
+            int q = xeno_cpu_parse_cgroup_v2_max(fbuf);
+            if (q > 0 && (best == 0 || q < best)) {
+                best = q;
+            }
+        }
+        if (sub[0] == '\0') {
+            break;
+        }
+        {
+            char *slash = strrchr(cur, '/');
+            if (!slash || slash == cur) {
+                cur[0] = '\0';
+                len = 0u;
+            } else {
+                *slash = '\0';
+                len = (size_t)(slash - cur);
+            }
+        }
+    }
+    return best;
+}
+
 static inline int xeno_cpu_read_linux_cgroup_quota(void) {
     char cg_buf[4096];
     char rel_path[512];
-    char full_path[1024];
     char fbuf[128];
     char fbuf2[128];
     int best = 0;
@@ -713,19 +821,9 @@ static inline int xeno_cpu_read_linux_cgroup_quota(void) {
         return 0;
     }
     if (xeno_cpu_parse_proc_cgroup_v2_path(cg_buf, rel_path, sizeof(rel_path))) {
-        int n = snprintf(full_path, sizeof(full_path), "/sys/fs/cgroup%s/cpu.max", rel_path);
-        if (n > 0 && (size_t)n < sizeof(full_path) &&
-            xeno_cpu_read_file_text(full_path, fbuf, sizeof(fbuf)) > 0u) {
-            int q = xeno_cpu_parse_cgroup_v2_max(fbuf);
-            if (q > 0 && (best == 0 || q < best)) {
-                best = q;
-            }
-        }
-        if (best == 0 && xeno_cpu_read_file_text("/sys/fs/cgroup/cpu.max", fbuf, sizeof(fbuf)) > 0u) {
-            int q = xeno_cpu_parse_cgroup_v2_max(fbuf);
-            if (q > 0 && (best == 0 || q < best)) {
-                best = q;
-            }
+        int q = xeno_cpu_read_cgroup_v2_hierarchy_quota("/sys/fs/cgroup", rel_path);
+        if (q > 0 && (best == 0 || q < best)) {
+            best = q;
         }
     }
     if (xeno_cpu_parse_proc_cgroup_v1_cpu_path(cg_buf, rel_path, sizeof(rel_path))) {
@@ -788,13 +886,10 @@ static inline int xeno_cpu_detect_topology(XenoCpuTopology *out) {
 
 #if defined(__linux__)
     {
-        char info_buf[65536];
         char mem_buf[8192];
         out->affinity_cores = xeno_cpu_read_linux_affinity();
         out->cgroup_quota_cores = xeno_cpu_read_linux_cgroup_quota();
-        if (xeno_cpu_read_file_text("/proc/cpuinfo", info_buf, sizeof(info_buf)) > 0u) {
-            out->physical_cores = xeno_cpu_parse_cpuinfo_physical(info_buf, out->logical_cores);
-        }
+        out->physical_cores = xeno_cpu_read_linux_cpuinfo_physical("/proc/cpuinfo", out->logical_cores);
         if (xeno_cpu_read_file_text("/proc/meminfo", mem_buf, sizeof(mem_buf)) > 0u) {
             out->mem_available_bytes = xeno_cpu_parse_memavailable_bytes(mem_buf);
         }
