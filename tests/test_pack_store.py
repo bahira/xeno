@@ -234,3 +234,86 @@ def test_drafter_target_generic_pinned_and_planted_faults():
             target_config_sha256=cfg_sha,
             target_weights_sha256=None,
         )
+
+
+def test_pack_store_im026_im057_hardening(tmp_path: Path) -> None:
+    import threading
+    from xeno_py.pack_store import compute_weights_sha256_v2
+
+    # IM026: smoke gate NaN/Inf/negative rejected
+    for kwargs in (
+        {"spec_accepted": float("nan"), "spec_rounds": 10.0},
+        {"spec_accepted": 20.0, "spec_rounds": float("inf")},
+        {"spec_accepted": 20.0, "spec_rounds": 10.0, "min_accepted_per_round": float("nan")},
+        {"spec_accepted": -1.0, "spec_rounds": 10.0},
+    ):
+        res = evaluate_smoke_gate(content="ok", **kwargs)
+        assert res.passed is False
+
+    # IM026: allow_nan=False, OverflowError -> PackVerificationError, -0.0 == +0.0
+    with pytest.raises(PackVerificationError):
+        compute_weights_sha256({"a": {"x": float("nan")}})
+    with pytest.raises(PackVerificationError):
+        compute_weights_sha256_v2({"a": "0" * 64}, {"a": {"unit": 1e39}})
+    h_neg = compute_weights_sha256_v2({"a": "0" * 64}, {"a": {"unit": -0.0}})
+    h_pos = compute_weights_sha256_v2({"a": "0" * 64}, {"a": {"unit": 0.0}})
+    assert h_neg == h_pos
+
+    # IM057: exact verify_owner token match (/models/qwen != /models/qwen2-evil)
+    guard = PackProcessGuard(tmp_path / "run_exact")
+    guard.record_process(99, "qwen", "/models/qwen")
+    ok_evil, _ = guard.verify_owner(cmdline_provider=lambda _pid: "serve --model /models/qwen2-evil")
+    assert ok_evil is False
+    ok_eq, _ = guard.verify_owner(cmdline_provider=lambda _pid: "serve --model=/models/qwen")
+    assert ok_eq is True
+
+    # IM057: Windows drive path & duplicate SHA256SUMS rejected
+    with pytest.raises(PackVerificationError):
+        SealedPackManifest.from_sha256sums(("a" * 64) + "  C:/evil.bin\n", pack_id="win")
+    with pytest.raises(PackVerificationError, match="Duplicate"):
+        SealedPackManifest.from_sha256sums(
+            ("a" * 64) + "  x.bin\n" + ("b" * 64) + "  x.bin\n",
+            pack_id="dup",
+        )
+
+    # IM057: escaping symlink rejected
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"secret")
+    pack_sym = tmp_path / "pack_sym"
+    pack_sym.mkdir()
+    (pack_sym / "escape.bin").symlink_to(outside)
+    with pytest.raises(PackVerificationError, match="escapes"):
+        SealedPackManifest.from_directory(pack_sym, pack_id="sym")
+
+    # IM057: strict_extra_files rejects unlisted files
+    pack_ex = tmp_path / "pack_ex"
+    pack_ex.mkdir()
+    (pack_ex / "good.bin").write_bytes(b"ok")
+    m = SealedPackManifest.from_directory(pack_ex, pack_id="ex", sealed=True)
+    (pack_ex / "extra.bin").write_bytes(b"junk")
+    assert m.verify_pack(pack_ex)["files_verified"] == 1
+    with pytest.raises(PackVerificationError, match="extra.bin"):
+        m.verify_pack(pack_ex, strict_extra_files=True)
+
+    # IM057: 4-thread deduplicate_shared_shards without temp filename collision
+    sib = tmp_path / "sib"
+    tgt = tmp_path / "tgt"
+    sib.mkdir()
+    tgt.mkdir()
+    payload = b"SHARED" * 1024
+    (sib / "shard.bin").write_bytes(payload)
+    (tgt / "shard.bin").write_bytes(payload)
+    sm = SealedPackManifest.from_directory(sib, pack_id="mt", sealed=True)
+    errs = []
+    def worker():
+        try:
+            deduplicate_shared_shards(tgt, [sib], sm, relink_existing=True)
+        except Exception as exc:
+            errs.append(exc)
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errs
+

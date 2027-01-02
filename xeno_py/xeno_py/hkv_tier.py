@@ -1134,3 +1134,214 @@ class HorizonTieredKVCache:
             empty = np.empty((0, self.d_h), dtype=np.float32)
             return np.empty((0,), dtype=np.int32), empty, empty, st
         return np.asarray(pos_l, dtype=np.int32), np.stack(k_l, axis=0), np.stack(v_l, axis=0), st
+
+
+# ============================================================================
+# 5. LoomKV Off-Critical-Path Async Store Pipeline & Rotating Load Buffers
+#    (arXiv:2611.32954v1 §VII, clean-room MIT)
+# ============================================================================
+
+
+@dataclass
+class StoreTicket:
+    """Handle returned immediately by ``AsyncL4StorePipeline.submit_block_async``."""
+
+    ticket_id: int
+    raw_bytes: int
+    done: bool = False
+    compressed_bytes: int = 0
+    block_id: int = -1
+    crc32c: int = 0
+    error: Optional[Exception] = None
+
+
+class AsyncL4StorePipeline:
+    """Decouples variable-length block compression & length readback from loads.
+
+    A dedicated background worker compresses queued blocks via
+    ``DirectIOL4Archive._encode_block``, commits exact-length records to disk,
+    and publishes ``(offset, compressed_len, crc32c)`` metadata under a lock so
+    urgent ``query_exact_topk`` calls never block on pending store compression.
+    Includes a rotating ``n_load_buffers`` slot ring for pipelined load reuse.
+    """
+
+    def __init__(
+        self,
+        archive: DirectIOL4Archive,
+        *,
+        max_queue: int = 64,
+        n_load_buffers: int = 4,
+    ) -> None:
+        import queue
+        import threading
+
+        if max_queue < 1 or n_load_buffers < 1:
+            raise ValueError("max_queue and n_load_buffers must be >= 1")
+        self.archive = archive
+        self._meta_lock = threading.Lock()
+        self._closed_cond = threading.Condition(self._meta_lock)
+        self._in_flight_submits = 0
+        self._q: "queue.Queue[Optional[Tuple[StoreTicket, np.ndarray, np.ndarray, np.ndarray]]]" = (
+            queue.Queue(maxsize=int(max_queue))
+        )
+        self._next_id = 1
+        self._submitted = 0
+        self._completed = 0
+        self._raw_bytes = 0
+        self._compressed_bytes = 0
+        self._closed = False
+        self._n_load_buffers = int(n_load_buffers)
+        self._load_ring: List[Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = [None] * self._n_load_buffers
+        self._load_cursor = 0
+        self._worker = threading.Thread(
+            target=self._store_loop, name="xeno-l4-async-store", daemon=True
+        )
+        self._worker.start()
+
+    def _store_loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                break
+            ticket, k_blk, v_blk, pos_blk = item
+            try:
+                blob, bmin, bmax, bscale, max_ks, crc = self.archive._encode_block(
+                    k_blk, v_blk, pos_blk
+                )
+                box_rec = (
+                    struct.pack("<4sffI", _BOX_MAGIC, bscale, max_ks, crc)
+                    + bmin.tobytes()
+                    + bmax.tobytes()
+                )
+                with self._meta_lock:
+                    blk_off = self.archive._blk_offset
+                    self.archive._blk_offset += len(blob)
+                    box_off = self.archive._box_offset
+                    self.archive._box_offset += len(box_rec)
+
+                _pwrite_all(self.archive._blk_fd, blob, blk_off)
+                if self.archive.use_dontneed:
+                    _fadvise_dontneed(self.archive._blk_fd, blk_off, len(blob))
+                _pwrite_all(self.archive._box_fd, box_rec, box_off)
+                if self.archive.use_dontneed:
+                    _fadvise_dontneed(self.archive._box_fd, box_off, len(box_rec))
+
+                with self._meta_lock:
+                    bid = self.archive._n_blocks
+                    self.archive._blk_meta.append((blk_off, len(blob), crc, int(k_blk.shape[0])))
+                    self.archive._box_bmin.append(bmin)
+                    self.archive._box_bmax.append(bmax)
+                    self.archive._box_bscale.append(bscale)
+                    self.archive._box_max_ks.append(max_ks)
+                    self.archive._n_blocks += 1
+                    self.archive.n_tok += int(k_blk.shape[0])
+                    self.archive._cache_result = None
+
+                    ticket.block_id = bid
+                    ticket.compressed_bytes = len(blob)
+                    ticket.crc32c = crc
+                    ticket.done = True
+                    self._completed += 1
+                    self._compressed_bytes += len(blob)
+            except Exception as exc:  # pragma: no cover - surfaced on ticket
+                with self._meta_lock:
+                    ticket.error = exc
+                    ticket.done = True
+            finally:
+                self._q.task_done()
+
+    def submit_block_async(
+        self,
+        k_blk: np.ndarray,
+        v_blk: np.ndarray,
+        pos_blk: Sequence[int] | np.ndarray,
+    ) -> StoreTicket:
+        """Enqueue a block for off-critical-path compression and exact-length write."""
+        with self._meta_lock:
+            if self._closed:
+                raise RuntimeError("AsyncL4StorePipeline is closed")
+        k_arr = np.ascontiguousarray(k_blk)
+        v_arr = np.ascontiguousarray(v_blk)
+        p_arr = np.ascontiguousarray(pos_blk, dtype=np.int32).ravel()
+        if k_arr.ndim != 2 or v_arr.shape != k_arr.shape or k_arr.shape[1] != self.archive.d_h:
+            raise ValueError("k_blk/v_blk must share shape (N, d_h)")
+        if p_arr.size != k_arr.shape[0]:
+            raise ValueError("pos_blk length must match block token count")
+        k_copy = k_arr.copy()
+        v_copy = v_arr.copy()
+        p_copy = p_arr.copy()
+        raw_sz = int(k_arr.nbytes + v_arr.nbytes + p_arr.nbytes)
+        with self._meta_lock:
+            if self._closed:
+                raise RuntimeError("AsyncL4StorePipeline is closed")
+            tid = self._next_id
+            self._next_id += 1
+            self._submitted += 1
+            self._raw_bytes += raw_sz
+            self._in_flight_submits += 1
+        ticket = StoreTicket(ticket_id=tid, raw_bytes=raw_sz)
+        try:
+            self._q.put((ticket, k_copy, v_copy, p_copy))
+        except Exception:
+            with self._meta_lock:
+                self._submitted -= 1
+                self._raw_bytes -= raw_sz
+                self._in_flight_submits -= 1
+                if self._in_flight_submits == 0:
+                    self._closed_cond.notify_all()
+            raise
+        with self._meta_lock:
+            self._in_flight_submits -= 1
+            if self._in_flight_submits == 0:
+                self._closed_cond.notify_all()
+        return ticket
+
+    def load_block_rotating(self, block_id: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Load one committed block into the next slot of the rotating buffer ring."""
+        with self._meta_lock:
+            if block_id < 0 or block_id >= self.archive._n_blocks:
+                raise IndexError(f"block_id {block_id} not committed yet")
+            boff, blen, crc, _cnt = self.archive._blk_meta[block_id]
+        raw = _pread_all(self.archive._blk_fd, blen, boff)
+        if self.archive.use_dontneed:
+            _fadvise_dontneed(self.archive._blk_fd, boff, blen)
+        block = self.archive._decode_block(raw, crc)
+        with self._meta_lock:
+            slot = self._load_cursor
+            self._load_cursor = (slot + 1) % self._n_load_buffers
+            self._load_ring[slot] = block
+            return block
+
+    def flush_async(self) -> None:
+        """Wait until all previously submitted async store blocks are committed."""
+        self._q.join()
+
+    def stats(self) -> Dict[str, Any]:
+        with self._meta_lock:
+            return {
+                "submitted": self._submitted,
+                "completed": self._completed,
+                "committed_blocks": self.archive._n_blocks,
+                "raw_bytes": self._raw_bytes,
+                "compressed_bytes": self._compressed_bytes,
+                "load_buffer_slots": self._n_load_buffers,
+            }
+
+    def close(self) -> None:
+        with self._meta_lock:
+            if self._closed:
+                return
+            self._closed = True
+            while self._in_flight_submits > 0:
+                self._closed_cond.wait()
+        self._q.put(None)
+        self._q.join()
+        self._worker.join(timeout=5.0)
+
+    def __enter__(self) -> "AsyncL4StorePipeline":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+

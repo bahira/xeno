@@ -40,9 +40,12 @@ fn decode_bf16_to_f32(code3: u32, sm_byte: u32) -> f32 {
 // exact unaligned 24-bit read at byte offset byte_idx
 fn load_24bits(byte_idx: u32) -> u32 {
     let word_idx: u32 = byte_idx >> 2u;
+    if (word_idx >= arrayLength(&codes3_u32)) {
+        return 0u;
+    }
     let shift: u32 = (byte_idx & 3u) * 8u;
     var val: u32 = codes3_u32[word_idx] >> shift;
-    if (shift > 8u) {
+    if (shift > 8u && (word_idx + 1u) < arrayLength(&codes3_u32)) {
         val |= codes3_u32[word_idx + 1u] << (32u - shift);
     }
     return val & 0xFFFFFFu;
@@ -63,6 +66,8 @@ fn gemv_top7_3bit(
     // each thread strides by 64 * 8 = 512 weights (coalesced access)
     var c: u32 = tid * 8u;
     let row_base: u32 = row * params.K;
+    let sm_len: u32 = arrayLength(&sm_u32);
+    let x_len: u32 = arrayLength(&x_vec);
 
     loop {
         if (c >= params.K) { break; }
@@ -70,18 +75,25 @@ fn gemv_top7_3bit(
         let byte_idx: u32 = (elem_idx >> 3u) * 3u;
         let p24: u32 = load_24bits(byte_idx);
 
-        let sm_w0: u32 = sm_u32[elem_idx >> 2u];
-        let sm_w1: u32 = sm_u32[(elem_idx >> 2u) + 1u];
+        let sm_i0: u32 = elem_idx >> 2u;
+        var sm_w0: u32 = 0u;
+        if (sm_i0 < sm_len) { sm_w0 = sm_u32[sm_i0]; }
+        var sm_w1: u32 = 0u;
+        if ((sm_i0 + 1u) < sm_len) { sm_w1 = sm_u32[sm_i0 + 1u]; }
 
         for (var k: u32 = 0u; k < 4u; k = k + 1u) {
-            let code3: u32 = (p24 >> (3u * k)) & 7u;
-            let sm_b: u32 = (sm_w0 >> (8u * k)) & 0xFFu;
-            acc = fma(decode_bf16_to_f32(code3, sm_b), x_vec[c + k], acc);
+            if (c + k < params.K && c + k < x_len) {
+                let code3: u32 = (p24 >> (3u * k)) & 7u;
+                let sm_b: u32 = (sm_w0 >> (8u * k)) & 0xFFu;
+                acc = fma(decode_bf16_to_f32(code3, sm_b), x_vec[c + k], acc);
+            }
         }
         for (var k: u32 = 0u; k < 4u; k = k + 1u) {
-            let code3: u32 = (p24 >> (3u * (k + 4u))) & 7u;
-            let sm_b: u32 = (sm_w1 >> (8u * k)) & 0xFFu;
-            acc = fma(decode_bf16_to_f32(code3, sm_b), x_vec[c + 4u + k], acc);
+            if (c + 4u + k < params.K && c + 4u + k < x_len) {
+                let code3: u32 = (p24 >> (3u * (k + 4u))) & 7u;
+                let sm_b: u32 = (sm_w1 >> (8u * k)) & 0xFFu;
+                acc = fma(decode_bf16_to_f32(code3, sm_b), x_vec[c + 4u + k], acc);
+            }
         }
 
         c = c + 512u; // 64 threads * 8 weights

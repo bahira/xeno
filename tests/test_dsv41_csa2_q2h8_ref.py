@@ -653,6 +653,10 @@ ptxas info    : Compiling entry function 'xeno_csa2_q2h8_merge_inv_fwht_kernel' 
 ptxas info    : Function properties for xeno_csa2_q2h8_merge_inv_fwht_kernel
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 40 registers, 408 bytes cmem[0]
+ptxas info    : Compiling entry function 'xeno_csa2_q2h8_inc_seq_kernel' for 'sm_121'
+ptxas info    : Function properties for xeno_csa2_q2h8_inc_seq_kernel
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, 360 bytes cmem[0]
 ptxas info    : Compiling entry function 'unrelated_other_kernel' for 'sm_121'
 ptxas info    : Function properties for unrelated_other_kernel
     64 bytes stack frame, 32 bytes spill stores, 32 bytes spill loads
@@ -672,7 +676,7 @@ def test_p4_eval_valid_go_and_nogo_classification() -> None:
     assert res["nogo"] == 0
     assert res["fail"] == 0
     assert res["ptxas"]["ok"] is True
-    assert res["ptxas"]["kernel_count"] == 4
+    assert res["ptxas"]["kernel_count"] == 5
     assert res["ptxas"]["ignored_kernel_count"] == 1
     assert abs(res["duel"]["computed_h8_vs_q2_lut256_x"] - (21.0 / 18.0)) < 1e-6
     assert abs(res["duel"]["e8_vs_q2_lut256_ratio_x"] - (36.0 / 21.0)) < 1e-6

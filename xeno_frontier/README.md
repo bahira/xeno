@@ -50,8 +50,20 @@ python3 -m xeno_frontier.benchmark \
 python3 -m xeno_frontier.receipts verify runs/smol135m-v03/final-adapter/xeno_run_receipt.json
 ```
 
+## LoRA Purification & Native `.lora.gguf` v3 (`lora_purify.py`)
+
+Added [`xeno_frontier/lora_purify.py`](lora_purify.py) with tests in [`tests/test_xeno_frontier_lora_purify.py`](../tests/test_xeno_frontier_lora_purify.py) (`22 passed` with `numpy` + `cryptography` in CI):
+
+- `qr_svd_purify_lora()` — QR-SVD rank truncation / soft-shrinkage with protected subspace shielding and optional low-rank Woodbury Fisher preconditioning.
+- `merge_orthogonal_loras()` — sequential Gram-Schmidt orthogonal multi-LoRA merge (`orthonormalize_columns()`).
+- `load_lora_gguf()` / `save_lora_gguf()` — native `.lora.gguf` v3 adapter I/O alongside `load_lora_npz()` / `save_lora_npz()`.
+- `purify_adapter_bundle()` — CLI flags `--damp-layers` and `--sign-key-env` (Ed25519 receipt signing).
+- `spec.py` & `train_lora.py` — `kv_invariant` target preset (`--kv-invariant`) and integrated purification flags (`--purify-rank`, `--purify-soft-shrink`).
+
 ## Documentation
 - [`docs/FRONTIER_V03_AUDIT.md`](../docs/FRONTIER_V03_AUDIT.md) — audit of PRs `#98`/`#103`/`#105`/`#107`/`#110`
 - [`docs/FRONTIER_V03_ARCHITECTURE.md`](../docs/FRONTIER_V03_ARCHITECTURE.md) — v0.3 architecture
 - [`docs/FRONTIER_V03_BENCHMARKS.md`](../docs/FRONTIER_V03_BENCHMARKS.md) — measured CPU benchmarks & GPU `unverified_no_gpu` report
 - [`notebooks/XENO_FRONTIER_V03_COLAB.ipynb`](../notebooks/XENO_FRONTIER_V03_COLAB.ipynb) — 12-step Colab T4 (`sm_75`) notebook
+- `docs/XENO_FRONTIER.md` — architecture, smoke-run numbers, hardware constraints, and milestones
+

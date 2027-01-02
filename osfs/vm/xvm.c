@@ -278,7 +278,14 @@ int xvm_build_mlp_program(XvmProgram *p, size_t n_tiles, int layers,
 int xvm_build_v6_program(XvmProgram *p, size_t n_tiles, int layers,
                          XvmV6Codec codec, XvmMathMode mode, float prune_eps,
                          int act_kind, int prove) {
-    uint8_t gop = (codec == XVM_CODEC_TCQ8) ? XVM_OP_GEMV_TCQ8 : XVM_OP_GEMV_XBT1;
+    uint8_t gop = XVM_OP_GEMV_XBT1;
+    switch (codec) {
+        case XVM_CODEC_XBT1:     gop = XVM_OP_GEMV_XBT1; break;
+        case XVM_CODEC_TCQ8:     gop = XVM_OP_GEMV_TCQ8; break;
+        case XVM_CODEC_Q4_SPEAR: gop = XVM_OP_GEMV_Q4_SPEAR; break;
+        case XVM_CODEC_Q2_H8:    gop = XVM_OP_GEMV_Q2_H8; break;
+        default:                 return -1;
+    }
     return xvm_build_mlp_program_ex(p, n_tiles, layers, gop,
                                     mode, prune_eps, act_kind, prove);
 }
@@ -393,7 +400,9 @@ int xvm_v6_exec(XvmState *st, XvmCertReceipt *receipt, const XvmProgram *prog,
             xl_xvm_rmsnorm(st->reg[in->dst], st->reg[in->src0], in->fparam);
             break;
         case XVM_OP_GEMV_XBT1:
-        case XVM_OP_GEMV_TCQ8: {
+        case XVM_OP_GEMV_TCQ8:
+        case XVM_OP_GEMV_Q4_SPEAR:
+        case XVM_OP_GEMV_Q2_H8: {
             if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
             memset(st->reg[in->dst], 0, sizeof(st->reg[in->dst]));
             float x_l2 = xl_xvm_vec_l2(st->reg[in->src0]);
@@ -421,11 +430,21 @@ int xvm_v6_exec(XvmState *st, XvmCertReceipt *receipt, const XvmProgram *prog,
                     grc = xvm_xbt1_gemv_tile(st->reg[in->dst] + row_off,
                                              bank->buf + d->offset, d->byte_len,
                                              st->reg[in->src0], XVM_ROWS, XVM_COLS, &c);
-                } else {
+                } else if (in->op == XVM_OP_GEMV_TCQ8) {
                     if (bank->codec != XVM_CODEC_TCQ8) { st->rc = -6; return -1; }
                     grc = xvm_tcq8_gemv_tile(st->reg[in->dst] + row_off,
                                              bank->buf + d->offset, d->byte_len,
                                              st->reg[in->src0], XVM_ROWS, XVM_COLS, &c);
+                } else if (in->op == XVM_OP_GEMV_Q4_SPEAR) {
+                    if (bank->codec != XVM_CODEC_Q4_SPEAR) { st->rc = -6; return -1; }
+                    grc = xvm_q4_spear_gemv_tile(st->reg[in->dst] + row_off,
+                                                 bank->buf + d->offset, d->byte_len,
+                                                 st->reg[in->src0], XVM_ROWS, XVM_COLS, &c);
+                } else {
+                    if (bank->codec != XVM_CODEC_Q2_H8) { st->rc = -6; return -1; }
+                    grc = xvm_q2_h8_gemv_tile(st->reg[in->dst] + row_off,
+                                              bank->buf + d->offset, d->byte_len,
+                                              st->reg[in->src0], XVM_ROWS, XVM_COLS, &c);
                 }
                 if (grc != 0) { st->rc = -2; return -1; }
                 st->checksum += c;

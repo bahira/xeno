@@ -60,7 +60,7 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: [build-sdist, build-wheels]
-    if: always() && needs.build-sdist.result == 'success' && github.event.inputs.publish_pypi == 'true'
+    if: needs.build-sdist.result == 'success' && needs.build-wheels.result == 'success' && github.event.inputs.publish_pypi == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write

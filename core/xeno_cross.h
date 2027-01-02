@@ -334,7 +334,7 @@ typedef struct { uint32_t low, range, code; const uint8_t *buf; size_t pos, len;
 static inline void xrc_enc_init(XenoRangeEnc *rc, uint8_t *out) { rc->low=0; rc->range=0xFFFFFFFFu; rc->buf=out; rc->pos=0; }
 static inline void xrc_enc_norm(XenoRangeEnc *rc) {
     while ((rc->low ^ (rc->low + rc->range)) < XENO_RC_TOP ||
-           (rc->range < XENO_RC_BOT && ((rc->range = (uint32_t)(-(int32_t)rc->low) & (XENO_RC_BOT - 1u)), 1))) {
+           (rc->range < XENO_RC_BOT && ((rc->range = (0u - rc->low) & (XENO_RC_BOT - 1u)), 1))) {
         rc->buf[rc->pos++] = (uint8_t)(rc->low >> 24); rc->range <<= 8; rc->low <<= 8;
     }
 }
@@ -353,7 +353,7 @@ static inline uint32_t xrc_dec_freq(XenoRangeDec *rc, uint32_t total) { rc->rang
 static inline void xrc_dec_upd(XenoRangeDec *rc, uint32_t cum, uint32_t freq) {
     rc->low += cum * rc->range; rc->range *= freq;
     while ((rc->low ^ (rc->low + rc->range)) < XENO_RC_TOP ||
-           (rc->range < XENO_RC_BOT && ((rc->range = (uint32_t)(-(int32_t)rc->low) & (XENO_RC_BOT - 1u)), 1))) {
+           (rc->range < XENO_RC_BOT && ((rc->range = (0u - rc->low) & (XENO_RC_BOT - 1u)), 1))) {
         uint8_t b=(rc->pos<rc->len)?rc->buf[rc->pos++]:0; rc->code=(rc->code<<8)|b; rc->range<<=8; rc->low<<=8;
     }
 }
@@ -657,17 +657,201 @@ XENO_API size_t xeno_compress_bf16_best(const uint16_t *w, size_t n_weights, uin
 }
 
 XENO_API void xeno_decompress_bf16_best(const uint8_t *in_buf, const size_t *offsets, size_t n_weights, uint16_t *w_out) {
-    size_t nblk = (n_weights + XENO_V7_BLK - 1) / XENO_V7_BLK;
-    int nt = ((n_weights * 2) > (16ULL * 1024 * 1024)) ? 1 : 0;
+    if (n_weights == 0 || !in_buf || !offsets || !w_out) return;
+    size_t nblk = (n_weights - 1u) / XENO_V7_BLK + 1u;
+    int nt = ((n_weights > (16ULL * 1024 * 1024) / 2u)) ? 1 : 0;
     #pragma omp parallel for schedule(dynamic, 4)
     for (size_t b = 0; b < nblk; b++) {
         uint16_t tmp[XENO_V7_BLK];
         const uint8_t *p = in_buf + offsets[b];
         if (p[0] == 0)      xeno_v7_dec_blk_fast(p + 8, tmp, nt);
         else if (p[0] == 1) xeno_v7e_dec_blk(p + 8, tmp, nt);
+        else if (p[0] == 2) memcpy(tmp, p + 8, XENO_V7_BLK * 2);
         else if (p[0] == 3) xeno_v7e4_dec_blk(p + 8, tmp);
-        else               memcpy(tmp, p + 8, XENO_V7_BLK * 2);
+        else                memset(tmp, 0, sizeof(tmp));
         xeno_blk_dst(w_out, b, n_weights, tmp);
     }
+}
+
+static inline int xeno_v7_apply_exc_checked(const uint8_t *in, size_t in_len, size_t min_exc_off,
+                                            uint32_t exc_off, uint32_t n_exc,
+                                            const uint8_t *sm, uint16_t *wo, int apply) {
+    if (n_exc == 0u) return 0;
+    if (n_exc > XENO_V7_BLK) return -1;
+    if (exc_off < min_exc_off || exc_off > in_len) return -1;
+    if ((uint64_t)n_exc * 3ull > (uint64_t)(in_len - exc_off)) return -1;
+    const uint8_t *ep = in + exc_off;
+    for (uint32_t k = 0; k < n_exc; k++, ep += 3) {
+        uint16_t id = (uint16_t)ep[0] | ((uint16_t)ep[1] << 8);
+        if (id >= XENO_V7_BLK) return -1;
+        if (apply) {
+            uint16_t ev = ep[2];
+            uint16_t s = sm[id];
+            wo[id] = (uint16_t)(((s & 0x80u) << 8) | (ev << 7) | (s & 0x7Fu));
+        }
+    }
+    return 0;
+}
+
+static inline int xeno_v7_dec_blk_checked(const uint8_t *in, size_t in_len, uint16_t *wo, int nt) {
+    if (!in || !wo) return -1;
+    const size_t min_blk = sizeof(XenoV7Hdr) + (XENO_V7_BLK / 2u) + XENO_V7_BLK;
+    if (in_len < min_blk) return -1;
+    XenoV7Hdr h;
+    memcpy(&h, in, sizeof(h));
+    if (xeno_v7_apply_exc_checked(in, in_len, min_blk, h.exc_off, h.n_exc, NULL, wo, 0) != 0) {
+        return -1;
+    }
+    xeno_v7_dec_blk_fast(in, wo, nt);
+    return 0;
+}
+
+static inline int xeno_v7e_dec_blk_checked(const uint8_t *in, size_t in_len, uint16_t *wo) {
+    if (!in || !wo || in_len < sizeof(XenoV7EHdr)) return -1;
+    XenoV7EHdr h;
+    memcpy(&h, in, sizeof(h));
+    uint32_t cum[17];
+    cum[0] = 0u;
+    for (int s = 0; s < 16; s++) {
+        uint32_t next = cum[s] + h.freqs[s];
+        if (next > XENO_V7E_TOT) return -1;
+        cum[s + 1] = next;
+    }
+    if (cum[16] != XENO_V7E_TOT) return -1;
+    if ((size_t)h.rc_bytes > in_len - sizeof(XenoV7EHdr)) return -1;
+    if ((size_t)XENO_V7_BLK > in_len - sizeof(XenoV7EHdr) - (size_t)h.rc_bytes) return -1;
+    const size_t min_exc_off = sizeof(XenoV7EHdr) + (size_t)h.rc_bytes + (size_t)XENO_V7_BLK;
+    if (h.n_exc > 0u) {
+        if ((size_t)h.exc_off < min_exc_off || (size_t)h.exc_off > in_len) return -1;
+        if ((uint64_t)h.n_exc * 3ull > (uint64_t)(in_len - (size_t)h.exc_off)) return -1;
+    }
+    uint8_t sym[XENO_V7E_TOT];
+    for (int s = 0; s < 16; s++) {
+        if (h.freqs[s]) memset(sym + cum[s], s, h.freqs[s]);
+    }
+    XenoRangeDec rc;
+    xrc_dec_init(&rc, in + sizeof(XenoV7EHdr), h.rc_bytes);
+    uint8_t nib[XENO_V7_BLK / 2];
+    for (uint32_t i = 0; i < XENO_V7_BLK; i++) {
+        if (rc.range < XENO_V7E_TOT) return -1;
+        uint32_t v = xrc_dec_freq(&rc, XENO_V7E_TOT);
+        int s = sym[v < XENO_V7E_TOT ? v : XENO_V7E_TOT - 1];
+        if (h.freqs[s] == 0u) return -1;
+        xrc_dec_upd(&rc, cum[s], h.freqs[s]);
+        if (i & 1u) nib[i >> 1] |= (uint8_t)(s << 4);
+        else nib[i >> 1] = (uint8_t)s;
+    }
+    const uint8_t *sm = in + sizeof(XenoV7EHdr) + (size_t)h.rc_bytes;
+    xeno_v7_dec_ptrs(h.lut16, nib, sm, wo);
+    return xeno_v7_apply_exc_checked(in, in_len, min_exc_off, h.exc_off, h.n_exc, sm, wo, 1);
+}
+
+static inline int xeno_v7e4_dec_blk_checked(const uint8_t *in, size_t in_len, uint16_t *wo) {
+    if (!in || !wo || in_len < sizeof(XenoV7E4Hdr)) return -1;
+    XenoV7E4Hdr h;
+    memcpy(&h, in, sizeof(h));
+    uint32_t cum[17];
+    cum[0] = 0u;
+    for (int s = 0; s < 16; s++) {
+        uint32_t next = cum[s] + h.freqs[s];
+        if (next > XENO_V7E_TOT) return -1;
+        cum[s + 1] = next;
+    }
+    if (cum[16] != XENO_V7E_TOT) return -1;
+    uint64_t rclen64 = 0ull;
+    for (int k = 0; k < XENO_V7E_NS; k++) rclen64 += (uint64_t)h.rc_bytes[k];
+    if (rclen64 > (uint64_t)(in_len - sizeof(XenoV7E4Hdr))) return -1;
+    size_t rclen = (size_t)rclen64;
+    if ((size_t)XENO_V7_BLK > in_len - sizeof(XenoV7E4Hdr) - rclen) return -1;
+    const size_t min_exc_off = sizeof(XenoV7E4Hdr) + rclen + (size_t)XENO_V7_BLK;
+    if (h.n_exc > 0u) {
+        if ((size_t)h.exc_off < min_exc_off || (size_t)h.exc_off > in_len) return -1;
+        if ((uint64_t)h.n_exc * 3ull > (uint64_t)(in_len - (size_t)h.exc_off)) return -1;
+    }
+    uint8_t sym[XENO_V7E_TOT];
+    for (int s = 0; s < 16; s++) {
+        if (h.freqs[s]) memset(sym + cum[s], s, h.freqs[s]);
+    }
+    const uint8_t *base = in + sizeof(XenoV7E4Hdr);
+    XenoRangeDec rc[XENO_V7E_NS];
+    const uint8_t *p = base;
+    for (int k = 0; k < XENO_V7E_NS; k++) {
+        xrc_dec_init(&rc[k], p, h.rc_bytes[k]);
+        p += h.rc_bytes[k];
+    }
+    uint8_t nib[XENO_V7_BLK / 2];
+    XenoRangeDec *restrict r0 = &rc[0], *restrict r1 = &rc[1], *restrict r2 = &rc[2], *restrict r3 = &rc[3];
+    const uint32_t T = XENO_V7E_TOT, Tm1 = XENO_V7E_TOT - 1u;
+    for (uint32_t i = 0; i < XENO_V7_BLK / 4u; i++) {
+        if (r0->range < T || r1->range < T || r2->range < T || r3->range < T) return -1;
+        uint32_t v0 = xrc_dec_freq(r0, T), v1 = xrc_dec_freq(r1, T);
+        uint32_t v2 = xrc_dec_freq(r2, T), v3 = xrc_dec_freq(r3, T);
+        int s0 = sym[v0 < T ? v0 : Tm1], s1 = sym[v1 < T ? v1 : Tm1];
+        int s2 = sym[v2 < T ? v2 : Tm1], s3 = sym[v3 < T ? v3 : Tm1];
+        if (!h.freqs[s0] || !h.freqs[s1] || !h.freqs[s2] || !h.freqs[s3]) return -1;
+        xrc_dec_upd(r0, cum[s0], h.freqs[s0]);
+        xrc_dec_upd(r1, cum[s1], h.freqs[s1]);
+        xrc_dec_upd(r2, cum[s2], h.freqs[s2]);
+        xrc_dec_upd(r3, cum[s3], h.freqs[s3]);
+        nib[2 * i]     = (uint8_t)(s0 | (s1 << 4));
+        nib[2 * i + 1] = (uint8_t)(s2 | (s3 << 4));
+    }
+    const uint8_t *sm = base + rclen;
+    xeno_v7_dec_ptrs(h.lut16, nib, sm, wo);
+    return xeno_v7_apply_exc_checked(in, in_len, min_exc_off, h.exc_off, h.n_exc, sm, wo, 1);
+}
+
+/* Untrusted-input safe best-of-three BF16 decoder.
+ * Validates NULL pointers, offsets_count, per-block bounds/total_bytes, mode in {0..3},
+ * range-coder frequency totals (== 4096), range non-zero invariants, and exception bounds/indices.
+ * Returns 0 on success, negative error code on invalid or truncated input. */
+XENO_API int xeno_decompress_bf16_best_checked(
+    const uint8_t *in_buf,
+    size_t comp_bytes,
+    const size_t *offsets,
+    size_t offsets_count,
+    size_t n_weights,
+    uint16_t *w_out
+) {
+    if (n_weights == 0u) return 0;
+    if (!in_buf || !offsets || !w_out) return -1;
+    size_t nblk = (n_weights - 1u) / XENO_V7_BLK + 1u;
+    if (offsets_count < nblk) return -2;
+    int nt = (n_weights > (16ULL * 1024 * 1024) / 2u) ? 1 : 0;
+    int bad = 0;
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (size_t b = 0; b < nblk; b++) {
+        if (__atomic_load_n(&bad, __ATOMIC_RELAXED)) continue;
+        size_t off = offsets[b];
+        if (off > comp_bytes || comp_bytes - off < 8u) {
+            __atomic_store_n(&bad, -3, __ATOMIC_RELAXED);
+            continue;
+        }
+        const uint8_t *p = in_buf + off;
+        uint32_t blk_total = 0u;
+        memcpy(&blk_total, p + 4, 4);
+        if (blk_total < 8u || (size_t)blk_total > comp_bytes - off) {
+            __atomic_store_n(&bad, -3, __ATOMIC_RELAXED);
+            continue;
+        }
+        size_t payload_len = (size_t)blk_total - 8u;
+        uint16_t tmp[XENO_V7_BLK];
+        int rc = -3;
+        if (p[0] == 0)      rc = xeno_v7_dec_blk_checked(p + 8, payload_len, tmp, nt);
+        else if (p[0] == 1) rc = xeno_v7e_dec_blk_checked(p + 8, payload_len, tmp);
+        else if (p[0] == 2) {
+            if (payload_len >= (size_t)XENO_V7_BLK * 2u) {
+                memcpy(tmp, p + 8, (size_t)XENO_V7_BLK * 2u);
+                rc = 0;
+            }
+        }
+        else if (p[0] == 3) rc = xeno_v7e4_dec_blk_checked(p + 8, payload_len, tmp);
+        if (rc != 0) {
+            __atomic_store_n(&bad, -3, __ATOMIC_RELAXED);
+            continue;
+        }
+        xeno_blk_dst(w_out, b, n_weights, tmp);
+    }
+    return __atomic_load_n(&bad, __ATOMIC_RELAXED);
 }
 #endif

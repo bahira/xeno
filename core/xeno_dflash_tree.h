@@ -1653,6 +1653,246 @@ static inline uint32_t xeno_df_survival_choose_depth(
     return best_k;
 }
 
+/* ============================================================================
+ * DICE: Draw-Informed Candidate Selection (arXiv:2611.27891v2, clean-room MIT)
+ *
+ * Pre-samples deterministic counter-based Gumbel draws keyed by
+ * (seed, stream_id, abs_pos, token_id) so drafter and verifier share the exact
+ * same perturbations across tree shapes without storing or transmitting them.
+ * ========================================================================== */
+
+static inline uint64_t xeno_df_dice_mix64(uint64_t x) {
+    uint64_t z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline uint64_t xeno_df_dice_hash64(
+    uint64_t seed,
+    uint64_t stream_id,
+    uint64_t abs_pos,
+    uint64_t token_id
+) {
+    uint64_t h = xeno_df_dice_mix64(seed ^ 0x9E3779B97F4A7C15ULL);
+    h = xeno_df_dice_mix64(h ^ (stream_id * 0x517CC1B727220A95ULL + 0x9E3779B97F4A7C15ULL));
+    h = xeno_df_dice_mix64(h ^ (abs_pos   * 0xD6E8FEB86659FD93ULL + 0xBF58476D1CE4E5B9ULL));
+    h = xeno_df_dice_mix64(h ^ (token_id  * 0x94D049BB133111EBULL + 0x517CC1B727220A95ULL));
+    return h;
+}
+
+/* Strict open-interval uniform in (0, 1): (2*m + 1) / 2^53. Bit-exact with XL dice_u01_f64. */
+static inline double xeno_df_dice_u01(
+    uint64_t seed,
+    uint64_t stream_id,
+    uint64_t abs_pos,
+    uint64_t token_id
+) {
+    uint64_t h = xeno_df_dice_hash64(seed, stream_id, abs_pos, token_id);
+    uint64_t m = h >> 12;
+    return (double)(m * 2ULL + 1ULL) * (1.0 / 9007199254740992.0);
+}
+
+/* Standard Gumbel(0, 1) draw on stream_id=1. Guaranteed finite for all uint64 keys. */
+static inline double xeno_df_dice_gumbel(
+    uint64_t seed,
+    uint64_t abs_pos,
+    uint64_t token_id
+) {
+    double u = xeno_df_dice_u01(seed, 1ULL, abs_pos, token_id);
+    return -log(-log(u));
+}
+
+/*
+ * Scores candidate tokens using draft logits combined with synchronized Gumbel draws:
+ *   score[i] = (alpha * draft_logits[i] + temp * g(seed, abs_pos, cand_tokens[i])) / sigma_eff
+ * Writes numerically stable softmax probabilities to probs_out[0..n_cand-1].
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+static inline int xeno_df_dice_score_candidates(
+    const float *draft_logits,
+    const uint32_t *cand_tokens,
+    uint32_t n_cand,
+    uint64_t seed,
+    uint64_t abs_pos,
+    float alpha,
+    float temp,
+    float sigma,
+    float *probs_out
+) {
+    if (!draft_logits || !cand_tokens || !probs_out || n_cand == 0u) {
+        return -1;
+    }
+    if (!isfinite(alpha) || !isfinite(temp) || !isfinite(sigma) ||
+        temp < 0.0f || sigma < 0.0f) {
+        return -1;
+    }
+
+    double stack_sc[128];
+    double *scores = stack_sc;
+    int heap_alloc = 0;
+    if (n_cand > 128u) {
+        size_t nc = (size_t)n_cand;
+        if (nc > SIZE_MAX / sizeof(double)) return -1;
+        scores = (double *)malloc(nc * sizeof(double));
+        if (!scores) return -1;
+        heap_alloc = 1;
+    }
+
+    double sig_eff = (double)sigma;
+    if (sig_eff < 1e-6) sig_eff = 1e-6;
+    double t_eff = (temp > 0.0f) ? (double)temp : 0.0;
+    double max_sc = -INFINITY;
+
+    for (uint32_t i = 0u; i < n_cand; ++i) {
+        double g = (t_eff > 0.0) ? xeno_df_dice_gumbel(seed, abs_pos, (uint64_t)cand_tokens[i]) : 0.0;
+        double dl = (double)draft_logits[i];
+        double sc;
+        if (isnan(dl)) {
+            sc = -INFINITY;
+        } else if (isinf(dl)) {
+            if ((double)alpha == 0.0) {
+                sc = (t_eff > 0.0) ? (t_eff * g / sig_eff) : 0.0;
+            } else {
+                sc = ((dl > 0.0) == (alpha > 0.0f)) ? INFINITY : -INFINITY;
+            }
+        } else {
+            sc = ((double)alpha * dl + ((t_eff > 0.0) ? (t_eff * g) : 0.0)) / sig_eff;
+        }
+        scores[i] = sc;
+        if (i == 0u || sc > max_sc) {
+            max_sc = sc;
+        }
+    }
+
+    double denom = 0.0;
+    if (isinf(max_sc) && max_sc > 0.0) {
+        for (uint32_t i = 0u; i < n_cand; ++i) {
+            double w = (isinf(scores[i]) && scores[i] > 0.0) ? 1.0 : 0.0;
+            scores[i] = w;
+            denom += w;
+        }
+    } else if (!isfinite(max_sc)) {
+        for (uint32_t i = 0u; i < n_cand; ++i) scores[i] = 0.0;
+    } else {
+        for (uint32_t i = 0u; i < n_cand; ++i) {
+            double w = exp(scores[i] - max_sc);
+            scores[i] = w;
+            denom += w;
+        }
+    }
+
+    double inv_denom = (isfinite(denom) && denom > 0.0) ? (1.0 / denom) : 0.0;
+    for (uint32_t i = 0u; i < n_cand; ++i) {
+        probs_out[i] = (float)(scores[i] * inv_denom);
+    }
+
+    if (heap_alloc) free(scores);
+    return 0;
+}
+
+/*
+ * Exact same-draw Gumbel-Max tree verifier (DICE Appendix E).
+ * At each node cur (logical output position base_pos + tree->depth[cur]), computes:
+ *   want = argmax_v (target_logits[cur, v] / temp + xeno_df_dice_gumbel(seed, pos, v))
+ * (or greedy argmax when temp == 0.0f; tie-break smallest token id v).
+ * Output sequence is 100% identical to autoregressive Gumbel-Max decoding under
+ * (seed, base_pos) regardless of draft tree topology.
+ * Returns emitted token count (>= 1), or 0 on invalid arguments.
+ */
+static inline uint32_t xeno_df_verify_dice_gumbel(
+    const XenoDFTree *tree,
+    const float *target_logits,
+    uint32_t vocab_size,
+    float temp,
+    uint64_t seed,
+    uint64_t base_pos,
+    uint32_t *out_tokens,
+    uint32_t *out_node_path
+) {
+    if (!tree || !target_logits || !out_tokens ||
+        vocab_size == 0u || tree->n_nodes == 0u || tree->n_nodes > XENO_DF_MAX_NODES ||
+        !isfinite(temp) || temp < 0.0f) {
+        return 0u;
+    }
+    {
+        size_t vs = (size_t)vocab_size;
+        size_t nn = (size_t)tree->n_nodes;
+        if (vs > SIZE_MAX / sizeof(float) || nn > SIZE_MAX / (vs * sizeof(float))) {
+            return 0u;
+        }
+    }
+    if (tree->parent[0] != -1 || (uint64_t)tree->depth[0] > UINT64_MAX - base_pos) {
+        return 0u;
+    }
+    for (uint32_t c = 1u; c < tree->n_nodes; ++c) {
+        if (tree->parent[c] < 0 || tree->parent[c] >= (int32_t)c ||
+            (uint64_t)tree->depth[c] > UINT64_MAX - base_pos) {
+            return 0u;
+        }
+    }
+
+    uint32_t cur = 0u;
+    uint32_t n_emitted = 0u;
+    if (out_node_path) {
+        out_node_path[0] = 0u;
+    }
+
+    for (;;) {
+        const float *row = target_logits + (size_t)cur * (size_t)vocab_size;
+        uint64_t pos = base_pos + (uint64_t)tree->depth[cur];
+        uint32_t want = 0u;
+        double best_sc = -INFINITY;
+        int has_best = 0;
+
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            double lv = (double)row[v];
+            double sc;
+            if (isnan(lv)) {
+                sc = -INFINITY;
+            } else if (isinf(lv)) {
+                sc = (lv > 0.0) ? INFINITY : -INFINITY;
+            } else if (temp > 0.0f) {
+                double scaled = lv / (double)temp;
+                if (!isfinite(scaled)) {
+                    sc = (scaled > 0.0) ? INFINITY : -INFINITY;
+                } else {
+                    sc = scaled + xeno_df_dice_gumbel(seed, pos, (uint64_t)v);
+                }
+            } else {
+                sc = lv;
+            }
+            if (!has_best || sc > best_sc) {
+                best_sc = sc;
+                want = v;
+                has_best = 1;
+            }
+        }
+
+        int32_t match = -1;
+        float best_q = -1.0f;
+        for (uint32_t c = cur + 1u; c < tree->n_nodes; ++c) {
+            if (tree->parent[c] == (int32_t)cur && tree->token_id[c] == want) {
+                if (match < 0 || tree->draft_prob[c] > best_q) {
+                    match = (int32_t)c;
+                    best_q = tree->draft_prob[c];
+                }
+            }
+        }
+
+        if (match >= 0) {
+            out_tokens[n_emitted++] = want;
+            cur = (uint32_t)match;
+            if (out_node_path) {
+                out_node_path[n_emitted] = cur;
+            }
+        } else {
+            out_tokens[n_emitted++] = want;
+            break;
+        }
+    }
+    return n_emitted;
+}
+
 #if defined(__cplusplus)
 }
 #endif

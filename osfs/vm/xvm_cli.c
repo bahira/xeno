@@ -135,7 +135,7 @@ static int cmd_run(int argc, char **argv) {
 
 static int cmd_pack_v6(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s pack-v6 <raw_bf16.bin> <out.xv6b> [--codec xbt1|tcq8]\n", argv[0]);
+        fprintf(stderr, "usage: %s pack-v6 <raw_bf16.bin> <out.xv6b> [--codec xbt1|tcq8|q4_spear|q2_h8]\n", argv[0]);
         return 2;
     }
     XvmV6Codec codec = XVM_CODEC_XBT1;
@@ -144,6 +144,8 @@ static int cmd_pack_v6(int argc, char **argv) {
             const char *c = argv[++i];
             if (!strcmp(c, "xbt1")) codec = XVM_CODEC_XBT1;
             else if (!strcmp(c, "tcq8")) codec = XVM_CODEC_TCQ8;
+            else if (!strcmp(c, "q4_spear")) codec = XVM_CODEC_Q4_SPEAR;
+            else if (!strcmp(c, "q2_h8")) codec = XVM_CODEC_Q2_H8;
             else { fprintf(stderr, "unknown codec: %s\n", c); return 2; }
         }
     }
@@ -151,7 +153,7 @@ static int cmd_pack_v6(int argc, char **argv) {
         fprintf(stderr, "xvm pack-v6 failed on %s -> %s\n", argv[2], argv[3]);
         return 1;
     }
-    printf("XVM_V6_PACK wrote=%s codec=%s\n", argv[3], codec == XVM_CODEC_TCQ8 ? "tcq8" : "xbt1");
+    printf("XVM_V6_PACK wrote=%s codec=%s\n", argv[3], xvm_v6_codec_name(codec));
     return 0;
 }
 
@@ -213,7 +215,7 @@ static int cmd_run_v6(int argc, char **argv) {
     }
     double ratio = bank.virtual_bf16_bytes > 0u
         ? (double)bank.buf_len / (double)bank.virtual_bf16_bytes : 0.0;
-    const char *cname = (bank.codec == XVM_CODEC_TCQ8) ? "tcq8" : "xbt1";
+    const char *cname = xvm_v6_codec_name(bank.codec);
     const char *mname = (mode == XVM_MODE_BERNSTEIN_CERT) ? "bernstein_cert"
                       : (mode == XVM_MODE_SPEAR_FAST ? "spear_fast" : "xl_exact");
     char rhex[17];

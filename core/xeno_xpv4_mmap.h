@@ -347,6 +347,30 @@ static inline int xeno_xpv4_mmap_validate_header(
     return 0;
 }
 
+static inline int xeno_xpv4_mmap_validate_block_meta(const XenoXPv4BlockMeta *m, uint32_t n, uint32_t max_len) {
+    if (!m || m->len == 0u || m->len > max_len) return 0;
+    if (m->start > n || m->len > (n - m->start)) return 0;
+    if (!isfinite(m->s_box) || !isfinite(m->s_mu) || !isfinite(m->radius) ||
+        !isfinite(m->mu_norm2) || !isfinite(m->bmax)) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int xeno_xpv4_mmap_validate_body(const XenoXPv4Index *view) {
+    if (!view || view->n == 0u || view->d == 0u || view->d > XENO_XPV4_MAX_D) return 0;
+    if (!view->page_slab || !view->chunk_slab || !view->keys || !view->k_norm2) return 0;
+    for (uint32_t p = 0; p < view->n_pages; p++) {
+        const XenoXPv4BlockMeta *pm = xeno_xpv4_block_meta(view->page_slab, view->block_stride, p);
+        if (!xeno_xpv4_mmap_validate_block_meta(pm, view->n, XENO_XPV4_SUPERPAGE)) return 0;
+    }
+    for (uint32_t c = 0; c < view->n_chunks; c++) {
+        const XenoXPv4BlockMeta *cm = xeno_xpv4_block_meta(view->chunk_slab, view->block_stride, c);
+        if (!xeno_xpv4_mmap_validate_block_meta(cm, view->n, XENO_XPV4_CHUNK)) return 0;
+    }
+    return 1;
+}
+
 static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
     if (!mm || !path) return -1;
     memset(mm, 0, sizeof(*mm));
@@ -424,7 +448,7 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
         return -7;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size < hdr.file_size) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size < hdr.file_size) {
         close(fd);
         xeno_xpv4_aligned_free(ram_pages);
         return -8;
@@ -469,6 +493,13 @@ static inline int xeno_xpv4_mmap_open(XenoXPv4Mmap *mm, const char *path) {
         mm->view.use_i8 = 1;
     }
 
+    /* Validate on-disk Tier-2 Super-Page and Tier-1 Chunk metadata bounds & finiteness
+     * so untrusted/mutated .xpv4 files cannot cause OOB access in xeno_xpv4_mmap_topk*. */
+    if (!xeno_xpv4_mmap_validate_body(&mm->view)) {
+        xeno_xpv4_mmap_close(mm);
+        return -11;
+    }
+
     return 0;
 }
 
@@ -495,7 +526,11 @@ static inline int xeno_xpv4_mmap_topk(
     XenoXPv4Hit *out_hits,
     XenoXPv4Stats *stats)
 {
-    if (!mm || !mm->mapped_base || !mm->ram_page_slab) return -1;
+    if (!mm || !mm->mapped_base || !mm->ram_page_slab || !query || !out_hits || k <= 0) return -1;
+    if (mm->view.n == 0u || mm->view.d == 0u || mm->view.d > XENO_XPV4_MAX_D ||
+        !mm->view.page_slab || !mm->view.chunk_slab || !mm->view.keys || !mm->view.k_norm2) {
+        return -1;
+    }
     return xeno_xpv4_topk(&mm->view, query, k, gamma, score_scale, out_hits, stats);
 }
 
@@ -508,7 +543,11 @@ static inline int xeno_xpv4_mmap_topk_i8(
     XenoXPv4Hit *out_hits,
     XenoXPv4Stats *stats)
 {
-    if (!mm || !mm->mapped_base || !mm->ram_page_slab) return -1;
+    if (!mm || !mm->mapped_base || !mm->ram_page_slab || !query || !out_hits || k <= 0) return -1;
+    if (mm->view.n == 0u || mm->view.d == 0u || mm->view.d > XENO_XPV4_MAX_D ||
+        !mm->view.page_slab || !mm->view.chunk_slab || !mm->view.keys || !mm->view.k_norm2) {
+        return -1;
+    }
     return xeno_xpv4_topk_i8(&mm->view, query, k, gamma, score_scale, out_hits, stats);
 }
 

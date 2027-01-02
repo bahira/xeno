@@ -426,33 +426,51 @@ static inline void xeno_kv_q3_pack_block_f32(const float in[64], XenoKvQ3Block *
         -1.7479274f, -1.0499572f, -0.5005497f, 0.0f,
          0.5005497f,  1.0499572f,  1.7479274f
     };
-    float sum2 = 0.0f;
-    for (uint32_t j = 0u; j < 64u; ++j) sum2 += in[j] * in[j];
-    const float sigma = sqrtf(sum2 * (1.0f / 64.0f));
-    const float inv_s = (sigma > 1e-12f) ? (1.0f / sigma) : 0.0f;
-
     memset(blk->ql, 0, sizeof(blk->ql));
     memset(blk->qh, 0, sizeof(blk->qh));
-    float sxq = 0.0f, sq2 = 0.0f;
+    double amax = 0.0;
     for (uint32_t j = 0u; j < 64u; ++j) {
-        const float z = in[j] * inv_s;
+        if (!isfinite(in[j])) continue;
+        const double a = fabs((double)in[j]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0) {
+        blk->d_f16 = 0u;
+        return;
+    }
+    const double inv_amax = 1.0 / amax;
+    double sum2 = 0.0;
+    for (uint32_t j = 0u; j < 64u; ++j) {
+        const double u = isfinite(in[j]) ? ((double)in[j] * inv_amax) : 0.0;
+        sum2 += u * u;
+    }
+    const double sigma_u = sqrt(sum2 * (1.0 / 64.0));
+    const double inv_su = (sigma_u > 1e-12) ? (1.0 / sigma_u) : 0.0;
+
+    double sxq_u = 0.0, sq2 = 0.0;
+    for (uint32_t j = 0u; j < 64u; ++j) {
+        const double u = isfinite(in[j]) ? ((double)in[j] * inv_amax) : 0.0;
+        const double z = u * inv_su;
         uint32_t q = 0u;
-        if (z >= BOUNDS[3]) {
+        if (z >= (double)BOUNDS[3]) {
             q = 4u;
-            if (z >= BOUNDS[5]) q = (z >= BOUNDS[6]) ? 7u : 6u;
-            else if (z >= BOUNDS[4]) q = 5u;
+            if (z >= (double)BOUNDS[5]) q = (z >= (double)BOUNDS[6]) ? 7u : 6u;
+            else if (z >= (double)BOUNDS[4]) q = 5u;
         } else {
-            if (z >= BOUNDS[1]) q = (z >= BOUNDS[2]) ? 3u : 2u;
-            else if (z >= BOUNDS[0]) q = 1u;
+            if (z >= (double)BOUNDS[1]) q = (z >= (double)BOUNDS[2]) ? 3u : 2u;
+            else if (z >= (double)BOUNDS[0]) q = 1u;
         }
-        const float lv = LEVELS[q];
-        sxq += in[j] * lv;
+        const double lv = (double)LEVELS[q];
+        sxq_u += u * lv;
         sq2 += lv * lv;
         blk->ql[j >> 2] |= (uint8_t)((q & 3u) << ((j & 3u) << 1));
         if (q & 4u) blk->qh[j >> 3] |= (uint8_t)(1u << (j & 7u));
     }
-    const float d = (sq2 > 1e-12f) ? (sxq / sq2) : 0.0f;
-    blk->d_f16 = xeno_h8_f32_to_f16(d);
+    double d = (sq2 > 1e-12) ? ((sxq_u / sq2) * amax) : 0.0;
+    if (!isfinite(d)) d = 0.0;
+    else if (d > 65504.0) d = 65504.0;
+    else if (d < -65504.0) d = -65504.0;
+    blk->d_f16 = xeno_h8_f32_to_f16((float)d);
 }
 
 static inline void xeno_kv_q3_unpack_block_f32(const XenoKvQ3Block *blk, float out[64]) {
@@ -533,6 +551,7 @@ static inline uint8_t xeno_kv_e4m3_scale_pack_u8(float s) {
     return ((s - v_lo) <= (v_hi - s)) ? (uint8_t)(hi - 1u) : (uint8_t)hi;
 }
 
+/* Note: NaN lanes encode to 0.0f (code 0); +/-Inf lanes saturate scale to 480.0f and magnitude to +/-6.0f. */
 static inline void xeno_kv_fp4_g16_pack_block_f32(const float in16[16], XenoKvFp4G16Block *out) {
     float amax = 0.0f;
     for (uint32_t j = 0u; j < 16u; ++j) {
@@ -586,6 +605,12 @@ static inline double xeno_kv_codec_bpe(int codec_id) {
     }
 }
 
+static inline int xeno_kv_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
 /* Round-trips [n_rows, head_dim] through:
  *   (optional) subtract mu -> (optional) block FWHT/Rademacher -> quant/dequant
  *   -> (optional) inverse block FWHT/Rademacher -> (optional) restore mu.
@@ -610,8 +635,12 @@ static inline int xeno_kv_gauge_quant_dequant_f32(
     if (rot_block != 0u && ((rot_block & (rot_block - 1u)) != 0u || (head_dim % rot_block) != 0u)) {
         return -1;
     }
-    const size_t total = (size_t)n_rows * (size_t)head_dim;
-    float *work = (float *)malloc(total * sizeof(float));
+    size_t total = 0u, total_bytes = 0u;
+    if (xeno_kv_mul_size((size_t)n_rows, (size_t)head_dim, &total) != 0 ||
+        xeno_kv_mul_size(total, sizeof(float), &total_bytes) != 0) {
+        return -2;
+    }
+    float *work = (float *)malloc(total_bytes);
     if (!work) return -2;
 
     if (mu) {
@@ -619,7 +648,7 @@ static inline int xeno_kv_gauge_quant_dequant_f32(
             xeno_kv_sub_mean_f32(in + (size_t)r * head_dim, mu, head_dim, work + (size_t)r * head_dim);
         }
     } else {
-        memcpy(work, in, total * sizeof(float));
+        memcpy(work, in, total_bytes);
     }
 
     if (rot_block != 0u) {
@@ -686,8 +715,16 @@ static inline int xeno_kv_gauge_quant_dequant_f32(
         xeno_h8_init_lut(&lut);
         const uint32_t n_grp = head_dim / XENO_H8_GROUP;
         const uint32_t n_blk = head_dim / 8u;
-        uint16_t *codes = (uint16_t *)malloc((size_t)n_rows * (size_t)n_blk * sizeof(uint16_t));
-        uint16_t *scales = (uint16_t *)malloc((size_t)n_rows * (size_t)n_grp * sizeof(uint16_t));
+        size_t c_elems = 0u, c_bytes = 0u, s_elems = 0u, s_bytes = 0u;
+        if (xeno_kv_mul_size((size_t)n_rows, (size_t)n_blk, &c_elems) != 0 ||
+            xeno_kv_mul_size(c_elems, sizeof(uint16_t), &c_bytes) != 0 ||
+            xeno_kv_mul_size((size_t)n_rows, (size_t)n_grp, &s_elems) != 0 ||
+            xeno_kv_mul_size(s_elems, sizeof(uint16_t), &s_bytes) != 0) {
+            free(work);
+            return -2;
+        }
+        uint16_t *codes = (uint16_t *)malloc(c_bytes);
+        uint16_t *scales = (uint16_t *)malloc(s_bytes);
         if (!codes || !scales) {
             free(codes);
             free(scales);
@@ -817,10 +854,16 @@ static inline int xeno_xgv1_serialize(
         size_t rb = XENO_XGV1_REC_HDR;
         if (flags & XENO_XGV1_FLAG_K) {
             if (!rec->mu_k) return -2;
+            for (size_t j = 0u; j < ne; ++j) {
+                if (!isfinite(rec->mu_k[j])) return -7;
+            }
             rb += fb;
         }
         if (flags & XENO_XGV1_FLAG_V) {
             if (!rec->mu_v) return -2;
+            for (size_t j = 0u; j < ne; ++j) {
+                if (!isfinite(rec->mu_v[j])) return -7;
+            }
             rb += fb;
         }
         if (pay_len > (size_t)UINT32_MAX - rb) return -2;

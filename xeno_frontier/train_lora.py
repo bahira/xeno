@@ -37,7 +37,7 @@ from .dataset import (
 from .eval_suite import compare_before_after, run_full_evaluation
 from .hardware import collect_software_versions, detect_hardware, select_precision
 from .receipts import build_v03_experiment_receipt
-from .spec import XenoFrontierSpec, from_mapping
+from .spec import XenoFrontierSpec, from_mapping, is_kv_invariant_module
 
 
 def _git_head_short() -> str | None:
@@ -222,6 +222,9 @@ def run_training(
     skip_eval: bool = False,
     skip_v7_archive: bool = False,
     run_xeno_benchmarks: bool = False,
+    kv_invariant: bool = False,
+    purify_rank: int = 0,
+    purify_soft_shrink: float = 0.0,
     max_new_tokens: int = 48,
     perf_max_new_tokens: int = 16,
     model_and_tokenizer: tuple[Any, Any] | None = None,
@@ -248,6 +251,17 @@ def run_training(
     eff_seed = int(spec.training.seed if seed is None else seed)
     eff_precision = precision if precision is not None else spec.training.precision
     eff_export_merged = spec.training.export_merged if export_merged is None else bool(export_merged)
+    eff_kv_invariant = bool(spec.adapter.kv_invariant or kv_invariant)
+    if eff_kv_invariant and spec.adapter.method == "lora":
+        forbidden = [m for m in spec.adapter.target_modules if not is_kv_invariant_module(m)]
+        if forbidden:
+            raise ValueError(
+                f"kv_invariant LoRA forbids Q/K/V/indexer modules: {forbidden}"
+            )
+    if purify_rank < 0:
+        raise ValueError("purify_rank must be >= 0")
+    if not (0.0 <= purify_soft_shrink < 1.0):
+        raise ValueError("purify_soft_shrink must be in [0, 1)")
 
     resume_path_raw = resume_from_checkpoint or spec.training.resume_from_checkpoint
     resume_path: str | None = None
@@ -323,6 +337,7 @@ def run_training(
             "alpha": spec.adapter.alpha,
             "dropout": spec.adapter.dropout,
             "target_modules": list(spec.adapter.target_modules),
+            "kv_invariant": eff_kv_invariant,
         },
         "hybrid": {
             "inference_backend": spec.hybrid.inference_backend,
@@ -504,6 +519,35 @@ def run_training(
     ):
         v7_archive = _archive_lora_v7(model, final_dir / "adapter_v7.xeno")
 
+    purified_adapter = None
+    if purify_rank > 0 and spec.adapter.method == "lora":
+        from .lora_purify import purify_adapter_bundle, save_lora_npz
+
+        raw_pairs: dict[str, dict[str, Any]] = {}
+        for pname, param in sorted(model.named_parameters()):
+            if ".lora_A." in pname:
+                mod_key = pname.split(".lora_A.", 1)[0]
+                raw_pairs.setdefault(mod_key, {})["A"] = param.detach().to(device="cpu", dtype=torch.float32).numpy()
+            elif ".lora_B." in pname:
+                mod_key = pname.split(".lora_B.", 1)[0]
+                raw_pairs.setdefault(mod_key, {})["B"] = param.detach().to(device="cpu", dtype=torch.float32).numpy()
+        bundle = {k: (v["A"], v["B"]) for k, v in raw_pairs.items() if "A" in v and "B" in v}
+        if bundle:
+            pur_bundle, pur_report = purify_adapter_bundle(
+                bundle,
+                target_rank=purify_rank,
+                soft_shrink_frac=purify_soft_shrink,
+                kv_invariant_only=eff_kv_invariant,
+            )
+            pur_path = final_dir / "adapter_purified.npz"
+            save_lora_npz(pur_path, pur_bundle)
+            purified_adapter = {
+                "path": str(pur_path),
+                "target_rank": int(purify_rank),
+                "soft_shrink_frac": float(purify_soft_shrink),
+                "modules_purified": pur_report["modules_purified"],
+            }
+
     eval_after_full = None
     comparison = None
     if not skip_eval and eval_records:
@@ -595,6 +639,7 @@ def run_training(
         "comparison": comparison,
         "log_history": eval_history,
         "v7_archive": v7_archive,
+        "purified_adapter": purified_adapter,
         "merged_export_dir": str(merged_dir) if merged_dir else None,
         "export_hashes": export_hashes,
         "benchmark_results": benchmark_results,
@@ -639,6 +684,7 @@ def run_training(
             "params": param_counts,
             "comparison": comparison,
             "v7_archive": v7_archive,
+            "purified_adapter": purified_adapter,
             "standalone_export": standalone_export,
             "log_history": eval_history,
         },
@@ -660,6 +706,7 @@ def run_training(
         "eval_after": _compact_eval_summary(eval_after_full),
         "params": param_counts,
         "v7_archive": v7_archive,
+        "purified_adapter": purified_adapter,
         "export_hashes": export_hashes,
         "standalone_export": standalone_export,
         "receipt_path": str(receipt_path),
@@ -690,6 +737,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--signing-key-env", default=None)
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--skip-v7-archive", action="store_true")
+    parser.add_argument(
+        "--kv-invariant",
+        action="store_true",
+        help="Enforce KV-cache-invariant LoRA targets (forbid Q/K/V/indexer projections)",
+    )
+    parser.add_argument(
+        "--purify-rank",
+        type=int,
+        default=0,
+        help="If > 0, QR-SVD purify saved LoRA adapter to this rank (adapter_purified.npz)",
+    )
+    parser.add_argument(
+        "--purify-soft-shrink",
+        type=float,
+        default=0.0,
+        help="Tail soft-shrinkage fraction in [0, 1) when --purify-rank > 0",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=48)
     parser.add_argument("--perf-max-new-tokens", type=int, default=16)
     args = parser.parse_args(argv)
@@ -697,6 +761,11 @@ def main(argv: list[str] | None = None) -> int:
     import yaml
 
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if args.kv_invariant:
+        cfg = dict(cfg or {})
+        adapter_cfg = dict(cfg.get("adapter") or {})
+        adapter_cfg["kv_invariant"] = True
+        cfg["adapter"] = adapter_cfg
     spec = from_mapping(cfg)
     summary = run_training(
         spec,
@@ -717,6 +786,9 @@ def main(argv: list[str] | None = None) -> int:
         skip_eval=args.skip_eval,
         skip_v7_archive=args.skip_v7_archive,
         run_xeno_benchmarks=args.run_xeno_benchmarks,
+        kv_invariant=args.kv_invariant,
+        purify_rank=args.purify_rank,
+        purify_soft_shrink=args.purify_soft_shrink,
         max_new_tokens=args.max_new_tokens,
         perf_max_new_tokens=args.perf_max_new_tokens,
     )

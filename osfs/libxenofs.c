@@ -228,23 +228,127 @@ typedef struct entry {
     uint8_t   *xnt_st_hdr;
     uint64_t   xnt_st_hdr_len;
     uint64_t   xnt_body_off;
+    // M005: async-signal-safe per-entry lock + cached env knobs (zero getenv/calloc in SIGSEGV)
+    int        sig_lock;
+    int        hotset;
+    double     hot_gamma;
+    int        ra_units;
+    int        use_nt;
 } entry_t;
 
 typedef struct region {
     uintptr_t start, end;
     uint64_t voff;
     entry_t *e;
+    int slot;
     struct region *next;
 } region_t;
 
+#define MAX_REGION_SLOTS 4096
+typedef struct {
+    uint64_t  seq;    // seqlock: odd = writer updating, even = stable
+    int       active; // 1 = live mapping, 0 = empty
+    uintptr_t start;
+    uintptr_t end;
+    uint64_t  voff;
+    entry_t  *e;
+} reg_slot_t;
+
 static entry_t *g_tab[MAX_ENTRIES];
 static region_t *g_regions = NULL;
+static reg_slot_t g_reg_slots[MAX_REGION_SLOTS];
+static uint32_t g_reg_hwm = 0;
+static uint64_t g_sig_active = 0;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct sigaction g_old_segv, g_old_bus;
 static pthread_once_t g_segv_once = PTHREAD_ONCE_INIT;
 // garde-faute de décodage : les décodeurs du core sont optimisés vitesse, sans vérif de bornes.
 // Un conteneur corrompu ne doit pas tuer l'app : faute pendant unit_decode -> siglongjmp -> EIO.
 static __thread sigjmp_buf *tl_guard __attribute__((tls_model("initial-exec")));
+
+static inline void xeno_cpu_pause(void) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("yield" ::: "memory");
+#else
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+static inline void entry_sig_lock(entry_t *e) {
+    while (__atomic_exchange_n(&e->sig_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        xeno_cpu_pause();
+    }
+}
+static inline void entry_sig_unlock(entry_t *e) {
+    __atomic_store_n(&e->sig_lock, 0, __ATOMIC_RELEASE);
+}
+static inline void sig_wait_quiescent(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&g_sig_active, __ATOMIC_SEQ_CST) != 0) {
+        xeno_cpu_pause();
+    }
+}
+static void reg_slot_add(region_t *r) {
+    r->slot = -1;
+    for (int i = 0; i < MAX_REGION_SLOTS; i++) {
+        if (__atomic_load_n(&g_reg_slots[i].active, __ATOMIC_RELAXED) == 0) {
+            uint64_t s = __atomic_load_n(&g_reg_slots[i].seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_reg_slots[i].seq, s + 1u, __ATOMIC_RELEASE);
+            g_reg_slots[i].start = r->start;
+            g_reg_slots[i].end   = r->end;
+            g_reg_slots[i].voff  = r->voff;
+            g_reg_slots[i].e     = r->e;
+            __atomic_store_n(&g_reg_slots[i].active, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_reg_slots[i].seq, s + 2u, __ATOMIC_RELEASE);
+            uint32_t hwm = __atomic_load_n(&g_reg_hwm, __ATOMIC_RELAXED);
+            if ((uint32_t)(i + 1) > hwm) {
+                __atomic_store_n(&g_reg_hwm, (uint32_t)(i + 1), __ATOMIC_RELEASE);
+            }
+            r->slot = i;
+            return;
+        }
+    }
+}
+static void reg_slot_update(region_t *r) {
+    int i = r->slot;
+    if (i < 0 || i >= MAX_REGION_SLOTS) return;
+    uint64_t s = __atomic_load_n(&g_reg_slots[i].seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_reg_slots[i].seq, s + 1u, __ATOMIC_RELEASE);
+    g_reg_slots[i].start = r->start;
+    g_reg_slots[i].end   = r->end;
+    g_reg_slots[i].voff  = r->voff;
+    g_reg_slots[i].e     = r->e;
+    __atomic_store_n(&g_reg_slots[i].active, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_reg_slots[i].seq, s + 2u, __ATOMIC_RELEASE);
+}
+static void reg_slot_remove(region_t *r) {
+    int i = r->slot;
+    if (i < 0 || i >= MAX_REGION_SLOTS) return;
+    uint64_t s = __atomic_load_n(&g_reg_slots[i].seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_reg_slots[i].seq, s + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_reg_slots[i].active, 0, __ATOMIC_RELAXED);
+    g_reg_slots[i].start = 0;
+    g_reg_slots[i].end   = 0;
+    g_reg_slots[i].voff  = 0;
+    g_reg_slots[i].e     = NULL;
+    __atomic_store_n(&g_reg_slots[i].seq, s + 2u, __ATOMIC_RELEASE);
+    r->slot = -1;
+}
+static int reg_slot_read(int i, reg_slot_t *out) {
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&g_reg_slots[i].seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) { xeno_cpu_pause(); continue; }
+        out->active = __atomic_load_n(&g_reg_slots[i].active, __ATOMIC_RELAXED);
+        out->start  = g_reg_slots[i].start;
+        out->end    = g_reg_slots[i].end;
+        out->voff   = g_reg_slots[i].voff;
+        out->e      = g_reg_slots[i].e;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint64_t s2 = __atomic_load_n(&g_reg_slots[i].seq, __ATOMIC_RELAXED);
+        if (s1 == s2) return out->active;
+    }
+}
 
 static int (*real_open)(const char *, int, ...) = NULL;
 static int (*real_open64)(const char *, int, ...) = NULL;
@@ -384,7 +488,7 @@ static int nt_map_ensure(entry_t *e) {
     return 1;
 }
 static int nt_write(entry_t *e, const uint8_t *buf, size_t n, uint64_t off) {
-    if (!nt_on()) return pw(e->own_fd, buf, n, off) == (ssize_t)n ? 0 : -1;
+    if (!e->use_nt) return pw(e->own_fd, buf, n, off) == (ssize_t)n ? 0 : -1;
     if (!nt_map_ensure(e)) return -1;
     uint8_t *dst = (uint8_t *)e->ntmap + off;
 #if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
@@ -873,15 +977,17 @@ static uint64_t unit_of(entry_t *e, uint64_t off) {
 static void guard_unit_pages(entry_t *e, uint64_t u) {
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
     uint64_t ps = s & ~(uint64_t)(PAGE-1), pe = (e2 + PAGE-1) & ~(uint64_t)(PAGE-1);
-    for (region_t *q = g_regions; q; q = q->next) {
-        if (q->e != e) continue;
-        uint64_t q0 = q->voff, q1 = q->voff + (q->end - q->start);
+    uint32_t hwm = __atomic_load_n(&g_reg_hwm, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < hwm; i++) {
+        reg_slot_t snap;
+        if (!reg_slot_read((int)i, &snap) || snap.e != e) continue;
+        uint64_t q0 = snap.voff, q1 = snap.voff + (snap.end - snap.start);
         uint64_t lo = ps > q0 ? ps : q0, hi = pe < q1 ? pe : q1;
-        if (lo < hi) unguard(q->start + (lo - q0), (size_t)(hi - lo));
+        if (lo < hi) unguard(snap.start + (lo - q0), (size_t)(hi - lo));
     }
 }
 static void unit_evict(entry_t *e, uint64_t u) {
-    if (e->no_punch || !unit_pwritten(e, u)) return;
+    if (__atomic_load_n(&e->no_punch, __ATOMIC_ACQUIRE) || !unit_pwritten(e, u)) return;
     guard_unit_pages(e, u);                  // d'abord rendre l'unité invisible...
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
     punch(e->own_fd, s, e2 - s);             // ...puis libérer ses octets (exactement)
@@ -891,12 +997,6 @@ static void unit_evict(entry_t *e, uint64_t u) {
 }
 static int hotset_on(void);
 static int unit_make_resident(entry_t *e, uint64_t u) {
-    if (hotset_on() && !e->fcnt) {
-        e->fcnt = calloc(e->n_units, sizeof(uint32_t));
-        if (hotset_on() >= 2) e->luse = calloc(e->n_units, sizeof(uint64_t));
-        if (!e->fcnt || (hotset_on() >= 2 && !e->luse)) { free(e->fcnt); free(e->luse); e->fcnt = NULL; e->luse = NULL; }
-        // shortcut: fcnt/luse are never freed - entries live for the process lifetime
-    }
     if (e->luse) e->luse[u] = ++e->epoch;    // récence rafraîchie même si l'unité est résidente
     if (unit_pwritten(e, u)) return 0;
     if (e->fcnt) e->fcnt[u]++;
@@ -904,7 +1004,7 @@ static int unit_make_resident(entry_t *e, uint64_t u) {
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
     if (nt_write(e, e->cc_buf, (size_t)(e2 - s), s) != 0) return -1;
     unit_mark_pwrote(e, u);
-    if (e->lazy && e->ring && !e->no_punch) {
+    if (e->lazy && e->ring && !__atomic_load_n(&e->no_punch, __ATOMIC_ACQUIRE)) {
         if (e->rcnt == e->rcap) { unit_evict(e, e->ring[e->rhead]); e->rhead = (e->rhead + 1) % e->rcap; e->rcnt--; }
         e->ring[(e->rhead + e->rcnt) % e->rcap] = (uint32_t)u; e->rcnt++;
     }
@@ -928,9 +1028,19 @@ static double hot_gamma(void) {
     }
     return g;
 }
+static double hot_pow(double base, uint64_t exp) {
+    double res = 1.0;
+    double b = base;
+    while (exp > 0u) {
+        if (exp & 1u) res *= b;
+        exp >>= 1u;
+        if (exp > 0u) b *= b;
+    }
+    return res;
+}
 static double hot_score(entry_t *e, uint64_t v) {
-    double age = (e->epoch >= e->luse[v]) ? (double)(e->epoch - e->luse[v]) : 0.0;
-    return (double)e->fcnt[v] * pow(hot_gamma(), age);
+    uint64_t age = (e->epoch >= e->luse[v]) ? (e->epoch - e->luse[v]) : 0u;
+    return (double)e->fcnt[v] * hot_pow(e->hot_gamma, age);
 }
 static double hot_score_spear_sar(entry_t *e, uint64_t v) {
     if (v == 0) return 1.0e9; /* pin header / tile 0 */
@@ -939,11 +1049,11 @@ static double hot_score_spear_sar(entry_t *e, uint64_t v) {
     return (double)e->fcnt[v] * (1.0 + 4.5 * rec) + rec;
 }
 static void evict_excess(entry_t *e, uint64_t p0, uint64_t p1) {
-    if (!e->lazy || !e->ring || e->no_punch) return;
+    if (!e->lazy || !e->ring || __atomic_load_n(&e->no_punch, __ATOMIC_ACQUIRE)) return;
     while (e->rcnt > e->win) {
         uint64_t u = e->ring[e->rhead];
         if (u >= p0 && u <= p1) break;       // les épinglées sont les plus récentes : stop
-        int hs = hotset_on();
+        int hs = e->hotset;
         if (hs == 3 && e->fcnt && e->luse) {
             // victime = plus petit score SPEAR-SAR (sans pow(), unité 0 épinglée)
             uint32_t bi = 0;
@@ -1004,7 +1114,7 @@ static int ra_units(void) {
     return ra;
 }
 static uint64_t ra_extend(entry_t *e, uint64_t u0, uint64_t u1) {
-    const int ra = ra_units();
+    const int ra = e->ra_units;
     if (ra > 0 && e->has_last && u0 == e->last_unit + 1) {
         uint64_t hi = u1 + (uint64_t)ra;
         if (hi >= e->n_units) hi = e->n_units - 1;
@@ -1044,9 +1154,11 @@ static ssize_t lazy_pread(entry_t *e, int fd, void *buf, size_t n, uint64_t off)
         size_t len = n - done;
         if (at + len > e2) len = (size_t)(e2 - at);
         pthread_mutex_lock(&g_lock);
+        entry_sig_lock(e);
         ssize_t r = -1;
         if (entry_ensure(e, at, len) == 0) r = real_pread64(fd, (uint8_t *)buf + done, len, (off_t)at);
         else errno = EIO;
+        entry_sig_unlock(e);
         pthread_mutex_unlock(&g_lock);
         if (r < 0) return done ? (ssize_t)done : -1;
         done += (size_t)r;
@@ -1056,43 +1168,87 @@ static ssize_t lazy_pread(entry_t *e, int fd, void *buf, size_t n, uint64_t off)
 }
 
 // ---------------------------------------------------------------- SIGSEGV lazy
+static void set_sig_default(int sig) {
+    struct sigaction dfl;
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    dfl.sa_flags = 0;
+    sigaction(sig, &dfl, NULL);
+}
 static void chain_old(int sig, siginfo_t *si, void *uctx) {
     struct sigaction *o = (sig == SIGBUS) ? &g_old_bus : &g_old_segv;
     if ((o->sa_flags & SA_SIGINFO) && o->sa_sigaction) { o->sa_sigaction(sig, si, uctx); return; }
     if (!(o->sa_flags & SA_SIGINFO) && o->sa_handler != SIG_DFL && o->sa_handler != SIG_IGN && o->sa_handler) { o->sa_handler(sig); return; }
-    signal(sig, SIG_DFL); // retour -> l'instruction refaute -> action par défaut (core)
+    set_sig_default(sig); // retour -> l'instruction refaute -> action par défaut (core)
 }
 static void lazy_segv(int sig, siginfo_t *si, void *uctx) {
     if (tl_guard) { sigjmp_buf *j = tl_guard; tl_guard = NULL; siglongjmp(*j, 1); } // faute DANS un décodeur
+    int saved_errno = errno;
     uintptr_t addr = (uintptr_t)si->si_addr;
-    if (sig != SIGSEGV) { chain_old(sig, si, uctx); return; }
-    pthread_mutex_lock(&g_lock);
-    region_t *r = NULL;
-    for (r = g_regions; r; r = r->next) if (addr >= r->start && addr < r->end) break;
-    if (!r) { pthread_mutex_unlock(&g_lock); chain_old(sig, si, uctx); return; }
-    entry_t *e = r->e;
-    uint64_t rlen = r->end - r->start;
-    uint64_t v = r->voff + (addr - r->start);
-    // unité fautive, étendue aux pages entières qui la recouvrent (frontières non alignées : shift=1)
-    uint64_t s, e2; unit_bounds(e, unit_of(e, v < e->orig ? v : e->orig - 1), &s, &e2);
-    uint64_t ps = s & ~(uint64_t)(PAGE-1), pe = (e2 + PAGE-1) & ~(uint64_t)(PAGE-1);
-    if (ps < r->voff) ps = r->voff;
-    if (pe > r->voff + rlen) pe = r->voff + ((rlen + PAGE-1) & ~(uint64_t)(PAGE-1));
-    uint64_t ua = unit_of(e, ps), ub = unit_of(e, (pe < e->orig ? pe : e->orig) - 1);
-    const uint64_t ra_hi = ra_extend(e, ua, ub);   // readahead : décoder en plus, sans mprotect
-    int ok = 1;
-    for (uint64_t u = ua; u <= ra_hi; u++) if (unit_make_resident(e, u) != 0) { ok = 0; break; }
-    if (ok) {
-        evict_excess(e, ua, ra_hi);           // ne peut re-garder aucune page de [ps, pe)
-        syscall(__NR_mprotect, r->start + (ps - r->voff), (size_t)(pe - ps), PROT_READ);
-        pthread_mutex_unlock(&g_lock);
+    if (sig != SIGSEGV) { chain_old(sig, si, uctx); errno = saved_errno; return; }
+
+    // Async-signal-safe lookup: lock-free seqlock scan over g_reg_slots (ZERO g_lock/malloc/getenv/fprintf).
+    __atomic_add_fetch(&g_sig_active, 1u, __ATOMIC_SEQ_CST);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int matched_slot = -1;
+        reg_slot_t snap;
+        uint32_t hwm = __atomic_load_n(&g_reg_hwm, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0; i < hwm; i++) {
+            reg_slot_t cand;
+            if (reg_slot_read((int)i, &cand) && addr >= cand.start && addr < cand.end) {
+                matched_slot = (int)i;
+                snap = cand;
+                break;
+            }
+        }
+        if (matched_slot < 0) {
+            __atomic_sub_fetch(&g_sig_active, 1u, __ATOMIC_SEQ_CST);
+            chain_old(sig, si, uctx);
+            errno = saved_errno;
+            return;
+        }
+        entry_t *e = snap.e;
+        entry_sig_lock(e);
+        // Re-validate slot under e->sig_lock in case munmap split/removed it concurrently.
+        reg_slot_t recheck;
+        if (!reg_slot_read(matched_slot, &recheck) || recheck.e != e ||
+            addr < recheck.start || addr >= recheck.end) {
+            entry_sig_unlock(e);
+            continue;
+        }
+        snap = recheck;
+        uint64_t rlen = snap.end - snap.start;
+        uint64_t v = snap.voff + (addr - snap.start);
+        // unité fautive, étendue aux pages entières qui la recouvrent (frontières non alignées : shift=1)
+        uint64_t s, e2; unit_bounds(e, unit_of(e, v < e->orig ? v : e->orig - 1), &s, &e2);
+        uint64_t ps = s & ~(uint64_t)(PAGE-1), pe = (e2 + PAGE-1) & ~(uint64_t)(PAGE-1);
+        if (ps < snap.voff) ps = snap.voff;
+        if (pe > snap.voff + rlen) pe = snap.voff + ((rlen + PAGE-1) & ~(uint64_t)(PAGE-1));
+        uint64_t ua = unit_of(e, ps), ub = unit_of(e, (pe < e->orig ? pe : e->orig) - 1);
+        const uint64_t ra_hi = ra_extend(e, ua, ub);   // readahead : décoder en plus, sans mprotect
+        int ok = 1;
+        for (uint64_t u = ua; u <= ra_hi; u++) if (unit_make_resident(e, u) != 0) { ok = 0; break; }
+        if (ok) {
+            evict_excess(e, ua, ra_hi);                // ne peut re-garder aucune page de [ps, pe)
+            syscall(__NR_mprotect, snap.start + (ps - snap.voff), (size_t)(pe - ps), PROT_READ);
+            entry_sig_unlock(e);
+            __atomic_sub_fetch(&g_sig_active, 1u, __ATOMIC_SEQ_CST);
+            errno = saved_errno;
+            return;
+        }
+        // décodage impossible (conteneur corrompu) : SIGBUS, comme un mmap sur un disque en erreur
+        entry_sig_unlock(e);
+        __atomic_sub_fetch(&g_sig_active, 1u, __ATOMIC_SEQ_CST);
+        static const char m[] = "libxenofs: unite corrompue sous mmap -> SIGBUS\n";
+        (void)!write(2, m, sizeof m - 1);
+        set_sig_default(SIGBUS);
+        raise(SIGBUS);
+        errno = saved_errno;
         return;
     }
-    // décodage impossible (conteneur corrompu) : SIGBUS, comme un mmap sur un disque en erreur
-    pthread_mutex_unlock(&g_lock);
-    static const char m[] = "libxenofs: unite corrompue sous mmap -> SIGBUS\n";
-    (void)!write(2, m, sizeof m - 1);
-    signal(SIGBUS, SIG_DFL); raise(SIGBUS);
+    __atomic_sub_fetch(&g_sig_active, 1u, __ATOMIC_SEQ_CST);
+    chain_old(sig, si, uctx);
+    errno = saved_errno;
 }
 
 // ------------------------------------------------------------------ table fd
@@ -1110,11 +1266,24 @@ static void entry_release_resources(entry_t *e) {
     free(e->xnt_segs); free(e->xnt_st_hdr);
     // purge des régions restantes (sécurité)
     region_t **pp = &g_regions;
-    while (*pp) { if ((*pp)->e == e) { region_t *d = *pp; *pp = d->next; free(d); } else pp = &(*pp)->next; }
+    while (*pp) {
+        if ((*pp)->e == e) {
+            region_t *d = *pp;
+            *pp = d->next;
+            reg_slot_remove(d);
+            free(d);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
     free(e);
 }
 static void entry_free_if_dead(entry_t *e) {
-    if (e->fdrefs == 0 && e->maprefs == 0) entry_release_resources(e);
+    if (e->fdrefs == 0 && e->maprefs == 0) {
+        // Wait for any in-flight lazy_segv scan to complete before releasing e.
+        sig_wait_quiescent();
+        entry_release_resources(e);
+    }
 }
 static void tab_set(int fd, entry_t *e) {
     if (fd < 0 || fd >= MAX_ENTRIES) return;
@@ -1139,11 +1308,12 @@ static void atfork_prepare(void) {
         entry_t *e = g_tab[fd];
         if (!e || !e->lazy || ptr_seen(seen, nseen, e)) continue;
         seen[nseen++] = e;
-        if (e->maprefs > 0) e->no_punch = 1; // mappings partagés : éviction interdite après fork
+        if (e->maprefs > 0) __atomic_store_n(&e->no_punch, 1, __ATOMIC_RELEASE); // mappings partagés : éviction interdite après fork
     }
     for (region_t *r = g_regions; r; r = r->next) {
-        if (r->e && r->e->lazy) r->e->no_punch = 1;
+        if (r->e && r->e->lazy) __atomic_store_n(&r->e->no_punch, 1, __ATOMIC_RELEASE);
     }
+    sig_wait_quiescent();
 }
 static const char *backing_dir(void) {
     static int init = 0;
@@ -1169,6 +1339,13 @@ static void atfork_parent(void) {
     pthread_mutex_unlock(&g_lock);
 }
 static void atfork_child(void) {
+    __atomic_store_n(&g_sig_active, 0u, __ATOMIC_RELEASE);
+    for (int fd = 0; fd < MAX_ENTRIES; fd++) {
+        if (g_tab[fd]) __atomic_store_n(&g_tab[fd]->sig_lock, 0, __ATOMIC_RELEASE);
+    }
+    for (region_t *r = g_regions; r; r = r->next) {
+        if (r->e) __atomic_store_n(&r->e->sig_lock, 0, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&g_lock);
     entry_t *seen[MAX_ENTRIES]; int nseen = 0;
     for (int fd = 0; fd < MAX_ENTRIES; fd++) {
@@ -1514,6 +1691,10 @@ static int open_xeno(const char *path, int oflags) {
     install_fault_handler(); // garde-faute actif avant tout décodage
 
     if (e->lazy) {
+        e->hotset = hotset_on();
+        e->hot_gamma = hot_gamma();
+        e->ra_units = ra_units();
+        e->use_nt = nt_on();
         e->cc_buf = malloc(e->unit_bytes + 64);
         e->pwritten = calloc((size_t)(e->n_units/8) + 1, 1);
         if (e->kind == 2) e->wk = malloc(WK_SIZE(e->unit_bytes));
@@ -1523,6 +1704,13 @@ static int open_xeno(const char *path, int oflags) {
         if (w > (1u << 24)) w = 1u << 24;
         e->win = (uint32_t)w; e->rcap = 2 * e->win + 8;
         e->ring = malloc((size_t)e->rcap * sizeof *e->ring);
+        if (e->hotset) {
+            e->fcnt = calloc(e->n_units, sizeof(uint32_t));
+            if (e->hotset >= 2) e->luse = calloc(e->n_units, sizeof(uint64_t));
+            if (!e->fcnt || (e->hotset >= 2 && !e->luse)) {
+                free(e->fcnt); free(e->luse); e->fcnt = NULL; e->luse = NULL;
+            }
+        }
         if (!e->cc_buf || !e->pwritten || !e->ring || (e->kind == 2 && !e->wk)) goto fail;
         if (e->kind == 1 && e->shift == 1) pw(e->own_fd, xbuf + 24 + e->n_units*8, 1, 0); // octet de tête
     } else {
@@ -2009,7 +2197,21 @@ static void install_fault_handler(void) {
 }
 static void register_region(void *p, size_t len, uint64_t voff, entry_t *e) {
     region_t *r = malloc(sizeof *r);
-    r->start = (uintptr_t)p; r->end = r->start + len; r->voff = voff; r->e = e;
+    if (!r) {
+        entry_sig_lock(e);
+        (void)materialize_all(e);
+        entry_sig_unlock(e);
+        return;
+    }
+    r->start = (uintptr_t)p; r->end = r->start + len; r->voff = voff; r->e = e; r->slot = -1;
+    reg_slot_add(r);
+    if (r->slot < 0) {
+        free(r);
+        entry_sig_lock(e);
+        (void)materialize_all(e);
+        entry_sig_unlock(e);
+        return;
+    }
     r->next = g_regions; g_regions = r;
     e->maprefs++;
     install_fault_handler();
@@ -2022,7 +2224,10 @@ static void *mmap_common(void *a, size_t len, int prot, int flags, int fd, off_t
         pthread_mutex_lock(&g_lock);
         entry_t *e = tab_find(fd);
         if (e && e->lazy && (prot & PROT_WRITE)) { // mapping inscriptible : tout décoder d'abord
-            if (materialize_all(e) != 0) { pthread_mutex_unlock(&g_lock); real_munmap(p, len); errno = EIO; return MAP_FAILED; }
+            entry_sig_lock(e);
+            int mrc = materialize_all(e);
+            entry_sig_unlock(e);
+            if (mrc != 0) { pthread_mutex_unlock(&g_lock); real_munmap(p, len); errno = EIO; return MAP_FAILED; }
             // le fichier repasse en service plein (plus d'éviction)
         }
         if (e && e->lazy && (uint64_t)off < e->orig) {
@@ -2055,32 +2260,69 @@ void *mmap64(void *a, size_t len, int prot, int flags, int fd, off64_t off) {
 }
 int munmap(void *a, size_t len) {
     init_hooks();
+    int touched = 0;
     pthread_mutex_lock(&g_lock);
     uintptr_t s = (uintptr_t)a, t = s + len;
     region_t **pp = &g_regions;
     while (*pp) {
         region_t *r = *pp;
         if (r->end <= s || r->start >= t) { pp = &r->next; continue; }
+        touched = 1;
+        entry_t *e = r->e;
         if (r->start < s && r->end > t) { // split milieu
             region_t *r2 = malloc(sizeof *r2);
             if (r2) {
-                r2->start = t; r2->end = r->end; r2->voff = r->voff + (t - r->start); r2->e = r->e;
-                r2->next = r->next; r->end = s; r->next = r2;
-                r->e->maprefs++; // deuxième région : incrémente maprefs (sinon UAF/SIGSEGV)
+                r2->start = t; r2->end = r->end; r2->voff = r->voff + (t - r->start); r2->e = e; r2->slot = -1;
+                entry_sig_lock(e);
+                r->end = s;
+                reg_slot_update(r);
+                reg_slot_add(r2);
+                entry_sig_unlock(e);
+                if (r2->slot < 0) {
+                    uintptr_t orig_end = r2->end;
+                    free(r2);
+                    entry_sig_lock(e);
+                    (void)materialize_all(e);
+                    entry_sig_unlock(e);
+                    syscall(__NR_mprotect, t, (size_t)(orig_end - t), PROT_READ);
+                    pp = &r->next; continue;
+                }
+                r2->next = r->next; r->next = r2;
+                e->maprefs++; // deuxième région : incrémente maprefs (sinon UAF/SIGSEGV)
                 pp = &r2->next; continue;
             }
             // En cas d'OOM, on conserve au moins la partie basse ; pas d'UAF.
-            r->end = s; pp = &r->next; continue;
+            entry_sig_lock(e);
+            r->end = s;
+            reg_slot_update(r);
+            entry_sig_unlock(e);
+            pp = &r->next; continue;
         }
-        if (r->start < s) { r->end = s; pp = &r->next; continue; }
-        if (r->end > t) { uint64_t cut = t - r->start; r->voff += cut; r->start = t; pp = &r->next; continue; }
+        if (r->start < s) {
+            entry_sig_lock(e);
+            r->end = s;
+            reg_slot_update(r);
+            entry_sig_unlock(e);
+            pp = &r->next; continue;
+        }
+        if (r->end > t) {
+            entry_sig_lock(e);
+            uint64_t cut = t - r->start; r->voff += cut; r->start = t;
+            reg_slot_update(r);
+            entry_sig_unlock(e);
+            pp = &r->next; continue;
+        }
         // removal complète
+        entry_sig_lock(e);
         *pp = r->next;
-        r->e->maprefs--;
-        entry_free_if_dead(r->e);
+        reg_slot_remove(r);
+        entry_sig_unlock(e);
+        e->maprefs--;
+        entry_free_if_dead(e);
         free(r);
     }
     pthread_mutex_unlock(&g_lock);
+    if (touched) sig_wait_quiescent();
     return real_munmap(a, len);
 }
 

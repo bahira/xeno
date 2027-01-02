@@ -480,6 +480,206 @@ static int test_bnb_certified_compressed_attention(void) {
     return ok ? 0 : 1;
 }
 
+static int test_fragpack_bf16_and_attention(void) {
+    const uint32_t T = 13u, D = 37u; /* Non-multiples of 8 exercise tail lane strips. */
+    const size_t N = (size_t)T * (size_t)D;
+    uint16_t *k_raw = (uint16_t *)malloc(N * sizeof(uint16_t));
+    uint16_t *v_raw = (uint16_t *)malloc(N * sizeof(uint16_t));
+    uint16_t *k_rt  = (uint16_t *)malloc(N * sizeof(uint16_t));
+    uint16_t *v_rt  = (uint16_t *)malloc(N * sizeof(uint16_t));
+    uint8_t *kc = (uint8_t *)malloc((N + 1u) >> 1);
+    uint8_t *ks = (uint8_t *)malloc(N);
+    uint32_t *kp = (uint32_t *)malloc(N * sizeof(uint32_t));
+    uint8_t *ke = (uint8_t *)malloc(N);
+    uint8_t *vc = (uint8_t *)malloc((N + 1u) >> 1);
+    uint8_t *vs = (uint8_t *)malloc(N);
+    uint32_t *vp = (uint32_t *)malloc(N * sizeof(uint32_t));
+    uint8_t *ve = (uint8_t *)malloc(N);
+    float *q = (float *)malloc((size_t)D * sizeof(float));
+    float *out_fp = (float *)malloc((size_t)D * sizeof(float));
+    float *out_ref = (float *)malloc((size_t)D * sizeof(float));
+    double *scores = (double *)malloc((size_t)T * sizeof(double));
+    if (!k_raw || !v_raw || !k_rt || !v_rt || !kc || !ks || !kp || !ke ||
+        !vc || !vs || !vp || !ve || !q || !out_fp || !out_ref || !scores) {
+        free(k_raw); free(v_raw); free(k_rt); free(v_rt);
+        free(kc); free(ks); free(kp); free(ke);
+        free(vc); free(vs); free(vp); free(ve);
+        free(q); free(out_fp); free(out_ref); free(scores);
+        return 1;
+    }
+
+    uint64_t rng = 0xF4A62027ULL;
+    for (size_t i = 0u; i < N; ++i) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        uint8_t e = (uint8_t)(122u + (uint8_t)((rng >> 56) % 10u));
+        uint16_t s = (uint16_t)((rng >> 48) & 1u);
+        uint16_t m = (uint16_t)((rng >> 40) & 0x7Fu);
+        k_raw[i] = (uint16_t)((s << 15) | ((uint16_t)e << 7) | m);
+        v_raw[i] = (uint16_t)((((rng >> 32) & 1u) << 15) | ((uint16_t)(121u + ((rng >> 24) % 12u)) << 7) | ((rng >> 16) & 0x7Fu));
+    }
+    /* Inject hostile edge-case BF16 bit patterns: -0.0, +Inf, -Inf, NaN payload, subnormal. */
+    k_raw[0] = 0x8000u;
+    k_raw[1] = 0x7F80u;
+    k_raw[2] = 0xFF80u;
+    k_raw[3] = 0x7FC5u;
+    k_raw[4] = 0x0001u;
+
+    XenoSplitZipBf16Codebook k_cb, v_cb;
+    xeno_splitzip_bf16_calibrate(k_raw, N, &k_cb);
+    xeno_splitzip_bf16_calibrate(v_raw, N, &v_cb);
+
+    size_t k_esc = 0u, v_esc = 0u;
+    int rc = 0;
+    rc |= xeno_fragpack_bf16_encode(k_raw, T, D, &k_cb, kc, ks, kp, ke, N, &k_esc);
+    rc |= xeno_fragpack_bf16_encode(v_raw, T, D, &v_cb, vc, vs, vp, ve, N, &v_esc);
+    rc |= xeno_fragpack_bf16_decode(kc, ks, kp, ke, k_esc, &k_cb, T, D, k_rt);
+    rc |= xeno_fragpack_bf16_decode(vc, vs, vp, ve, v_esc, &v_cb, T, D, v_rt);
+    if (rc != 0 || memcmp(k_raw, k_rt, N * sizeof(uint16_t)) != 0 ||
+        memcmp(v_raw, v_rt, N * sizeof(uint16_t)) != 0) {
+        fprintf(stderr, "FAIL: FragPack bit-exact roundtrip mismatch\n");
+        free(k_raw); free(v_raw); free(k_rt); free(v_rt);
+        free(kc); free(ks); free(kp); free(ke);
+        free(vc); free(vs); free(vp); free(ve);
+        free(q); free(out_fp); free(out_ref); free(scores);
+        return 1;
+    }
+
+    /* Replace hostile NaN/Inf slots with finite BF16 for attention parity check. */
+    k_raw[0] = 0x3F80u; k_raw[1] = 0xBF00u; k_raw[2] = 0x3E80u; k_raw[3] = 0x4000u; k_raw[4] = 0x3D00u;
+    xeno_splitzip_bf16_calibrate(k_raw, N, &k_cb);
+    rc |= xeno_fragpack_bf16_encode(k_raw, T, D, &k_cb, kc, ks, kp, ke, N, &k_esc);
+    for (uint32_t d = 0u; d < D; ++d) {
+        rng = rng * 6364136223846793005ULL + 1ULL;
+        q[d] = ((float)((int32_t)(rng >> 48) - 32768)) / 32768.0f;
+    }
+    float scale = 1.0f / sqrtf((float)D);
+    rc |= xeno_fragpack_attend_f32(
+        q, kc, ks, kp, ke, k_esc, &k_cb,
+        vc, vs, vp, ve, v_esc, &v_cb,
+        T, D, scale, out_fp
+    );
+
+    double m_max = -1e300;
+    for (uint32_t t = 0u; t < T; ++t) {
+        double dot = 0.0;
+        for (uint32_t d = 0u; d < D; ++d) {
+            dot += (double)q[d] * (double)xeno_zipkv_bf16_to_f32(k_raw[(size_t)t * D + d]);
+        }
+        scores[t] = dot * (double)scale;
+        if (scores[t] > m_max) m_max = scores[t];
+    }
+    double denom = 0.0;
+    for (uint32_t t = 0u; t < T; ++t) { scores[t] = exp(scores[t] - m_max); denom += scores[t]; }
+    double max_err = 0.0;
+    for (uint32_t d = 0u; d < D; ++d) {
+        double acc = 0.0;
+        for (uint32_t t = 0u; t < T; ++t) {
+            acc += (scores[t] / denom) * (double)xeno_zipkv_bf16_to_f32(v_raw[(size_t)t * D + d]);
+        }
+        out_ref[d] = (float)acc;
+        double e = fabs((double)out_fp[d] - acc);
+        if (e > max_err) max_err = e;
+    }
+    printf("[FragPack] T=%u D=%u k_esc=%zu v_esc=%zu bit_exact=PASS attn_max_err=%.3e\n",
+           T, D, k_esc, v_esc, max_err);
+    int ok = (rc == 0 && max_err < 1e-5);
+    free(k_raw); free(v_raw); free(k_rt); free(v_rt);
+    free(kc); free(ks); free(kp); free(ke);
+    free(vc); free(vs); free(vp); free(ve);
+    free(q); free(out_fp); free(out_ref); free(scores);
+    return ok ? 0 : 1;
+}
+
+static int test_fragpack_negative_edges(void) {
+    XenoSplitZipBf16Codebook cb;
+    uint16_t raw[8] = {0x3F80u, 0x3F80u, 0x4000u, 0x4000u, 0x3F80u, 0x3F80u, 0x3F80u, 0x3F80u};
+    xeno_splitzip_bf16_calibrate(raw, 8u, &cb);
+    uint8_t codes[4] = {0}, sm[8] = {0};
+    uint16_t out_u16[8] = {0};
+    uint32_t bad_unsorted[2] = {3u, 1u};
+    uint32_t bad_dup[2] = {2u, 2u};
+    uint32_t bad_oob[1] = {8u};
+    uint8_t esc_exp[2] = {0x7Fu, 0x7Fu};
+    size_t esc_cnt = 0u;
+    float q[8] = {1.0f, 0, 0, 0, 0, 0, 0, 0};
+    float out_f[8] = {0};
+
+    /* Overflow / UINT32_MAX index truncation rejection. */
+    if (xeno_fragpack_bf16_encode(raw, 0x10000u, 0x10000u, &cb, codes, sm, NULL, NULL, 0u, &esc_cnt) != -1) {
+        fprintf(stderr, "FAIL: encode accepted UINT32_MAX+1 tile\n");
+        return 1;
+    }
+    if (xeno_fragpack_bf16_encode(raw, UINT32_MAX, 2u, &cb, codes, sm, NULL, NULL, 0u, &esc_cnt) != -1) {
+        fprintf(stderr, "FAIL: encode accepted size_t overflow tile\n");
+        return 1;
+    }
+    if (xeno_fragpack_bf16_encode(raw, 1u, 8u, &cb, codes, sm, NULL, NULL, 1u, &esc_cnt) != -1) {
+        fprintf(stderr, "FAIL: encode accepted esc_cap>0 with NULL esc buffers\n");
+        return 1;
+    }
+    if (xeno_fragpack_bf16_decode(codes, sm, NULL, NULL, 0u, &cb, 0x10000u, 0x10000u, out_u16) != -1) {
+        fprintf(stderr, "FAIL: decode accepted UINT32_MAX+1 tile\n");
+        return 1;
+    }
+    /* Unsorted, duplicate, OOB, and count > n escape entries. */
+    if (xeno_fragpack_bf16_decode(codes, sm, bad_unsorted, esc_exp, 2u, &cb, 1u, 8u, out_u16) != -1 ||
+        xeno_fragpack_bf16_decode(codes, sm, bad_dup, esc_exp, 2u, &cb, 1u, 8u, out_u16) != -1 ||
+        xeno_fragpack_bf16_decode(codes, sm, bad_oob, esc_exp, 1u, &cb, 1u, 8u, out_u16) != -1 ||
+        xeno_fragpack_bf16_decode(codes, sm, bad_oob, esc_exp, 9u, &cb, 1u, 8u, out_u16) != -1) {
+        fprintf(stderr, "FAIL: decode accepted malformed esc_pos\n");
+        return 1;
+    }
+    if (xeno_fragpack_attend_f32(q, codes, sm, bad_unsorted, esc_exp, 2u, &cb,
+                                 codes, sm, NULL, NULL, 0u, &cb, 1u, 8u, 0.0f, out_f) != -1 ||
+        xeno_fragpack_attend_f32(q, codes, sm, NULL, NULL, 0u, &cb,
+                                 codes, sm, bad_oob, esc_exp, 1u, &cb, 1u, 8u, 0.0f, out_f) != -1) {
+        fprintf(stderr, "FAIL: attend accepted malformed esc_pos\n");
+        return 1;
+    }
+    /* Invalid scale values. */
+    if (xeno_fragpack_attend_f32(q, codes, sm, NULL, NULL, 0u, &cb,
+                                 codes, sm, NULL, NULL, 0u, &cb, 1u, 8u, (float)NAN, out_f) != -1 ||
+        xeno_fragpack_attend_f32(q, codes, sm, NULL, NULL, 0u, &cb,
+                                 codes, sm, NULL, NULL, 0u, &cb, 1u, 8u, -1.0f, out_f) != -1 ||
+        xeno_fragpack_attend_f32(q, codes, sm, NULL, NULL, 0u, &cb,
+                                 codes, sm, NULL, NULL, 0u, &cb, 1u, 8u, (float)INFINITY, out_f) != -1) {
+        fprintf(stderr, "FAIL: attend accepted invalid scale\n");
+        return 1;
+    }
+    /* +Inf K key yields exact one-hot V output (zero NaNs), and NaN q returns -1. */
+    uint16_t k2[16], v2[16];
+    for (uint32_t i = 0u; i < 16u; ++i) { k2[i] = 0x3F80u; v2[i] = 0x3F80u; }
+    k2[0] = 0x7F80u; /* +inf on token 0, dim 0 */
+    v2[0] = 0x4040u; /* 3.0f on token 0, dim 0 */
+    XenoSplitZipBf16Codebook kcb2, vcb2;
+    xeno_splitzip_bf16_calibrate(k2, 16u, &kcb2);
+    xeno_splitzip_bf16_calibrate(v2, 16u, &vcb2);
+    uint8_t kc2[8], ks2[16], vc2[8], vs2[16], ke2[16], ve2[16];
+    uint32_t kp2[16], vp2[16];
+    size_t kesc2 = 0u, vesc2 = 0u;
+    if (xeno_fragpack_bf16_encode(k2, 2u, 8u, &kcb2, kc2, ks2, kp2, ke2, 16u, &kesc2) != 0 ||
+        xeno_fragpack_bf16_encode(v2, 2u, 8u, &vcb2, vc2, vs2, vp2, ve2, 16u, &vesc2) != 0) {
+        fprintf(stderr, "FAIL: encode +inf test tile\n");
+        return 1;
+    }
+    if (xeno_fragpack_attend_f32(q, kc2, ks2, kp2, ke2, kesc2, &kcb2,
+                                 vc2, vs2, vp2, ve2, vesc2, &vcb2,
+                                 2u, 8u, 0.0f, out_f) != 0 ||
+        !(fabs((double)out_f[0] - 3.0) < 1e-6)) {
+        fprintf(stderr, "FAIL: +inf softmax did not preserve +inf (got %g)\n", (double)out_f[0]);
+        return 1;
+    }
+    q[0] = (float)NAN;
+    if (xeno_fragpack_attend_f32(q, kc2, ks2, kp2, ke2, kesc2, &kcb2,
+                                 vc2, vs2, vp2, ve2, vesc2, &vcb2,
+                                 2u, 8u, 0.0f, out_f) != -1) {
+        fprintf(stderr, "FAIL: attend accepted NaN score\n");
+        return 1;
+    }
+    printf("[FragPack] negative_edges=PASS\n");
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_splitzip_bf16();
@@ -489,6 +689,8 @@ int main(void) {
     rc |= test_zipslab_elastic_borrowing();
     rc |= test_fused_nibble12_attention();
     rc |= test_bnb_certified_compressed_attention();
+    rc |= test_fragpack_bf16_and_attention();
+    rc |= test_fragpack_negative_edges();
     printf(rc == 0 ? "ALL XENO ZIPKV SYNERGY TESTS PASS\n" : "FAILURE\n");
     return rc == 0 ? 0 : 1;
 }

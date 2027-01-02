@@ -20,6 +20,7 @@
 #ifndef XENO_DELTANET_H
 #define XENO_DELTANET_H
 
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -669,6 +670,485 @@ static inline int xeno_deltanet_state_edit_f32(
         }
     }
 
+    return 0;
+}
+
+/* ============================================================================
+ * 7. Bole Closed-Form Parallel GatedDeltaNet Tree Verify & Factorized Commit
+ *    (arXiv:2608.01651v1, clean-room MIT)
+ *
+ * Verifies an arbitrary topologically ordered speculative draft tree (T <= 64,
+ * parent[0] == -1, 0 <= parent[i] < i) WITHOUT mutating conv_state or
+ * rec_state and WITHOUT allocating per-node full state snapshots.
+ *
+ * Exact unit-lower-triangular solve along strict ancestors:
+ *   gamma[i]   = gamma[parent[i]] + log_decay[i]
+ *   R[i]       = beta[i] * (v[i] - exp(gamma[i]) * (S_pre^T k[i]))
+ *   (I + G) U  = R,  G[i, j] = beta[i] * exp(gamma[i] - gamma[j]) * (k[i].k[j])
+ *   o_raw[i]   = exp(gamma[i]) * (S_pre^T q[i])
+ *                + sum_{j anc i} exp(gamma[i] - gamma[j]) * (q[i].k[j]) * U[j]
+ *
+ * Deferred commit updates conv_state and rec_state strictly along
+ * accepted_path[0..n_accepted-1] in a single pass using factorized (k_norm, U).
+ * ========================================================================== */
+
+#define XENO_DN_TREE_MAX_NODES 64u
+
+static inline int xeno_dn_validate_tree_parents(const int32_t *parent, uint32_t T) {
+    if (!parent || T == 0u || T > XENO_DN_TREE_MAX_NODES) return -1;
+    if (parent[0] != -1) return -1;
+    for (uint32_t i = 1u; i < T; ++i) {
+        if (parent[i] < 0 || parent[i] >= (int32_t)i) return -1;
+    }
+    return 0;
+}
+
+static inline float xeno_dn_dot_f32(const float *a, const float *b, uint32_t d) {
+    float s = 0.0f;
+    uint32_t i = 0u;
+#if XENO_DN_USE_AVX2
+    __m256 vacc = _mm256_setzero_ps();
+    for (; i + 8u <= d; i += 8u) {
+        vacc = xeno_dn_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), vacc);
+    }
+    s = xeno_dn_hsum_ps(vacc);
+#endif
+    for (; i < d; ++i) s += a[i] * b[i];
+    return s;
+}
+
+static inline void xeno_dn_bole_head_verify_f32(
+    const float    *qkv_act,      /* [T * D_conv] */
+    size_t          D_conv,
+    size_t          key_dim,
+    uint32_t        hk,
+    uint32_t        hu,
+    const float    *a_in,         /* [T * Hv] */
+    const float    *b_in,         /* [T * Hv] */
+    float           a_log_h,
+    float           dt_bias_h,
+    const float    *z_in,         /* [T * Hv * Dv] */
+    const float    *norm_w,       /* [Dv] */
+    float           norm_eps,
+    const float    *S_pre,        /* [Dk * Dv] READ-ONLY */
+    const int32_t  *parent,       /* [T] */
+    const uint64_t *anc_bits,     /* [T] */
+    uint32_t        T,
+    uint32_t        Hv,
+    uint32_t        Dk,
+    uint32_t        Dv,
+    float          *out_h_base,   /* [T * Hv * Dv] (strided by Hv * Dv) */
+    float          *u_head,       /* [T * Dv] */
+    float          *k_head,       /* [T * Dk] */
+    float          *ld_head,      /* [T] */
+    float          *q_buf,        /* [T * Dk] scratch */
+    float          *o_raw_buf     /* [T * Dv] scratch */
+) {
+    const float inv_sqrt_dk = 1.0f / sqrtf((float)Dk);
+    const float neg_exp_a = -expf(a_log_h);
+    const size_t val_dim = (size_t)Hv * (size_t)Dv;
+    float gamma[XENO_DN_TREE_MAX_NODES];
+    float beta_arr[XENO_DN_TREE_MAX_NODES];
+
+    for (uint32_t i = 0u; i < T; ++i) {
+        const float *qkv_i = qkv_act + (size_t)i * D_conv;
+        const float *qr = qkv_i + (size_t)hk * (size_t)Dk;
+        const float *kr = qkv_i + key_dim + (size_t)hk * (size_t)Dk;
+        float *ql = q_buf + (size_t)i * (size_t)Dk;
+        float *kl = k_head + (size_t)i * (size_t)Dk;
+
+        float q_ss = xeno_dn_dot_f32(qr, qr, Dk);
+        float k_ss = xeno_dn_dot_f32(kr, kr, Dk);
+        float q_inv = (1.0f / sqrtf(q_ss + 1e-6f)) * inv_sqrt_dk;
+        float k_inv = 1.0f / sqrtf(k_ss + 1e-6f);
+        for (uint32_t r = 0u; r < Dk; ++r) {
+            ql[r] = qr[r] * q_inv;
+            kl[r] = kr[r] * k_inv;
+        }
+
+        float b_val = b_in[(size_t)i * (size_t)Hv + (size_t)hu];
+        float a_val = a_in[(size_t)i * (size_t)Hv + (size_t)hu];
+        beta_arr[i] = 1.0f / (1.0f + expf(-b_val));
+        float x_sp = a_val + dt_bias_h;
+        float sp = (x_sp > 20.0f) ? x_sp : log1pf(expf(x_sp));
+        float ld = neg_exp_a * sp;
+        ld_head[i] = ld;
+        gamma[i] = (parent[i] >= 0) ? (gamma[parent[i]] + ld) : ld;
+    }
+
+    /* Compute S_pre^T * k[i] -> u_head[i] (temp) and S_pre^T * q[i] -> o_raw_buf[i]. */
+    for (uint32_t i = 0u; i < T; ++i) {
+        const float *kl = k_head + (size_t)i * (size_t)Dk;
+        const float *ql = q_buf + (size_t)i * (size_t)Dk;
+        float *ui = u_head + (size_t)i * (size_t)Dv;
+        float *oi = o_raw_buf + (size_t)i * (size_t)Dv;
+        memset(ui, 0, (size_t)Dv * sizeof(float));
+        memset(oi, 0, (size_t)Dv * sizeof(float));
+        for (uint32_t r = 0u; r < Dk; ++r) {
+            const float *Sr = S_pre + (size_t)r * (size_t)Dv;
+            const float kr_v = kl[r];
+            const float qr_v = ql[r];
+            uint32_t j = 0u;
+#if XENO_DN_USE_AVX2
+            const __m256 vk = _mm256_set1_ps(kr_v);
+            const __m256 vq = _mm256_set1_ps(qr_v);
+            for (; j + 8u <= Dv; j += 8u) {
+                __m256 sv = _mm256_loadu_ps(Sr + j);
+                _mm256_storeu_ps(ui + j, xeno_dn_fmadd_ps(sv, vk, _mm256_loadu_ps(ui + j)));
+                _mm256_storeu_ps(oi + j, xeno_dn_fmadd_ps(sv, vq, _mm256_loadu_ps(oi + j)));
+            }
+#endif
+            for (; j < Dv; ++j) {
+                float sv = Sr[j];
+                ui[j] += sv * kr_v;
+                oi[j] += sv * qr_v;
+            }
+        }
+    }
+
+    /* Forward triangular solve (I + G) U = R and readout over strict ancestors. */
+    for (uint32_t i = 0u; i < T; ++i) {
+        const float *qkv_i = qkv_act + (size_t)i * D_conv;
+        const float *vr = qkv_i + (size_t)2u * key_dim + (size_t)hu * (size_t)Dv;
+        const float *kl_i = k_head + (size_t)i * (size_t)Dk;
+        const float *ql_i = q_buf + (size_t)i * (size_t)Dk;
+        float *ui = u_head + (size_t)i * (size_t)Dv;
+        float *oi = o_raw_buf + (size_t)i * (size_t)Dv;
+        const float gi = gamma[i];
+        const float p_pre = expf(gi);
+        const float bi = beta_arr[i];
+
+        uint32_t d = 0u;
+#if XENO_DN_USE_AVX2
+        const __m256 vp = _mm256_set1_ps(p_pre);
+        const __m256 vb = _mm256_set1_ps(bi);
+        for (; d + 8u <= Dv; d += 8u) {
+            __m256 r = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vr + d),
+                                                   _mm256_mul_ps(_mm256_loadu_ps(ui + d), vp)), vb);
+            _mm256_storeu_ps(ui + d, r);
+            _mm256_storeu_ps(oi + d, _mm256_mul_ps(_mm256_loadu_ps(oi + d), vp));
+        }
+#endif
+        for (; d < Dv; ++d) {
+            ui[d] = (vr[d] - p_pre * ui[d]) * bi;
+            oi[d] *= p_pre;
+        }
+
+        const uint64_t mask = anc_bits[i];
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (((mask >> j) & 1ULL) == 0ULL) continue;
+            float diff = gi - gamma[j];
+            if (diff > 0.0f) diff = 0.0f;
+            float p_ij = expf(diff);
+            float g_ij = bi * p_ij * xeno_dn_dot_f32(kl_i, k_head + (size_t)j * (size_t)Dk, Dk);
+            const float *uj = u_head + (size_t)j * (size_t)Dv;
+            d = 0u;
+#if XENO_DN_USE_AVX2
+            const __m256 vg = _mm256_set1_ps(g_ij);
+            for (; d + 8u <= Dv; d += 8u) {
+                _mm256_storeu_ps(ui + d, _mm256_sub_ps(_mm256_loadu_ps(ui + d),
+                                                       _mm256_mul_ps(vg, _mm256_loadu_ps(uj + d))));
+            }
+#endif
+            for (; d < Dv; ++d) ui[d] -= g_ij * uj[d];
+        }
+
+        for (uint32_t j = 0u; j <= i; ++j) {
+            if (((mask >> j) & 1ULL) == 0ULL) continue;
+            float diff = gi - gamma[j];
+            if (diff > 0.0f) diff = 0.0f;
+            float w_ij = expf(diff) * xeno_dn_dot_f32(ql_i, k_head + (size_t)j * (size_t)Dk, Dk);
+            const float *uj = u_head + (size_t)j * (size_t)Dv;
+            d = 0u;
+#if XENO_DN_USE_AVX2
+            const __m256 vw = _mm256_set1_ps(w_ij);
+            for (; d + 8u <= Dv; d += 8u) {
+                _mm256_storeu_ps(oi + d, xeno_dn_fmadd_ps(vw, _mm256_loadu_ps(uj + d),
+                                                          _mm256_loadu_ps(oi + d)));
+            }
+#endif
+            for (; d < Dv; ++d) oi[d] += w_ij * uj[d];
+        }
+
+        /* Gated RMSNorm matching Qwen3_5RMSNormGated. */
+        float ss = xeno_dn_dot_f32(oi, oi, Dv);
+        float inv_rms = 1.0f / sqrtf(ss / (float)Dv + norm_eps);
+        const float *zr = z_in + (size_t)i * val_dim + (size_t)hu * (size_t)Dv;
+        float *oh = out_h_base + (size_t)i * val_dim + (size_t)hu * (size_t)Dv;
+        for (d = 0u; d < Dv; ++d) {
+            oh[d] = (oi[d] * inv_rms) * norm_w[d] * xeno_dn_silu_f32(zr[d]);
+        }
+    }
+}
+
+static inline int xeno_dn_mul_overflow_sz(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int xeno_dn_add_overflow_sz(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return 1;
+    *out = a + b;
+    return 0;
+}
+
+static inline int xeno_deltanet_tree_verify_f32(
+    const float   *mixed_qkv,     /* [T * D_conv] */
+    const float   *conv_state,    /* [D_conv * L_conv] READ-ONLY */
+    const float   *conv_w,        /* [D_conv * L_conv] */
+    const float   *a_in,          /* [T * Hv] */
+    const float   *b_in,          /* [T * Hv] */
+    const float   *A_log,         /* [Hv] */
+    const float   *dt_bias,       /* [Hv] */
+    const float   *z_in,          /* [T * Hv * Dv] */
+    const float   *norm_w,        /* [Dv] */
+    float          norm_eps,
+    const float   *rec_state,     /* [Hv * Dk * Dv] READ-ONLY */
+    const int32_t *parent,        /* [T] */
+    uint32_t       T,
+    uint32_t       Hk,
+    uint32_t       Hv,
+    uint32_t       Dk,
+    uint32_t       Dv,
+    uint32_t       L_conv,
+    float         *out,           /* [T * Hv * Dv] */
+    float         *u_factor_out,  /* [Hv * T * Dv] */
+    float         *k_norm_out,    /* [Hv * T * Dk] */
+    float         *log_decay_out  /* [Hv * T] */
+) {
+    if (!mixed_qkv || !conv_state || !conv_w || !a_in || !b_in ||
+        !A_log || !dt_bias || !z_in || !norm_w || !rec_state || !parent ||
+        !out || !u_factor_out || !k_norm_out || !log_decay_out) {
+        return -1;
+    }
+    if (Hk == 0u || Hv == 0u || Hv > (uint32_t)INT_MAX || (Hv % Hk) != 0u ||
+        Dk == 0u || Dv == 0u || L_conv == 0u ||
+        !isfinite(norm_eps) || norm_eps < 0.0f) {
+        return -1;
+    }
+    if (xeno_dn_validate_tree_parents(parent, T) != 0) {
+        return -1;
+    }
+
+    size_t key_dim = 0u, val_dim = 0u, two_key = 0u, D_conv = 0u;
+    size_t qkv_elems = 0u, q_head_elems = 0u, o_head_elems = 0u;
+    size_t q_all_elems = 0u, o_all_elems = 0u, rec_elems = 0u, conv_elems = 0u;
+    size_t tmp_elems = 0u, total_elems = 0u, total_bytes = 0u;
+    if (xeno_dn_mul_overflow_sz((size_t)Hk, (size_t)Dk, &key_dim) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, (size_t)Dv, &val_dim) ||
+        xeno_dn_mul_overflow_sz(2u, key_dim, &two_key) ||
+        xeno_dn_add_overflow_sz(two_key, val_dim, &D_conv) ||
+        xeno_dn_mul_overflow_sz(D_conv, (size_t)L_conv, &conv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, D_conv, &qkv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dk, &q_head_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dv, &o_head_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, q_head_elems, &q_all_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, o_head_elems, &o_all_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Dk, (size_t)Dv, &tmp_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, tmp_elems, &rec_elems) ||
+        xeno_dn_add_overflow_sz(qkv_elems, q_all_elems, &tmp_elems) ||
+        xeno_dn_add_overflow_sz(tmp_elems, o_all_elems, &total_elems) ||
+        xeno_dn_mul_overflow_sz(total_elems, sizeof(float), &total_bytes)) {
+        return -1;
+    }
+    (void)conv_elems;
+    (void)rec_elems;
+
+    uint64_t anc_bits[XENO_DN_TREE_MAX_NODES];
+    anc_bits[0] = 1ULL;
+    for (uint32_t i = 1u; i < T; ++i) {
+        anc_bits[i] = (1ULL << i) | anc_bits[parent[i]];
+    }
+
+    float *scratch = (float *)malloc(total_bytes);
+    if (!scratch) return -2;
+    float *qkv_act = scratch;
+    float *q_all = qkv_act + qkv_elems;
+    float *o_all = q_all + q_all_elems;
+
+    /* Step A: tree-causal depthwise conv1d + SiLU (read-only on conv_state). */
+    for (size_t c = 0u; c < D_conv; ++c) {
+        const float *st = conv_state + c * (size_t)L_conv;
+        const float *w = conv_w + c * (size_t)L_conv;
+        for (uint32_t i = 0u; i < T; ++i) {
+            int32_t cur = (int32_t)i;
+            uint32_t past = 0u;
+            float acc = 0.0f;
+            for (uint32_t lag = 0u; lag < L_conv; ++lag) {
+                float xv = 0.0f;
+                if (cur >= 0) {
+                    xv = mixed_qkv[(size_t)cur * D_conv + c];
+                    cur = parent[cur];
+                } else {
+                    ++past;
+                    if (past <= L_conv) {
+                        xv = st[L_conv - past];
+                    }
+                }
+                acc += xv * w[L_conv - 1u - lag];
+            }
+            qkv_act[(size_t)i * D_conv + c] = xeno_dn_silu_f32(acc);
+        }
+    }
+
+    /* Step B: parallel closed-form Bole tree verification across Hv heads. */
+    const uint32_t group = Hv / Hk;
+    const int n_heads = (int)Hv;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if(Hv >= 4u)
+#endif
+    for (int h = 0; h < n_heads; ++h) {
+        const uint32_t hu = (uint32_t)h;
+        const uint32_t hk = hu / group;
+        float *q_buf = q_all + (size_t)hu * q_head_elems;
+        float *o_raw_buf = o_all + (size_t)hu * o_head_elems;
+        xeno_dn_bole_head_verify_f32(
+            qkv_act, D_conv, key_dim, hk, hu,
+            a_in, b_in, A_log[hu], dt_bias[hu], z_in, norm_w, norm_eps,
+            rec_state + (size_t)hu * (size_t)Dk * (size_t)Dv,
+            parent, anc_bits, T, Hv, Dk, Dv,
+            out,
+            u_factor_out + (size_t)hu * o_head_elems,
+            k_norm_out + (size_t)hu * q_head_elems,
+            log_decay_out + (size_t)hu * (size_t)T,
+            q_buf, o_raw_buf
+        );
+    }
+
+    free(scratch);
+    return 0;
+}
+
+static inline int xeno_deltanet_tree_commit_f32(
+    const float   *mixed_qkv,      /* [T * D_conv] */
+    float         *conv_state,     /* [D_conv * L_conv] updated in-place */
+    const float   *k_norm,         /* [Hv * T * Dk] */
+    const float   *u_factor,       /* [Hv * T * Dv] */
+    const float   *log_decay,      /* [Hv * T] */
+    const int32_t *parent,         /* [T] */
+    const int32_t *accepted_path,  /* [n_accepted] */
+    uint32_t       n_accepted,
+    uint32_t       T,
+    uint32_t       Hk,
+    uint32_t       Hv,
+    uint32_t       Dk,
+    uint32_t       Dv,
+    uint32_t       L_conv,
+    float         *rec_state       /* [Hv * Dk * Dv] updated in-place */
+) {
+    if (!mixed_qkv || !conv_state || !k_norm || !u_factor || !log_decay ||
+        !parent || !accepted_path || !rec_state) {
+        return -1;
+    }
+    if (Hk == 0u || Hv == 0u || Hv > (uint32_t)INT_MAX || (Hv % Hk) != 0u ||
+        Dk == 0u || Dv == 0u || L_conv == 0u ||
+        n_accepted == 0u || n_accepted > T) {
+        return -1;
+    }
+    if (xeno_dn_validate_tree_parents(parent, T) != 0) {
+        return -1;
+    }
+    if (accepted_path[0] != 0) {
+        return -1;
+    }
+    for (uint32_t m = 1u; m < n_accepted; ++m) {
+        int32_t node = accepted_path[m];
+        if (node <= 0 || (uint32_t)node >= T || parent[node] != accepted_path[m - 1u]) {
+            return -1;
+        }
+    }
+
+    size_t key_dim = 0u, val_dim = 0u, two_key = 0u, D_conv = 0u;
+    size_t conv_elems = 0u, qkv_elems = 0u, dk_dv = 0u, rec_elems = 0u;
+    size_t t_dk = 0u, t_dv = 0u, k_elems = 0u, u_elems = 0u;
+    if (xeno_dn_mul_overflow_sz((size_t)Hk, (size_t)Dk, &key_dim) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, (size_t)Dv, &val_dim) ||
+        xeno_dn_mul_overflow_sz(2u, key_dim, &two_key) ||
+        xeno_dn_add_overflow_sz(two_key, val_dim, &D_conv) ||
+        xeno_dn_mul_overflow_sz(D_conv, (size_t)L_conv, &conv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, D_conv, &qkv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Dk, (size_t)Dv, &dk_dv) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, dk_dv, &rec_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dk, &t_dk) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dv, &t_dv) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, t_dk, &k_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, t_dv, &u_elems)) {
+        return -1;
+    }
+    (void)conv_elems;
+    (void)qkv_elems;
+    (void)rec_elems;
+    (void)k_elems;
+    (void)u_elems;
+
+    /* Shift ONLY accepted path tokens into conv_state chronologically. */
+    for (size_t c = 0u; c < D_conv; ++c) {
+        float *st = conv_state + c * (size_t)L_conv;
+        for (uint32_t m = 0u; m < n_accepted; ++m) {
+            uint32_t node = (uint32_t)accepted_path[m];
+            for (uint32_t k = 0u; k + 1u < L_conv; ++k) {
+                st[k] = st[k + 1u];
+            }
+            st[L_conv - 1u] = mixed_qkv[(size_t)node * D_conv + c];
+        }
+    }
+
+    /* Single-pass factorized state reconstruction along accepted path per head. */
+    const int n_heads = (int)Hv;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) if(Hv >= 4u)
+#endif
+    for (int h = 0; h < n_heads; ++h) {
+        const uint32_t hu = (uint32_t)h;
+        float *S = rec_state + (size_t)hu * (size_t)Dk * (size_t)Dv;
+        const float *kh = k_norm + (size_t)hu * (size_t)T * (size_t)Dk;
+        const float *uh = u_factor + (size_t)hu * (size_t)T * (size_t)Dv;
+        const float *ldh = log_decay + (size_t)hu * (size_t)T;
+
+        float gamma_p[XENO_DN_TREE_MAX_NODES];
+        float g_acc = 0.0f;
+        for (uint32_t m = 0u; m < n_accepted; ++m) {
+            g_acc += ldh[(uint32_t)accepted_path[m]];
+            gamma_p[m] = g_acc;
+        }
+        const float d_last = expf(g_acc);
+        float weights[XENO_DN_TREE_MAX_NODES];
+        for (uint32_t m = 0u; m < n_accepted; ++m) {
+            float diff = g_acc - gamma_p[m];
+            if (diff > 0.0f) diff = 0.0f;
+            weights[m] = expf(diff);
+        }
+
+        for (uint32_t r = 0u; r < Dk; ++r) {
+            float *Sr = S + (size_t)r * (size_t)Dv;
+            uint32_t d = 0u;
+#if XENO_DN_USE_AVX2
+            const __m256 vd = _mm256_set1_ps(d_last);
+            for (; d + 8u <= Dv; d += 8u) {
+                __m256 sv = _mm256_mul_ps(_mm256_loadu_ps(Sr + d), vd);
+                for (uint32_t m = 0u; m < n_accepted; ++m) {
+                    uint32_t node = (uint32_t)accepted_path[m];
+                    float wk = weights[m] * kh[(size_t)node * (size_t)Dk + (size_t)r];
+                    sv = xeno_dn_fmadd_ps(_mm256_set1_ps(wk),
+                                          _mm256_loadu_ps(uh + (size_t)node * (size_t)Dv + d),
+                                          sv);
+                }
+                _mm256_storeu_ps(Sr + d, sv);
+            }
+#endif
+            for (; d < Dv; ++d) {
+                float sv = Sr[d] * d_last;
+                for (uint32_t m = 0u; m < n_accepted; ++m) {
+                    uint32_t node = (uint32_t)accepted_path[m];
+                    float wk = weights[m] * kh[(size_t)node * (size_t)Dk + (size_t)r];
+                    sv += wk * uh[(size_t)node * (size_t)Dv + d];
+                }
+                Sr[d] = sv;
+            }
+        }
+    }
     return 0;
 }
 

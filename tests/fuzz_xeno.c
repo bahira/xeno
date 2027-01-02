@@ -12,19 +12,14 @@
  *          N in {0, 1, 7, 8, 15, 16383, 16384, 16385, 32769}.
  *
  * Security / API contract notes (verified against headers):
- *   - xeno_xpv4_mmap_open & xeno_xpv4_mmap_validate_header ARE untrusted-input
- *     guarded (magic, version, FNV-1a header_crc, flags, dimension/alignment/
- *     overflow/OOB offset checks, and OS file-size validation).
- *   - xeno_xpv4_mmap_topk trusts block metadata (XenoXPv4BlockMeta start/len
- *     and finite bounds) inside the mapped chunk_slab/page_slab; therefore,
- *     after xeno_xpv4_mmap_open succeeds, we verify block metadata bounds
- *     before invoking xeno_xpv4_mmap_topk.
- *   - xeno_decompress_bf16_best (core/xeno_cross.h) is a trusted-bitstream
- *     decoder (does not bounds-check offsets[], mode tags, freqs[] sum <= 4096,
- *     rc_bytes, exc_off, n_exc, or ex[k].idx < XENO_V7_BLK). Raw arbitrary
- *     bytes are therefore NOT passed directly to xeno_decompress_bf16_best;
- *     instead we fuzz xeno_compress_bf16_best -> xeno_decompress_bf16_best
- *     roundtrip parity across arbitrary BF16 payloads and edge lengths.
+ *   - xeno_xpv4_mmap_open validates header (magic, version, FNV-1a header_crc,
+ *     flags, alignment, overflow/OOB offsets, regular file size) AND body
+ *     XenoXPv4BlockMeta (start/len bounds + finiteness) before returning 0, so
+ *     xeno_xpv4_mmap_topk is called directly without harness guards.
+ *   - xeno_decompress_bf16_best_checked (core/xeno_cross.h) validates NULL
+ *     pointers, offsets_count, per-block lengths, mode in {0..3}, freqs sum ==
+ *     4096, range invariants, and exception offsets/indices. Raw arbitrary and
+ *     mutated bytes are passed directly into it without harness guards.
  *
  * Build modes:
  *   -DFUZZ_LIBFUZZER : exports LLVMFuzzerTestOneInput (no main)
@@ -215,37 +210,8 @@ static void fuzz_validate_header_target(const uint8_t *data, size_t size) {
 }
 
 /* ============================================================================
- * Target 1b: xeno_xpv4_mmap_open + conditional topk + close
+ * Target 1b: xeno_xpv4_mmap_open + direct topk + close (no harness body guard)
  * ============================================================================ */
-
-static int fuzz_xpv4_block_meta_safe(const XenoXPv4BlockMeta *m, uint32_t n, uint32_t max_len) {
-    if (m->len == 0u || m->len > max_len) return 0;
-    if (m->start > n || m->len > (n - m->start)) return 0;
-    if (!isfinite(m->s_box) || !isfinite(m->s_mu) || !isfinite(m->radius) ||
-        !isfinite(m->mu_norm2) || !isfinite(m->bmax)) {
-        return 0;
-    }
-    if (fabsf(m->s_box) > 1e12f || fabsf(m->s_mu) > 1e12f ||
-        fabsf(m->radius) > 1e12f || fabsf(m->mu_norm2) > 1e12f ||
-        fabsf(m->bmax) > 1e12f) {
-        return 0;
-    }
-    return 1;
-}
-
-static int fuzz_xpv4_body_safe(const XenoXPv4Index *view) {
-    if (!view || view->n == 0u || view->d == 0u || view->d > XENO_XPV4_MAX_D) return 0;
-    if (!view->page_slab || !view->chunk_slab || !view->keys || !view->k_norm2) return 0;
-    for (uint32_t p = 0; p < view->n_pages; p++) {
-        const XenoXPv4BlockMeta *pm = xeno_xpv4_block_meta(view->page_slab, view->block_stride, p);
-        if (!fuzz_xpv4_block_meta_safe(pm, view->n, XENO_XPV4_SUPERPAGE)) return 0;
-    }
-    for (uint32_t c = 0; c < view->n_chunks; c++) {
-        const XenoXPv4BlockMeta *cm = xeno_xpv4_block_meta(view->chunk_slab, view->block_stride, c);
-        if (!fuzz_xpv4_block_meta_safe(cm, view->n, XENO_XPV4_CHUNK)) return 0;
-    }
-    return 1;
-}
 
 static void fuzz_mmap_file_bytes(const uint8_t *data, size_t size, const char *path) {
     if (fuzz_write_file(path, data, size) != 0) return;
@@ -253,26 +219,55 @@ static void fuzz_mmap_file_bytes(const uint8_t *data, size_t size, const char *p
     XenoXPv4Mmap mm;
     int rc = xeno_xpv4_mmap_open(&mm, path);
     if (rc == 0) {
-        if (fuzz_xpv4_body_safe(&mm.view)) {
-            float query[XENO_XPV4_MAX_D];
-            for (uint32_t j = 0; j < mm.view.d; j++) {
-                uint8_t b = (size > 0) ? data[j % size] : (uint8_t)j;
-                query[j] = ((float)b - 127.5f) * 0.01f;
-            }
-            int k = (size > 0) ? (1 + (int)(data[0] & 15u)) : 4;
-            XenoXPv4Hit hits[16];
-            XenoXPv4Stats stats;
-            (void)xeno_xpv4_mmap_topk(&mm, query, k, 0, 0.0f, hits, &stats);
-            (void)xeno_xpv4_mmap_topk(&mm, query, k, 1, 0.0f, hits, &stats);
+        float query[XENO_XPV4_MAX_D];
+        for (uint32_t j = 0; j < mm.view.d; j++) {
+            uint8_t b = (size > 0) ? data[j % size] : (uint8_t)j;
+            query[j] = ((float)b - 127.5f) * 0.01f;
         }
+        int k = (size > 0) ? (1 + (int)(data[0] & 15u)) : 4;
+        XenoXPv4Hit hits[16];
+        XenoXPv4Stats stats;
+        (void)xeno_xpv4_mmap_topk(&mm, query, k, 0, 0.0f, hits, &stats);
+        (void)xeno_xpv4_mmap_topk(&mm, query, k, 1, 0.0f, hits, &stats);
         xeno_xpv4_mmap_close(&mm);
     }
     remove(path);
 }
 
 /* ============================================================================
- * Target 2: xeno_compress_bf16_best + xeno_decompress_bf16_best Roundtrip
+ * Target 2: xeno_compress_bf16_best + xeno_decompress_bf16_best_checked Roundtrip
+ *           + Direct Raw Untrusted Stream Decoding
  * ============================================================================ */
+
+static void fuzz_bf16_untrusted_bytes(const uint8_t *data, size_t size) {
+    uint16_t dec[XENO_V7_BLK];
+    size_t offs[2] = { 0u, (size > 8u) ? (size / 2u) : 0u };
+    (void)xeno_decompress_bf16_best_checked(data, size, offs, 1u, XENO_V7_BLK, dec);
+    if (size > 0) {
+        size_t forged_off = ((size_t)data[0] << 8) | (size > 1 ? (size_t)data[1] : 0u);
+        size_t bad_offs[1] = { forged_off };
+        (void)xeno_decompress_bf16_best_checked(data, size, bad_offs, 1u, 17u, dec);
+        /* Also test mode tags 0..4 directly with fuzzed payload */
+        if (size >= 16u) {
+            uint8_t *mut = (uint8_t *)malloc(size);
+            if (mut) {
+                memcpy(mut, data, size);
+                uint32_t tot = (uint32_t)size;
+                memcpy(mut + 4, &tot, 4);
+                size_t zero_off[1] = { 0u };
+                for (uint8_t mode = 0; mode <= 4; mode++) {
+                    mut[0] = mode;
+                    (void)xeno_decompress_bf16_best_checked(mut, size, zero_off, 1u, XENO_V7_BLK, dec);
+                }
+                free(mut);
+            }
+        }
+    }
+    /* Negative NULL/short-offsets checks */
+    if (xeno_decompress_bf16_best_checked(NULL, 0u, NULL, 0u, 16u, dec) >= 0) abort();
+    if (xeno_decompress_bf16_best_checked(data, size, offs, 0u, 16u, dec) >= 0) abort();
+    if (xeno_decompress_bf16_best_checked(NULL, 0u, NULL, 0u, 0u, NULL) != 0) abort();
+}
 
 static void fuzz_bf16_roundtrip_check(const uint16_t *w, size_t n_weights) {
     size_t nblk = (n_weights + XENO_V7_BLK - 1u) / XENO_V7_BLK;
@@ -306,7 +301,12 @@ static void fuzz_bf16_roundtrip_check(const uint16_t *w, size_t n_weights) {
         abort();
     }
 
-    xeno_decompress_bf16_best(comp, offs, n_weights, dec);
+    int drc = xeno_decompress_bf16_best_checked(comp, written, offs, off_count, n_weights, dec);
+    if (drc != 0) {
+        fprintf(stderr, "FATAL: xeno_decompress_bf16_best_checked failed rc=%d (n=%zu)\n",
+                drc, n_weights);
+        abort();
+    }
 
     if (n_weights > 0 && memcmp(w_ptr, dec, n_weights * sizeof(uint16_t)) != 0) {
         for (size_t i = 0; i < n_weights; i++) {
@@ -317,6 +317,15 @@ static void fuzz_bf16_roundtrip_check(const uint16_t *w, size_t n_weights) {
             }
         }
         abort();
+    }
+
+    /* Mutate compressed mode byte to 4 (invalid) and assert checked decoder rejects it. */
+    if (n_weights > 0 && written >= 8u) {
+        comp[0] = 4u;
+        if (xeno_decompress_bf16_best_checked(comp, written, offs, off_count, n_weights, dec) >= 0) {
+            fprintf(stderr, "FATAL: xeno_decompress_bf16_best_checked accepted invalid mode=4\n");
+            abort();
+        }
     }
 
     free(comp);
@@ -338,7 +347,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* 1. Validate header directly on raw + CRC-fixed + seeded-mutated headers */
     fuzz_validate_header_target(data, size);
 
-    /* 2. Open/topk/close on raw bytes as .xpv4 */
+    /* 2. Open/topk/close on raw bytes as .xpv4 (no harness body guard) */
     fuzz_mmap_file_bytes(data, size, path);
 
     /* 3. Seeded .xpv4 mutation driven by fuzzer bytes */
@@ -358,7 +367,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
     }
 
-    /* 4. BF16 best compress + decompress roundtrip on fuzz payload (<= 32768 u16) */
+    /* 4. Direct raw untrusted bytes into xeno_decompress_bf16_best_checked */
+    fuzz_bf16_untrusted_bytes(data, size);
+
+    /* 5. BF16 best compress + checked decompress roundtrip on fuzz payload (<= 32768 u16) */
     {
         size_t n_w = size / 2u;
         if (n_w > 32768u) n_w = 32768u;

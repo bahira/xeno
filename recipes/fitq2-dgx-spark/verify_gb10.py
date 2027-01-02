@@ -458,10 +458,11 @@ def _build_gb10_receipt(report: Dict[str, Any]) -> Dict[str, Any]:
         vv = report["vectors_v2"]
         workloads.append({
             "name": "fitq2_vectors_v2_parity",
-            "status": "OK",
+            "kind": "parity",
+            "status": "PASS",
             "base_ms": 0.0,
             "opt_ms": 0.0,
-            "speedup": 1.0,
+            "speedup": 0.0,
             "eff_gbs": 0.0,
             "max_err": float(vv.get("max_y_rot_err", 0.0)),
             "max_err_bound": 1e-5,
@@ -470,31 +471,44 @@ def _build_gb10_receipt(report: Dict[str, Any]) -> Dict[str, Any]:
         })
     if "synthetic_roundtrip" in report:
         sr = report["synthetic_roundtrip"]
+        gpu_checked = bool(sr.get("gpu_checked"))
         workloads.append({
             "name": "fitq2_synthetic_roundtrip",
-            "status": "OK",
+            "kind": "parity",
+            "status": "PASS",
             "base_ms": 0.0,
             "opt_ms": 0.0,
-            "speedup": 1.0,
+            "speedup": 0.0,
             "eff_gbs": 0.0,
-            "max_err": float(sr.get("gpu_max_y_rot_err", 0.0)),
-            "max_err_bound": 1e-5 if sr.get("gpu_checked") else 1.0,
+            "checked": gpu_checked,
+            "max_err": float(sr["gpu_max_y_rot_err"]) if gpu_checked and "gpu_max_y_rot_err" in sr else None,
+            "max_err_bound": 1e-5 if gpu_checked else None,
             "mismatches": 0,
             "false_neg": 0,
         })
     if "checkpoint" in report:
         for row in report["checkpoint"].get("results", []):
             if "kernel_ms" in row:
+                kms = float(row["kernel_ms"])
+                wms = float(row.get("wall_ms", kms))
+                checked = bool(row.get("checked", False))
+                max_err = float(row["max_err"]) if checked and row.get("max_err") is not None else None
+                base_ms = float(row["baseline_ms"]) if row.get("baseline_ms") is not None else 0.0
+                sp = (base_ms / max(1e-9, kms)) if base_ms > 0.0 else 0.0
                 workloads.append({
                     "name": str(row.get("name", "tensor")),
-                    "status": "OK",
-                    "base_ms": float(row.get("wall_ms", row["kernel_ms"])),
-                    "opt_ms": float(row["kernel_ms"]),
-                    "speedup": float(row.get("wall_ms", row["kernel_ms"])) / max(1e-9, float(row["kernel_ms"])),
+                    "kind": "bench" if base_ms > 0.0 else "parity",
+                    "status": "PASS" if base_ms <= 0.0 else "OK",
+                    "checked": checked,
+                    "base_ms": base_ms,
+                    "opt_ms": kms,
+                    "wall_ms": wms,
+                    "host_overhead_ratio": wms / max(1e-9, kms),
+                    "speedup": sp,
                     "eff_gbs": float(row.get("packed_gbs_kernel", 0.0)),
-                    "max_err": 0.0,
-                    "mismatches": 0,
-                    "false_neg": 0,
+                    "max_err": max_err,
+                    "mismatches": int(row.get("mismatches", 0)),
+                    "false_neg": int(row.get("false_neg", 0)),
                 })
 
     return {

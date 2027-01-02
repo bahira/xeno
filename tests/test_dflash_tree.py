@@ -1060,3 +1060,68 @@ def test_json_shadow_suffix_drafter_falsification():
     )
 
 
+def test_dice_gumbel_and_verify_exact_ar_parity():
+    from xeno_py.dflash_tree import (
+        build_dice_tree,
+        dice_gumbel_draws,
+        dice_hash64,
+        dice_score_candidates,
+        dice_u01,
+        verify_tree_dice_gumbel,
+    )
+
+    # Exact bit-level determinism & open-interval bounds.
+    h1 = dice_hash64(123456789, 1, 7, 42)
+    h2 = dice_hash64(123456789, 1, 7, 42)
+    assert h1 == h2
+    assert h1 != dice_hash64(123456789, 1, 7, 43)
+    for pos in (0, 1, 17, 1024):
+        for tid in (0, 1, 15, 255):
+            u = dice_u01(99, 1, pos, tid)
+            assert 0.0 < u < 1.0
+
+    # Candidate probabilities sum to 1 and remain strictly positive.
+    probs = dice_score_candidates([2.0, 0.5, -1.0, 1.2], [4, 7, 11, 2], seed=77, abs_pos=3)
+    assert probs.shape == (4,)
+    assert np.all(probs > 0.0)
+    assert np.isclose(probs.sum(), 1.0, atol=1e-12)
+
+    # Exact root-to-bonus parity vs autoregressive same-draw Gumbel-Max.
+    rng = np.random.default_rng(2027)
+    vocab = 32
+    v_ids = np.arange(vocab, dtype=np.int64)
+    for trial in range(25):
+        seed = 1000 + trial
+        base_pos = 5 + trial
+        cand_ids = [int(rng.integers(0, vocab))]
+        cand_logits = [0.0]
+        parents = [-1]
+        for i in range(1, 10):
+            cand_ids.append(int(rng.integers(0, vocab)))
+            cand_logits.append(float(rng.normal(0.0, 1.5)))
+            parents.append(int(rng.integers(0, i)))
+        tree = build_dice_tree(cand_ids, cand_logits, parents, k=8, seed=seed, base_pos=base_pos)
+        _assert_tree_invariants(tree)
+        target_logits = rng.normal(0.0, 2.0, size=(len(tree), vocab))
+
+        for temp in (0.0, 0.8, 1.0):
+            emitted, path = verify_tree_dice_gumbel(tree, target_logits, seed, base_pos, temp=temp)
+            assert len(emitted) == len(path)
+            assert path[0] == 0
+            # Independent autoregressive oracle
+            depths = tree.depths()
+            children = tree.children_map()
+            cur = 0
+            oracle_emitted = []
+            oracle_path = [0]
+            while True:
+                scores = target_logits[cur] / temp + dice_gumbel_draws(seed, base_pos + int(depths[cur]), v_ids) if temp > 0.0 else target_logits[cur]
+                want = int(np.argmax(scores))
+                oracle_emitted.append(want)
+                matches = [c for c in children[cur] if int(tree.token_ids[c]) == want]
+                if not matches:
+                    break
+                cur = max(matches, key=lambda c: float(tree.draft_probs[c]))
+                oracle_path.append(cur)
+            assert emitted == oracle_emitted
+            assert path == oracle_path

@@ -37,6 +37,31 @@ class BackboneSpec:
             raise ValueError("backbone.expected_architectures must be non-empty")
 
 
+KV_FORBIDDEN_MODULE_SUBSTRINGS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "qkv_proj",
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_qkv",
+    "indexer",
+)
+KV_INVARIANT_DEFAULT_MODULES: tuple[str, ...] = (
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+
+def is_kv_invariant_module(name: str) -> bool:
+    """Return False if a module name targets attention Q/K/V or KV indexer projections."""
+    low = name.lower()
+    return not any(tok in low for tok in KV_FORBIDDEN_MODULE_SUBSTRINGS)
+
+
 @dataclass(frozen=True)
 class AdapterSpec:
     method: str = "lora"
@@ -44,6 +69,7 @@ class AdapterSpec:
     alpha: int = 32
     dropout: float = 0.05
     target_modules: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
+    kv_invariant: bool = False
 
     def __post_init__(self) -> None:
         if self.method not in {"lora", "none"}:
@@ -54,6 +80,12 @@ class AdapterSpec:
             raise ValueError("adapter.dropout must be in [0, 1)")
         if self.method == "lora" and not self.target_modules:
             raise ValueError("LoRA requires target modules")
+        if self.kv_invariant and self.method == "lora":
+            forbidden = [m for m in self.target_modules if not is_kv_invariant_module(m)]
+            if forbidden:
+                raise ValueError(
+                    f"kv_invariant LoRA forbids Q/K/V/indexer modules: {forbidden}"
+                )
 
 
 @dataclass(frozen=True)
@@ -184,7 +216,9 @@ def from_mapping(data: Mapping[str, Any]) -> XenoFrontierSpec:
             backbone_data["expected_architectures"] = tuple(backbone_data["expected_architectures"])
         backbone = BackboneSpec(**backbone_data)
         adapter_data = dict(data.get("adapter", {}))
-        if "target_modules" in adapter_data and not isinstance(adapter_data["target_modules"], tuple):
+        if adapter_data.get("kv_invariant") and "target_modules" not in adapter_data:
+            adapter_data["target_modules"] = KV_INVARIANT_DEFAULT_MODULES
+        elif "target_modules" in adapter_data and not isinstance(adapter_data["target_modules"], tuple):
             adapter_data["target_modules"] = tuple(adapter_data["target_modules"])
         distill_data = dict(data.get("distillation", {}))
         hybrid_data = dict(data.get("hybrid", {}))

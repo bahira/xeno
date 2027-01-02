@@ -136,3 +136,36 @@ def test_zero_pytorch_import() -> None:
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_lastkv_im098_partial_commit_and_l4_multitoken(tmp_path: Path) -> None:
+    cfg = LastKVConfig(num_layers=2, num_heads=2, num_kv_heads=1, head_dim=16, chunk_size=8)
+    stack = LastKVStack(cfg, seed=11)
+    rng = np.random.default_rng(12)
+    x = rng.normal(0.0, 0.3, (5, cfg.num_heads * cfg.head_dim)).astype(np.float32)
+
+    cache = stack.new_cache()
+    stack.forward(x, cache=cache)
+    with pytest.raises(ValueError, match="partial chunk"):
+        cache.commit_chunk()
+
+    # Corrupt cache with deep populated while previous[layer_idx] is None
+    bad_cache = stack.new_cache()
+    bad_cache.deep = (
+        np.zeros((1, 8, 16), dtype=np.float32),
+        np.zeros((1, 8, 16), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="previous"):
+        stack.forward(x[:2], cache=bad_cache)
+
+    # Multi-token query with L4 archive runs cleanly per query token
+    arch = DirectIOL4Archive(cfg.head_dim, tmp_path / "l4_mt", block_size=8, mode="int8")
+    try:
+        c = stack.new_cache(l4_archives=[arch])
+        x_full = rng.normal(0.0, 0.3, (28, cfg.num_heads * cfg.head_dim)).astype(np.float32)
+        out, c = stack.forward(x_full, cache=c, shared_v=True, l4_top_k=4)
+        assert out.shape == x_full.shape and np.all(np.isfinite(out))
+        assert c._deep_offloaded_tokens == 16
+    finally:
+        arch.close()
+

@@ -41,6 +41,12 @@ __all__ = [
     "survival_choose_depth",
     "JsonShadowSuffixDrafter",
     "verify_drafter_target_binding",
+    "dice_hash64",
+    "dice_u01",
+    "dice_gumbel_draws",
+    "dice_score_candidates",
+    "build_dice_tree",
+    "verify_tree_dice_gumbel",
 ]
 
 
@@ -2033,4 +2039,165 @@ def verify_drafter_target_binding(
         target_config_sha256=target_config_sha256,
         target_weights_sha256=target_weights_sha256,
     )
+
+
+_DICE_MASK64 = 0xFFFFFFFFFFFFFFFF
+_DICE_GOLD = 0x9E3779B97F4A7C15
+_DICE_M1 = 0xBF58476D1CE4E5B9
+_DICE_M2 = 0x94D049BB133111EB
+_DICE_S1 = 0x517CC1B727220A95
+_DICE_S2 = 0xD6E8FEB86659FD93
+
+
+def _dice_mix64(x: int) -> int:
+    z = (((x ^ (x >> 30)) & _DICE_MASK64) * _DICE_M1) & _DICE_MASK64
+    z = (((z ^ (z >> 27)) & _DICE_MASK64) * _DICE_M2) & _DICE_MASK64
+    return (z ^ (z >> 31)) & _DICE_MASK64
+
+
+def dice_hash64(seed: int, stream_id: int, abs_pos: int, token_id: int) -> int:
+    """Bit-identical counter-based SplitMix64 hash matching XL and C99 DICE."""
+    h = _dice_mix64((int(seed) ^ _DICE_GOLD) & _DICE_MASK64)
+    h = _dice_mix64((h ^ ((int(stream_id) * _DICE_S1 + _DICE_GOLD) & _DICE_MASK64)) & _DICE_MASK64)
+    h = _dice_mix64((h ^ ((int(abs_pos) * _DICE_S2 + _DICE_M1) & _DICE_MASK64)) & _DICE_MASK64)
+    h = _dice_mix64((h ^ ((int(token_id) * _DICE_M2 + _DICE_S1) & _DICE_MASK64)) & _DICE_MASK64)
+    return h
+
+
+def dice_u01(seed: int, stream_id: int, abs_pos: int, token_id: int) -> float:
+    """Open-interval uniform in (0, 1): (2*m + 1) / 2^53. Bit-exact with XL/C99."""
+    m = dice_hash64(seed, stream_id, abs_pos, token_id) >> 12
+    return float(m * 2 + 1) * (1.0 / 9007199254740992.0)
+
+
+def dice_gumbel_draws(seed: int, abs_pos: int, token_ids: Sequence[int] | np.ndarray) -> np.ndarray:
+    """Deterministic standard Gumbel(0, 1) draws on stream_id=1 for ``token_ids``."""
+    toks = np.asarray(token_ids, dtype=np.int64).ravel()
+    out = np.empty(toks.shape[0], dtype=np.float64)
+    for i, tid in enumerate(toks.tolist()):
+        u = dice_u01(seed, 1, abs_pos, tid)
+        out[i] = -math.log(-math.log(u))
+    return out
+
+
+def dice_score_candidates(
+    draft_logits: Sequence[float] | np.ndarray,
+    cand_tokens: Sequence[int] | np.ndarray,
+    seed: int,
+    abs_pos: int,
+    *,
+    alpha: float = 1.0,
+    temp: float = 1.0,
+    sigma: float = 1.0,
+) -> np.ndarray:
+    """DICE draw-informed softmax probabilities over candidate tokens."""
+    logits = np.asarray(draft_logits, dtype=np.float64).ravel()
+    toks = np.asarray(cand_tokens, dtype=np.int64).ravel()
+    if logits.shape != toks.shape or logits.size == 0:
+        raise ValueError("draft_logits and cand_tokens must be non-empty 1D arrays of equal length")
+    sig_eff = max(1e-6, float(sigma))
+    t_eff = max(0.0, float(temp))
+    g = dice_gumbel_draws(seed, abs_pos, toks) if t_eff > 0.0 else np.zeros_like(logits)
+    clean_logits = np.where(np.isfinite(logits), logits, -1e9)
+    scores = (float(alpha) * clean_logits + t_eff * g) / sig_eff
+    scores -= scores.max()
+    w = np.exp(scores)
+    return w / w.sum()
+
+
+def build_dice_tree(
+    cand_ids: Sequence[int] | np.ndarray,
+    cand_logits: Sequence[float] | np.ndarray,
+    parent_indices: Sequence[int] | np.ndarray,
+    k: int,
+    seed: int,
+    base_pos: int,
+    *,
+    alpha: float = 1.0,
+    temp: float = 1.0,
+    sigma: float = 1.0,
+) -> DraftTree:
+    """Build a DraftTree using DICE synchronized Gumbel scores grouped by (parent, depth)."""
+    ids = np.asarray(cand_ids, dtype=np.int64).ravel()
+    logits = np.asarray(cand_logits, dtype=np.float64).ravel()
+    parents = np.asarray(parent_indices, dtype=np.int64).ravel()
+    n = int(ids.shape[0])
+    if logits.shape != (n,) or parents.shape != (n,) or n == 0:
+        raise ValueError("cand_ids, cand_logits, and parent_indices must be non-empty 1D arrays of equal length")
+    if int(parents[0]) != -1:
+        raise ValueError("root parent must be -1")
+
+    depths = np.zeros(n, dtype=np.int64)
+    for i in range(1, n):
+        p = int(parents[i])
+        if p < 0 or p >= i:
+            raise ValueError(f"invalid parent {p} at candidate {i}")
+        depths[i] = depths[p] + 1
+
+    probs = np.zeros(n, dtype=np.float64)
+    probs[0] = 1.0
+    by_parent: Dict[int, List[int]] = {}
+    for i in range(1, n):
+        by_parent.setdefault(int(parents[i]), []).append(i)
+    for p, ch in by_parent.items():
+        pos = int(base_pos) + int(depths[p])
+        ch_probs = dice_score_candidates(
+            logits[ch], ids[ch], seed, pos, alpha=alpha, temp=temp, sigma=sigma
+        )
+        for idx, cp in zip(ch, ch_probs.tolist()):
+            probs[idx] = cp
+
+    return build_dynamic_tree(ids, probs, k, parent_indices=parents)
+
+
+def verify_tree_dice_gumbel(
+    tree: DraftTree,
+    target_logits: np.ndarray,
+    seed: int,
+    base_pos: int,
+    *,
+    temp: float = 1.0,
+) -> Tuple[List[int], List[int]]:
+    """Verify ``tree`` with exact same-draw Gumbel-Max matching autoregressive decoding."""
+    logits = np.asarray(target_logits, dtype=np.float64)
+    n_nodes = len(tree)
+    if logits.ndim != 2 or logits.shape[0] != n_nodes or logits.shape[1] == 0:
+        raise ValueError(f"expected target_logits shape ({n_nodes}, V), got {logits.shape}")
+    if not math.isfinite(temp):
+        raise ValueError("temp must be finite")
+
+    depths = tree.depths()
+    children = tree.children_map()
+    vocab = int(logits.shape[1])
+    v_ids = np.arange(vocab, dtype=np.int64)
+
+    cur = 0
+    emitted: List[int] = []
+    node_path: List[int] = [0]
+    while True:
+        row = np.where(np.isfinite(logits[cur]), logits[cur], -1e300)
+        if temp > 0.0:
+            pos = int(base_pos) + int(depths[cur])
+            scores = row / float(temp) + dice_gumbel_draws(seed, pos, v_ids)
+        else:
+            scores = row
+        want = int(np.argmax(scores))
+
+        best_child = -1
+        best_q = -1.0
+        for c in children[cur]:
+            if int(tree.token_ids[c]) == want:
+                q = float(tree.draft_probs[c])
+                if best_child < 0 or q > best_q:
+                    best_child = c
+                    best_q = q
+
+        emitted.append(want)
+        if best_child >= 0:
+            cur = best_child
+            node_path.append(cur)
+        else:
+            break
+    return emitted, node_path
+
 

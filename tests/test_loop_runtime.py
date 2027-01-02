@@ -504,3 +504,54 @@ def test_split3_bf16_1term_3term_exact_and_gemv():
     # Invalid term count rejected
     with pytest.raises(ValueError):
         gemv_split3_bf16(x_bf16, (terms3[0], terms3[1]))
+
+
+def test_split3_bf16_extreme_and_gemv_order_im027() -> None:
+    flt_max = np.float32(np.finfo(np.float32).max)
+    vals = np.array(
+        [
+            flt_max,
+            -flt_max,
+            np.nextafter(flt_max, np.float32(0.0)),
+            np.float32(-0.0),
+            np.float32(np.inf),
+            np.float32(-np.inf),
+            np.float32(np.nan),
+        ],
+        dtype=np.float32,
+    )
+    terms, n_t = split3_bf16(vals)
+    assert n_t == 3
+    w1, w2, w3 = (bf16_u16_to_f32(t) for t in terms)
+    for i in (0, 1, 2):
+        assert np.isfinite(w1[i]) and np.isfinite(w2[i]) and np.isfinite(w3[i])
+        recon = np.float32(w1[i] + np.float32(w2[i] + w3[i]))
+        assert recon == vals[i]
+    # -0.0 preserves sign bit with zero residuals
+    assert w1[3].view(np.uint32) == np.uint32(0x80000000)
+    assert w2[3] == 0.0 and w3[3] == 0.0
+    # +-inf and nan preserved in w1 with zero residuals
+    assert np.isposinf(w1[4]) and w2[4] == 0.0 and w3[4] == 0.0
+    assert np.isneginf(w1[5]) and w2[5] == 0.0 and w3[5] == 0.0
+    assert np.isnan(w1[6]) and w2[6] == 0.0 and w3[6] == 0.0
+
+    # Verify (total3 + total2) + total1 matches C xeno_bf16_split3_dot_f32 across >1 chunk
+    rng = np.random.default_rng(321)
+    k = 192
+    w_mat = rng.standard_normal((2, k), dtype=np.float32) * np.float32(0.25)
+    t3, _ = split3_bf16(w_mat)
+    x_bf = f32_to_bf16_u16(rng.standard_normal((k,), dtype=np.float32))
+    got = gemv_split3_bf16(x_bf, t3, chunk_k=64)
+    xf = bf16_u16_to_f32(x_bf)
+    w1f, w2f, w3f = (bf16_u16_to_f32(t) for t in t3)
+    tot3 = np.zeros(2, dtype=np.float32)
+    tot2 = np.zeros(2, dtype=np.float32)
+    tot1 = np.zeros(2, dtype=np.float32)
+    for k0 in range(0, k, 64):
+        k1 = k0 + 64
+        tot3 = (tot3 + (xf[k0:k1] @ w3f[:, k0:k1].T).astype(np.float32)).astype(np.float32)
+        tot2 = (tot2 + (xf[k0:k1] @ w2f[:, k0:k1].T).astype(np.float32)).astype(np.float32)
+        tot1 = (tot1 + (xf[k0:k1] @ w1f[:, k0:k1].T).astype(np.float32)).astype(np.float32)
+    exp = ((tot3 + tot2).astype(np.float32) + tot1).astype(np.float32)
+    assert np.array_equal(got.view(np.uint32), exp.view(np.uint32))
+

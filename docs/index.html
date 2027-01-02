@@ -495,7 +495,7 @@ footer a { color: var(--text-muted); }
     <div class="card">
       <h3>ASM v7 + Memory Parity</h3>
       <div class="pill-row"><span class="pill ok">Bit-Exact</span><span class="pill warn">osfs @3dc5217</span></div>
-      <p>Eliminated YMM false dependency in <code>xeno_v7_dec_blk_asm.S</code> (<code>2.9 &rarr; 4.7 GB/s</code>, <code>1.62&times;</code>). Verified 3/3 parity on <code>xl_v04_bucket_xpv4.h</code> (<code>10b5527a...</code>) and byte-identical <code>osfs/</code> with <code>xeno-osfs@3dc5217</code> (2026-12-25).</p>
+      <p>Eliminated YMM false dependency in <code>xeno_v7_dec_blk_asm.S</code> (<code>2.9 &rarr; 4.7 GB/s</code>, <code>1.62&times;</code>). Verified 3/3 parity on <code>xl_v04_bucket_xpv4.h</code> (<code>744a0446...</code>) and byte-identical <code>osfs/</code> with <code>xeno-osfs@3dc5217</code> (2026-12-25).</p>
       <p class="mono" style="color:var(--accent-warn)">Matches C intrinsics (4.4&ndash;4.7 GB/s)</p>
     </div>
   </div>
@@ -647,8 +647,8 @@ footer a { color: var(--text-muted); }
       <h3>Connected Ecosystem</h3>
       <ul style="margin:0;padding-left:1.2rem;font-size:0.9rem;color:var(--text-muted)">
         <li><a href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">Hugging Face: Qwen4-35B-A3B-XENO</a></li>
-        <li><a href="https://github.com/bahira/xeno-lang">bahira/xeno-lang</a> (<code>XL v2.6.0</code>, 11-tool <code>xl-mind-mcp</code>, 65 Lean 4 thms, <a href="https://bahira.github.io/xeno-lang/xeno_qubo_solver.html">QUBO WASM</a>, <a href="https://bahira.github.io/xeno-lang/xeno_se3_planner.html">SE(3) WASM</a>, <a href="https://bahira.github.io/xeno-lang/xeno_mind_demo.html">XENO-MIND demo</a>, <a href="https://bahira.github.io/xeno-lang/xeno_receipt_verifier.html">Ed25519 verifier</a>) &middot; <a href="https://github.com/bahira/xeno-osfs">bahira/xeno-osfs</a></li>
-        <li><a href="https://github.com/bahira/xeno-llamacpp">bahira/xeno-llamacpp</a> &middot; <a href="https://github.com/bahira/omega-inference">bahira/omega-inference</a></li>
+        <li><a href="https://github.com/bahira/xeno-lang">bahira/xeno-lang</a> (<code>XL v2.6.1</code>, 11-tool <code>xl-mind-mcp</code>, 97 Lean 4 thms, <code>dice_bole</code>/<code>anchorkv_dp</code>, <a href="https://bahira.github.io/xeno-lang/xeno_qubo_solver.html">QUBO WASM</a>, <a href="https://bahira.github.io/xeno-lang/xeno_se3_planner.html">SE(3) WASM</a>, <a href="https://bahira.github.io/xeno-lang/xeno_mind_demo.html">XENO-MIND demo</a>, <a href="https://bahira.github.io/xeno-lang/xeno_receipt_verifier.html">Ed25519 verifier</a>) &middot; <a href="https://github.com/bahira/xeno-osfs">bahira/xeno-osfs</a></li>
+        <li><a href="https://github.com/bahira/xeno-llamacpp">bahira/xeno-llamacpp</a> (zero-patch <code>ggml v1.0.0</code> plugin <code>B2/B243/T3</code>) &middot; <a href="https://github.com/bahira/omega-inference">bahira/omega-inference</a></li>
         <li><a href="https://github.com/bahira/experiments">bahira/experiments</a> &middot; <a href="https://github.com/bahira/SpearVM">bahira/SpearVM</a></li>
       </ul>
     </div>

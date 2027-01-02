@@ -32,6 +32,52 @@ static int g_checks = 0;
     } \
 } while (0)
 
+#if !defined(_WIN32)
+typedef struct LringThreadCtx {
+    XenoAsyncLengthRing *ring;
+    uint32_t count;
+    int      error;
+} LringThreadCtx;
+
+static void *lring_producer_fn(void *arg) {
+    LringThreadCtx *ctx = (LringThreadCtx *)arg;
+    for (uint32_t i = 0u; i < ctx->count; ++i) {
+        XenoAsyncLengthRecord rec;
+        rec.record_id = (uint64_t)(i + 1u);
+        rec.disk_offset = (uint64_t)i * 64ULL;
+        rec.raw_bytes = 128u;
+        rec.compressed_bytes = 96u;
+        rec.crc32c = i;
+        rec.status = 0;
+        for (;;) {
+            int rc = xeno_async_length_ring_push(ctx->ring, &rec);
+            if (rc == XENO_EA_OK) break;
+            if (rc != XENO_EA_ERR_FULL) { ctx->error = 1; return NULL; }
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static void *lring_consumer_fn(void *arg) {
+    LringThreadCtx *ctx = (LringThreadCtx *)arg;
+    for (uint32_t i = 0u; i < ctx->count; ++i) {
+        XenoAsyncLengthRecord rec;
+        for (;;) {
+            int rc = xeno_async_length_ring_pop(ctx->ring, &rec);
+            if (rc == XENO_EA_OK) break;
+            if (rc != XENO_EA_ERR_NOT_FOUND) { ctx->error = 1; return NULL; }
+            sched_yield();
+        }
+        if (rec.record_id != (uint64_t)(i + 1u)) {
+            ctx->error = 2;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+#endif
+
 static void wr_le64(uint8_t *p, uint64_t v) {
     int i;
     for (i = 0; i < 8; ++i) {
@@ -307,6 +353,52 @@ int main(void) {
     /* 4. Idempotent double-destroy. */
     xeno_engram_async_destroy(pool);
     xeno_engram_async_destroy(pool);
+
+    /* 5. LoomKV off-critical-path async compressed-length completion ring. */
+    {
+        XenoAsyncLengthRing lring;
+        XenoAsyncLengthRecord in_rec, out_rec;
+        CHECK(xeno_async_length_ring_init(NULL) == XENO_EA_ERR_ARG, "lring NULL init");
+        CHECK(xeno_async_length_ring_init(&lring) == XENO_EA_OK, "lring init");
+        CHECK(xeno_async_length_ring_pop(&lring, &out_rec) == XENO_EA_ERR_NOT_FOUND, "lring empty pop");
+        for (uint32_t i = 0u; i < XENO_EA_LEN_RING_CAP; ++i) {
+            in_rec.record_id = (uint64_t)(100u + i);
+            in_rec.disk_offset = (uint64_t)i * 4096ULL;
+            in_rec.raw_bytes = 8192u;
+            in_rec.compressed_bytes = 5600u + (i & 63u);
+            in_rec.crc32c = 0xA0000000u ^ i;
+            in_rec.status = 0;
+            CHECK(xeno_async_length_ring_push(&lring, &in_rec) == XENO_EA_OK, "lring fill push");
+        }
+        CHECK(xeno_async_length_ring_push(&lring, &in_rec) == XENO_EA_ERR_FULL, "lring full rejected");
+        for (uint32_t i = 0u; i < XENO_EA_LEN_RING_CAP; ++i) {
+            CHECK(xeno_async_length_ring_pop(&lring, &out_rec) == XENO_EA_OK, "lring drain pop");
+            CHECK(out_rec.record_id == (uint64_t)(100u + i), "lring FIFO order");
+            CHECK(out_rec.compressed_bytes == 5600u + (i & 63u), "lring compressed_bytes exact");
+        }
+        CHECK(lring.total_pushed == (uint64_t)XENO_EA_LEN_RING_CAP, "lring total_pushed");
+        CHECK(lring.total_popped == (uint64_t)XENO_EA_LEN_RING_CAP, "lring total_popped");
+        CHECK(lring.total_raw_bytes == (uint64_t)XENO_EA_LEN_RING_CAP * 8192ULL, "lring raw sum");
+#if !defined(_WIN32)
+        {
+            LringThreadCtx tctx;
+            pthread_t prod, cons;
+            tctx.ring = &lring;
+            tctx.count = 4096u;
+            tctx.error = 0;
+            CHECK(pthread_create(&prod, NULL, lring_producer_fn, &tctx) == 0, "lring prod create");
+            CHECK(pthread_create(&cons, NULL, lring_consumer_fn, &tctx) == 0, "lring cons create");
+            CHECK(pthread_join(prod, NULL) == 0, "lring prod join");
+            CHECK(pthread_join(cons, NULL) == 0, "lring cons join");
+            CHECK(tctx.error == 0, "lring concurrent FIFO/no-race");
+            CHECK(lring.count == 0u, "lring drained");
+            CHECK(lring.total_pushed == (uint64_t)XENO_EA_LEN_RING_CAP + 4096ULL, "lring pushed total");
+            CHECK(lring.total_popped == (uint64_t)XENO_EA_LEN_RING_CAP + 4096ULL, "lring popped total");
+        }
+#endif
+        xeno_async_length_ring_destroy(&lring);
+        xeno_async_length_ring_destroy(&lring);
+    }
 
     printf("PASS test_engram_async: checks=%d backend=%s(%u) io_uring_hdr=%d lanes=2 urgent_batches=%llu pref_batches=%llu completed=%llu failed=%llu preemptions=%llu max_in_flight=%llu\n",
            g_checks,

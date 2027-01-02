@@ -1,11 +1,14 @@
 /* xvm_v6_dgx_spark.cu — XVM v6 + XVM-CERT CUDA Suite for NVIDIA DGX Spark (GB10 sm_121)
  *
- * Targets Grace ARM64 + Blackwell GB10 with 128 GB coherent unified memory (cudaMallocManaged):
+ * Targets Grace ARM64 + Blackwell GB10 with explicit bounded cudaMalloc (zero_copy = 0;
+ * NO cudaMallocManaged / NO cudaHostRegisterMapped — zero UMA page-migration stalls):
  *   1. B1  XBT1 Zero-Unpack Fused CUDA GEMV (LUT16 in __shared__, warp __shfl_down_sync, 0 B unpacked VRAM)
- *   2. B5  TCQ8 Direct Trellis CUDA GEMV (2.375 bpp = 6.74x less LPDDR5X vs BF16, 13.47x vs FP32, uint4 loads)
- *   3. B9  Lean 4 v4.16.0 Bernstein-certified activations (xib4_gelu_hull + clamped [0,1] sigmoid_cert)
- *   4. B4  Lazarus-ECC GPU parallel dual-CRC (CRC32C + CRC32-IEEE) page scan + unified-memory GF(2) 1..4B heal
- *   5. B6  Portable Freivalds F_{2^61-1} commitment tag (30/31-bit split mulmod61, zero __uint128_t)
+ *   2. B5  TCQ8 Direct Trellis CUDA GEMV (2.375 bpp, uint4 loads, L1 float4 LUTs)
+ *   3. S0  Q4-SPEAR v2 GEMV (4.25 bpp, 0-SMEM __shfl_sync cubic LUT, uint4 loads)
+ *   4. S2  Q2-H8-HADAMARD GEMV (2.25 bpp, Block-64 warp FWHT + 2.0 KiB SMEM H8 LUT, uint4 loads)
+ *   5. B9  Lean 4 v4.16.0 Bernstein-certified activations (xib4_gelu_hull + clamped [0,1] sigmoid_cert)
+ *   6. B4  Lazarus-ECC GPU parallel dual-CRC (CRC32C + CRC32-IEEE) page scan + GF(2) 1..4B heal
+ *   7. B6  Portable Freivalds F_{2^61-1} commitment tag (30/31-bit split mulmod61, zero __uint128_t)
  *
  * Zero external dependencies (no cuBLAS/Thrust/CUB). Compatible with CUDA 12.4 .. 13.x.
  */
@@ -340,8 +343,8 @@ static int g_tcq8_ready = 0;
 
 static void tcq8_init(void) {
     if (g_tcq8_ready) return;
-    CUDA_CHECK(cudaMallocManaged(&g_tcq8_vals_d, 2048u * sizeof(float4)));
-    CUDA_CHECK(cudaMallocManaged(&g_tcq8_next_d, 2048u * sizeof(uint8_t)));
+    float4 h_vals[2048];
+    uint8_t h_next[2048];
     for (int s0 = 0; s0 < 8; ++s0) {
         for (int b = 0; b < 256; ++b) {
             int s = s0;
@@ -353,15 +356,19 @@ static void tcq8_init(void) {
             }
             g_tcq8_next_h[s0][b] = (uint8_t)s;
             int idx = (s0 << 8) | b;
-            g_tcq8_vals_d[idx] = make_float4(
+            h_vals[idx] = make_float4(
                 g_tcq8_vals_h[s0][b][0],
                 g_tcq8_vals_h[s0][b][1],
                 g_tcq8_vals_h[s0][b][2],
                 g_tcq8_vals_h[s0][b][3]
             );
-            g_tcq8_next_d[idx] = (uint8_t)s;
+            h_next[idx] = (uint8_t)s;
         }
     }
+    CUDA_CHECK(cudaMalloc(&g_tcq8_vals_d, sizeof(h_vals)));
+    CUDA_CHECK(cudaMalloc(&g_tcq8_next_d, sizeof(h_next)));
+    CUDA_CHECK(cudaMemcpy(g_tcq8_vals_d, h_vals, sizeof(h_vals), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(g_tcq8_next_d, h_next, sizeof(h_next), cudaMemcpyHostToDevice));
     g_tcq8_ready = 1;
 }
 
@@ -445,6 +452,209 @@ static size_t pack_tcq8(const uint16_t *in_bf16, int rows, int cols,
         }
     }
     return (size_t)rows * (size_t)bpr * 19u;
+}
+
+/* ---------- Q4-SPEAR Packer (4.25 bpp, G=64, LUT-free cubic companding) ---------- */
+
+static inline float q4_spear_level(uint32_t k) {
+    float u = (float)(k & 0x0Fu) * (2.0f / 15.0f) - 1.0f;
+    return u * (0.5f + 0.5f * (u * u));
+}
+
+static size_t pack_q4_spear(const uint16_t *in_bf16, int rows, int cols,
+                            uint8_t *nib_out, uint16_t *sc_out) {
+    float lut[16];
+    for (uint32_t k = 0u; k < 16u; ++k) lut[k] = q4_spear_level(k);
+    int bpr = cols >> 6;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t *wrow = in_bf16 + (size_t)r * (size_t)cols;
+        for (int b = 0; b < bpr; ++b) {
+            size_t bi = (size_t)r * (size_t)bpr + (size_t)b;
+            float wf[64], amax = 0.0f;
+            for (int j = 0; j < 64; ++j) {
+                float v = bf16_to_f32(wrow[b * 64 + j]);
+                wf[j] = v;
+                float av = fabsf(v);
+                if (av > amax) amax = av;
+            }
+            uint16_t sc16 = f32_to_bf16_rn(amax);
+            float scq = bf16_to_f32(sc16);
+            float inv = (scq > 1e-12f) ? (1.0f / scq) : 0.0f;
+            uint8_t *dst = nib_out + bi * 32u;
+            for (int j = 0; j < 32; ++j) {
+                uint8_t lo = 7u, hi = 7u;
+                if (inv > 0.0f) {
+                    float n0 = wf[2 * j] * inv, n1 = wf[2 * j + 1] * inv;
+                    if (n0 <= -1.0f) lo = 0u;
+                    else if (n0 >= 1.0f) lo = 15u;
+                    else {
+                        float bd = 1e30f;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            float d = fabsf(n0 - lut[k]);
+                            if (d < bd) { bd = d; lo = (uint8_t)k; }
+                        }
+                    }
+                    if (n1 <= -1.0f) hi = 0u;
+                    else if (n1 >= 1.0f) hi = 15u;
+                    else {
+                        float bd = 1e30f;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            float d = fabsf(n1 - lut[k]);
+                            if (d < bd) { bd = d; hi = (uint8_t)k; }
+                        }
+                    }
+                }
+                dst[j] = (uint8_t)((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+            }
+            sc_out[bi] = sc16;
+        }
+    }
+    return (size_t)rows * (size_t)bpr * 34u;
+}
+
+/* ---------- Q2-H8-HADAMARD Packer (2.25 bpp, G=64, Block-64 FWHT + H8 LUT) ---------- */
+
+#define H8_SEED 0x58564D364838ULL
+#define H8_S0   0.72f
+#define H8_S1   1.22f
+
+static uint8_t g_h8_pat[256][8];
+static uint2 *g_h8_lut_d = nullptr;
+static int g_h8_ready = 0;
+
+struct H8PatItem { uint32_t n2; uint8_t u[8]; };
+
+static bool h8_item_less(const H8PatItem &a, const H8PatItem &b) {
+    if (a.n2 != b.n2) return a.n2 < b.n2;
+    for (int i = 0; i < 8; ++i) if (a.u[i] != b.u[i]) return a.u[i] < b.u[i];
+    return false;
+}
+
+static bool h8_u8_less(const uint8_t a[8], const uint8_t b[8]) {
+    for (int i = 0; i < 8; ++i) if (a[i] != b[i]) return a[i] < b[i];
+    return false;
+}
+
+static void h8_init(void) {
+    if (g_h8_ready) return;
+    static const uint8_t vals[3] = {1u, 3u, 5u};
+    H8PatItem items[512];
+    uint32_t count = 0u;
+    for (uint32_t code = 0u; code < 6561u; ++code) {
+        uint32_t t = code, n2 = 0u;
+        uint8_t u[8];
+        for (int i = 7; i >= 0; --i) {
+            uint8_t v = vals[t % 3u]; t /= 3u; u[i] = v; n2 += (uint32_t)v * (uint32_t)v;
+        }
+        if (n2 <= 48u && count < 512u) { items[count].n2 = n2; memcpy(items[count].u, u, 8); count++; }
+    }
+    for (uint32_t gap = count >> 1; gap > 0u; gap >>= 1) {
+        for (uint32_t i = gap; i < count; ++i) {
+            H8PatItem tmp = items[i]; uint32_t j = i;
+            while (j >= gap && h8_item_less(tmp, items[j - gap])) { items[j] = items[j - gap]; j -= gap; }
+            items[j] = tmp;
+        }
+    }
+    for (uint32_t i = 0u; i < 256u; ++i) memcpy(g_h8_pat[i], items[i].u, 8);
+    for (uint32_t gap = 128u; gap > 0u; gap >>= 1) {
+        for (uint32_t i = gap; i < 256u; ++i) {
+            uint8_t tmp[8]; memcpy(tmp, g_h8_pat[i], 8); uint32_t j = i;
+            while (j >= gap && h8_u8_less(tmp, g_h8_pat[j - gap])) {
+                memcpy(g_h8_pat[j], g_h8_pat[j - gap], 8); j -= gap;
+            }
+            memcpy(g_h8_pat[j], tmp, 8);
+        }
+    }
+    uint2 packed[256];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint8_t *p = g_h8_pat[i];
+        packed[i].x = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        packed[i].y = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+    }
+    CUDA_CHECK(cudaMalloc(&g_h8_lut_d, sizeof(packed)));
+    CUDA_CHECK(cudaMemcpy(g_h8_lut_d, packed, sizeof(packed), cudaMemcpyHostToDevice));
+    g_h8_ready = 1;
+}
+
+__host__ __device__ static inline float h8_sign_f32(uint32_t j, uint64_t seed) {
+    uint64_t z = seed + (uint64_t)(j + 1u) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return (z & 1ULL) ? -1.0f : 1.0f;
+}
+
+static void fwht64_host(float v[64]) {
+    for (int len = 1; len < 64; len <<= 1) {
+        for (int i = 0; i < 64; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b; v[i + j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 64; ++i) v[i] *= 0.125f;
+}
+
+static uint16_t h8_encode8(const float z[8], float out_q[8]) {
+    static const float mults[2] = {H8_S0, H8_S1};
+    float best_err = 1e30f; uint16_t best_code = 0u;
+    float best_q[8] = {0};
+    uint32_t sgn_bits = 0u;
+    for (int j = 0; j < 8; ++j) if (z[j] < 0.0f) sgn_bits |= (1u << j);
+    uint32_t sb = sgn_bits & 0x7Fu;
+    for (uint32_t s_sel = 0u; s_sel < 2u; ++s_sel) {
+        float sc = mults[s_sel] * 0.5f;
+        for (uint32_t pi = 0u; pi < 256u; ++pi) {
+            const uint8_t *u = g_h8_pat[pi];
+            int sum = 0;
+            for (int j = 0; j < 7; ++j) sum += ((sb >> j) & 1u) ? -(int)u[j] : (int)u[j];
+            int s7 = (((sum + (int)u[7]) & 3) == 0) ? 1 : -1;
+            float err = 0.0f, qtmp[8];
+            for (int j = 0; j < 8; ++j) {
+                float sgn = (j < 7) ? (((sb >> j) & 1u) ? -1.0f : 1.0f) : (float)s7;
+                float qv = sgn * (float)u[j] * sc;
+                qtmp[j] = qv; float d = z[j] - qv; err += d * d;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_code = (uint16_t)(pi | (sb << 8) | (s_sel << 15));
+                for (int j = 0; j < 8; ++j) best_q[j] = qtmp[j];
+            }
+        }
+    }
+    for (int j = 0; j < 8; ++j) out_q[j] = best_q[j];
+    return best_code;
+}
+
+static size_t pack_q2_h8(const uint16_t *in_bf16, int rows, int cols,
+                         uint16_t *codes_out, uint16_t *sc_out) {
+    int bpr = cols >> 6;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t *wrow = in_bf16 + (size_t)r * (size_t)cols;
+        for (int b = 0; b < bpr; ++b) {
+            size_t bi = (size_t)r * (size_t)bpr + (size_t)b;
+            uint32_t base = (uint32_t)(b * 64);
+            float blk[64];
+            for (uint32_t j = 0u; j < 64u; ++j) blk[j] = bf16_to_f32(wrow[base + j]) * h8_sign_f32(base + j, H8_SEED);
+            fwht64_host(blk);
+            double ss = 0.0;
+            for (int j = 0; j < 64; ++j) ss += (double)blk[j] * (double)blk[j];
+            float rms = (float)sqrt(ss / 64.0);
+            if (rms < 1e-12f) { memset(codes_out + bi * 8u, 0, 16u); sc_out[bi] = 0u; continue; }
+            float inv = 1.0f / rms;
+            double dwq = 0.0, dqq = 0.0;
+            for (int s8 = 0; s8 < 8; ++s8) {
+                float z[8], q[8];
+                for (int j = 0; j < 8; ++j) z[j] = blk[s8 * 8 + j] * inv;
+                codes_out[bi * 8u + s8] = h8_encode8(z, q);
+                for (int j = 0; j < 8; ++j) { dwq += (double)blk[s8 * 8 + j] * (double)q[j]; dqq += (double)q[j] * (double)q[j]; }
+            }
+            float opt_sc = (dqq > 1e-12 && dwq > 0.0) ? (float)(dwq / dqq) : rms;
+            sc_out[bi] = f32_to_bf16_rn(opt_sc);
+        }
+    }
+    return (size_t)rows * (size_t)bpr * 18u;
 }
 
 /* ---------- CUDA Kernels (DGX Spark Blackwell GB10 / sm_80+) ---------- */
@@ -610,6 +820,148 @@ __global__ void k_tcq8_gemv(float *__restrict__ out,
     if (lane == 0) out[row] = acc;
 }
 
+/* S0: Q4-SPEAR v2 CUDA GEMV (1 warp/row, 0-SMEM __shfl_sync 16-entry cubic LUT, uint4 loads). */
+__global__ void k_q4_spear_gemv(float *__restrict__ out,
+                                const uint8_t *__restrict__ nib,
+                                const uint16_t *__restrict__ scales,
+                                const float *__restrict__ x,
+                                int rows, int cols) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+
+    float lut_val = 0.0f;
+    if (lane < 16) {
+        float u = (float)lane * (2.0f / 15.0f) - 1.0f;
+        lut_val = u * (0.5f + 0.5f * (u * u));
+    }
+
+    int bpr = cols >> 6;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < bpr; b0 += 32) {
+        int b = b0 + lane;
+        bool active = (b < bpr);
+        size_t bi = active ? ((size_t)row * (size_t)bpr + (size_t)b) : 0u;
+        float sc = active ? bf16_to_f32(scales[bi]) : 0.0f;
+        active = active && (sc != 0.0f);
+        const uint4 *nb4 = active ? reinterpret_cast<const uint4 *>(nib + bi * 32u) : nullptr;
+        const float4 *xb4 = active ? reinterpret_cast<const float4 *>(x + (size_t)b * 64u) : nullptr;
+        float bacc = 0.0f;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            uint4 pk = active ? nb4[half] : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t words[4] = {pk.x, pk.y, pk.z, pk.w};
+            #pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                uint32_t w = words[wi];
+                float4 xv0 = active ? xb4[half * 8 + wi * 2 + 0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 xv1 = active ? xb4[half * 8 + wi * 2 + 1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)(w & 0xFu)), xv0.x, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 4) & 0xFu)), xv0.y, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 8) & 0xFu)), xv0.z, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 12) & 0xFu)), xv0.w, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 16) & 0xFu)), xv1.x, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 20) & 0xFu)), xv1.y, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 24) & 0xFu)), xv1.z, bacc);
+                bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 28) & 0xFu)), xv1.w, bacc);
+            }
+        }
+        if (active) acc = fmaf(sc, bacc, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out[row] = acc;
+}
+
+/* S2a: Block-64 warp-register orthonormal FWHT + deterministic SplitMix64 sign flip. */
+__global__ void k_h8_fwht64_vec(const float *__restrict__ x_in,
+                                float *__restrict__ x_out,
+                                int cols, uint64_t seed) {
+    int blk = blockIdx.x;
+    int lane = threadIdx.x;
+    int base = blk * 64;
+    if (base >= cols) return;
+    int i0 = base + lane * 2;
+    int i1 = i0 + 1;
+    float v0 = x_in[i0] * h8_sign_f32((uint32_t)i0, seed);
+    float v1 = x_in[i1] * h8_sign_f32((uint32_t)i1, seed);
+    float t0 = v0 + v1, t1 = v0 - v1;
+    v0 = t0; v1 = t1;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+        float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+        bool hi = (lane & mask) != 0;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+    }
+    x_out[i0] = v0 * 0.125f;
+    x_out[i1] = v1 * 0.125f;
+}
+
+/* S2b: Q2-H8-HADAMARD GEMV (1 warp/row, 2.0 KiB __shared__ uint2 s_lut[256], uint4 loads). */
+__global__ void k_q2_h8_gemv(float *__restrict__ out,
+                             const uint16_t *__restrict__ codes,
+                             const uint16_t *__restrict__ scales,
+                             const uint2 *__restrict__ h8_lut,
+                             const float *__restrict__ xh,
+                             int rows, int cols) {
+    __shared__ uint2 s_lut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_lut[i] = h8_lut[i];
+    __syncthreads();
+
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+
+    int bpr = cols >> 6;
+    float acc = 0.0f;
+    for (int b = lane; b < bpr; b += 32) {
+        size_t bi = (size_t)row * (size_t)bpr + (size_t)b;
+        float sc = bf16_to_f32(scales[bi]);
+        if (sc == 0.0f) continue;
+        uint4 pk = *reinterpret_cast<const uint4 *>(codes + bi * 8u);
+        uint32_t words[4] = {pk.x, pk.y, pk.z, pk.w};
+        const float4 *xb4 = reinterpret_cast<const float4 *>(xh + (size_t)b * 64u);
+        float bacc = 0.0f;
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t w = words[wi];
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t code = (w >> (16 * h)) & 0xFFFFu;
+                uint2 p = s_lut[code & 0xFFu];
+                uint32_t sb = (code >> 8) & 0x7Fu;
+                float mult = ((code >> 15) & 1u) ? (H8_S1 * 0.5f) : (H8_S0 * 0.5f);
+                int u0 = (int)(p.x & 0xFFu), u1 = (int)((p.x >> 8) & 0xFFu);
+                int u2 = (int)((p.x >> 16) & 0xFFu), u3 = (int)((p.x >> 24) & 0xFFu);
+                int u4 = (int)(p.y & 0xFFu), u5 = (int)((p.y >> 8) & 0xFFu);
+                int u6 = (int)((p.y >> 16) & 0xFFu), u7 = (int)((p.y >> 24) & 0xFFu);
+                int s0 = (sb & 1u) ? -u0 : u0;
+                int s1 = (sb & 2u) ? -u1 : u1;
+                int s2 = (sb & 4u) ? -u2 : u2;
+                int s3 = (sb & 8u) ? -u3 : u3;
+                int s4 = (sb & 16u) ? -u4 : u4;
+                int s5 = (sb & 32u) ? -u5 : u5;
+                int s6 = (sb & 64u) ? -u6 : u6;
+                int s7 = (((s0 + s1 + s2 + s3 + s4 + s5 + s6 + u7) & 3) == 0) ? u7 : -u7;
+                float4 xv0 = xb4[wi * 4 + h * 2 + 0];
+                float4 xv1 = xb4[wi * 4 + h * 2 + 1];
+                float d8 = fmaf((float)s0, xv0.x,
+                           fmaf((float)s1, xv0.y,
+                           fmaf((float)s2, xv0.z,
+                           fmaf((float)s3, xv0.w,
+                           fmaf((float)s4, xv1.x,
+                           fmaf((float)s5, xv1.y,
+                           fmaf((float)s6, xv1.z, (float)s7 * xv1.w)))))));
+                bacc = fmaf(mult, d8, bacc);
+            }
+        }
+        acc = fmaf(sc, bacc, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out[row] = acc;
+}
+
 /* B9: Lean 4 Bernstein-certified activation kernel (xib4_gelu_hull + clamped sigmoid_cert). */
 __global__ void k_bernstein_cert_act(float *__restrict__ out_gelu,
                                      float *__restrict__ out_sig,
@@ -665,211 +1017,306 @@ __global__ void k_freivalds61_tag(const float *__restrict__ v, int n,
     *out_tag = h;
 }
 
+static double vec_cos(const float *a, const float *b, int n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int r = 0; r < n; ++r) {
+        dot += (double)a[r] * (double)b[r];
+        na += (double)a[r] * (double)a[r];
+        nb += (double)b[r] * (double)b[r];
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+}
+
 static void run_shape(int rows, int cols, int iters, int verify_all) {
     size_t count = (size_t)rows * (size_t)cols;
     size_t bf16_bytes = count * sizeof(uint16_t);
     size_t n_blocks = (size_t)rows * (size_t)(cols >> 6);
 
-    uint16_t *w_bf16 = nullptr;
-    float *x = nullptr, *xh = nullptr, *y_ref = nullptr, *y_xbt = nullptr, *y_tcq = nullptr;
-    CUDA_CHECK(cudaMallocManaged(&w_bf16, bf16_bytes));
-    CUDA_CHECK(cudaMallocManaged(&x, (size_t)cols * sizeof(float)));
-    CUDA_CHECK(cudaMallocManaged(&xh, (size_t)cols * sizeof(float)));
-    CUDA_CHECK(cudaMallocManaged(&y_ref, (size_t)rows * sizeof(float)));
-    CUDA_CHECK(cudaMallocManaged(&y_xbt, (size_t)rows * sizeof(float)));
-    CUDA_CHECK(cudaMallocManaged(&y_tcq, (size_t)rows * sizeof(float)));
+    uint16_t *h_w_bf16 = (uint16_t *)malloc(bf16_bytes);
+    float *h_x = (float *)malloc((size_t)cols * sizeof(float));
+    float *h_xh = (float *)malloc((size_t)cols * sizeof(float));
+    float *h_y_ref = (float *)malloc((size_t)rows * sizeof(float));
+    float *h_y_xbt = (float *)malloc((size_t)rows * sizeof(float));
+    float *h_y_tcq = (float *)malloc((size_t)rows * sizeof(float));
+    float *h_y_q4 = (float *)malloc((size_t)rows * sizeof(float));
+    float *h_y_h8 = (float *)malloc((size_t)rows * sizeof(float));
+    if (!h_w_bf16 || !h_x || !h_xh || !h_y_ref || !h_y_xbt || !h_y_tcq || !h_y_q4 || !h_y_h8) {
+        fprintf(stderr, "host malloc failed\n"); exit(1);
+    }
 
-    for (size_t i = 0; i < count; ++i) w_bf16[i] = f32_to_bf16_rn(rng_n() * 0.02f);
-    for (int c = 0; c < cols; ++c) { x[c] = 0.03125f * (float)((c % 33) - 16); xh[c] = x[c]; }
-    for (int c = 0; c < cols; c += 128) fwht128_host(xh + c);
+    for (size_t i = 0; i < count; ++i) h_w_bf16[i] = f32_to_bf16_rn(rng_n() * 0.02f);
+    for (int c = 0; c < cols; ++c) { h_x[c] = 0.03125f * (float)((c % 33) - 16); h_xh[c] = h_x[c]; }
+    for (int c = 0; c < cols; c += 128) fwht128_host(h_xh + c);
 
     /* Pack XBT1 */
     size_t xbt_cap = XBT1_HDR_BYTES + count + count / 2u + count;
-    uint8_t *xbt_buf = nullptr;
-    CUDA_CHECK(cudaMallocManaged(&xbt_buf, xbt_cap));
-    size_t xbt_len = pack_xbt1(w_bf16, count, xbt_buf, xbt_cap);
+    uint8_t *h_xbt_buf = (uint8_t *)malloc(xbt_cap);
+    if (!h_xbt_buf) { fprintf(stderr, "h_xbt_buf malloc failed\n"); exit(1); }
+    size_t xbt_len = pack_xbt1(h_w_bf16, count, h_xbt_buf, xbt_cap);
     if (xbt_len == 0u) { fprintf(stderr, "pack_xbt1 failed\n"); exit(1); }
-    uint32_t n_exc = rd32_le(xbt_buf + 8);
-    uint8_t *sm = xbt_buf + XBT1_HDR_BYTES;
-    uint8_t *nib = sm + count;
-    uint8_t *exc = nib + (count + 1u) / 2u;
-    uint8_t *lut = xbt_buf + 16;
+    uint32_t n_exc = rd32_le(h_xbt_buf + 8);
+    size_t nib_off = XBT1_HDR_BYTES + count;
+    size_t exc_off = nib_off + (count + 1u) / 2u;
+    size_t exc_bytes = (size_t)n_exc * 5u;
 
     /* Pack TCQ8 */
-    uint8_t *tcq_sym = nullptr, *tcq_st = nullptr;
-    uint16_t *tcq_sc = nullptr;
-    CUDA_CHECK(cudaMallocManaged(&tcq_sym, n_blocks * 16u));
-    CUDA_CHECK(cudaMallocManaged(&tcq_st, n_blocks));
-    CUDA_CHECK(cudaMallocManaged(&tcq_sc, n_blocks * sizeof(uint16_t)));
-    size_t tcq_len = pack_tcq8(w_bf16, rows, cols, tcq_sym, tcq_st, tcq_sc);
+    uint8_t *h_tcq_sym = (uint8_t *)malloc(n_blocks * 16u);
+    uint8_t *h_tcq_st = (uint8_t *)malloc(n_blocks);
+    uint16_t *h_tcq_sc = (uint16_t *)malloc(n_blocks * sizeof(uint16_t));
+    if (!h_tcq_sym || !h_tcq_st || !h_tcq_sc) { fprintf(stderr, "tcq malloc failed\n"); exit(1); }
+    size_t tcq_len = pack_tcq8(h_w_bf16, rows, cols, h_tcq_sym, h_tcq_st, h_tcq_sc);
+
+    /* Pack Q4-SPEAR */
+    uint8_t *h_q4_nib = (uint8_t *)malloc(n_blocks * 32u);
+    uint16_t *h_q4_sc = (uint16_t *)malloc(n_blocks * sizeof(uint16_t));
+    if (!h_q4_nib || !h_q4_sc) { fprintf(stderr, "q4 malloc failed\n"); exit(1); }
+    size_t q4_len = pack_q4_spear(h_w_bf16, rows, cols, h_q4_nib, h_q4_sc);
+
+    /* Pack Q2-H8-HADAMARD */
+    uint16_t *h_h8_codes = (uint16_t *)malloc(n_blocks * 8u * sizeof(uint16_t));
+    uint16_t *h_h8_sc = (uint16_t *)malloc(n_blocks * sizeof(uint16_t));
+    if (!h_h8_codes || !h_h8_sc) { fprintf(stderr, "h8 malloc failed\n"); exit(1); }
+    size_t h8_len = pack_q2_h8(h_w_bf16, rows, cols, h_h8_codes, h_h8_sc);
+
+    /* Explicit bounded device allocations (zero_copy = 0) */
+    uint16_t *d_w_bf16 = nullptr, *d_tcq_sc = nullptr, *d_q4_sc = nullptr, *d_h8_codes = nullptr, *d_h8_sc = nullptr;
+    float *d_x = nullptr, *d_xh = nullptr, *d_xh8 = nullptr, *d_y = nullptr;
+    uint8_t *d_xbt_buf = nullptr, *d_tcq_sym = nullptr, *d_tcq_st = nullptr, *d_q4_nib = nullptr;
+    uint8_t *d_xbt_lut = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_w_bf16, bf16_bytes));
+    CUDA_CHECK(cudaMalloc(&d_x, (size_t)cols * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xh, (size_t)cols * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xh8, (size_t)cols * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y, (size_t)rows * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xbt_buf, xbt_len));
+    CUDA_CHECK(cudaMalloc(&d_xbt_lut, 16u));
+    CUDA_CHECK(cudaMalloc(&d_tcq_sym, n_blocks * 16u));
+    CUDA_CHECK(cudaMalloc(&d_tcq_st, n_blocks));
+    CUDA_CHECK(cudaMalloc(&d_tcq_sc, n_blocks * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_q4_nib, n_blocks * 32u));
+    CUDA_CHECK(cudaMalloc(&d_q4_sc, n_blocks * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_h8_codes, n_blocks * 8u * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_h8_sc, n_blocks * sizeof(uint16_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_w_bf16, h_w_bf16, bf16_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_xh, h_xh, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_xbt_buf, h_xbt_buf, xbt_len, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_xbt_lut, h_xbt_buf + 16, 16u, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_tcq_sym, h_tcq_sym, n_blocks * 16u, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_tcq_st, h_tcq_st, n_blocks, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_tcq_sc, h_tcq_sc, n_blocks * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_q4_nib, h_q4_nib, n_blocks * 32u, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_q4_sc, h_q4_sc, n_blocks * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_h8_codes, h_h8_codes, n_blocks * 8u * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_h8_sc, h_h8_sc, n_blocks * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+    uint8_t *d_sm = d_xbt_buf + XBT1_HDR_BYTES;
+    uint8_t *d_nib = d_xbt_buf + nib_off;
+    uint8_t *d_exc = (exc_bytes > 0u) ? (d_xbt_buf + exc_off) : d_xbt_buf;
 
     int tpb = 256;
     int warps_per_blk = tpb / 32;
     int grid = (rows + warps_per_blk - 1) / warps_per_blk;
 
     /* Warmup + parity */
-    k_bf16_gemv_ref<<<grid, tpb>>>(y_ref, w_bf16, x, rows, cols);
-    k_xbt1_gemv<<<grid, tpb>>>(y_xbt, sm, nib, exc, lut, n_exc, x, rows, cols);
-    k_tcq8_gemv<<<grid, tpb>>>(y_tcq, tcq_sym, tcq_st, tcq_sc, g_tcq8_vals_d, g_tcq8_next_d, xh, rows, cols);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    k_bf16_gemv_ref<<<grid, tpb>>>(d_y, d_w_bf16, d_x, rows, cols);
+    CUDA_CHECK(cudaMemcpy(h_y_ref, d_y, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+    k_xbt1_gemv<<<grid, tpb>>>(d_y, d_sm, d_nib, d_exc, d_xbt_lut, n_exc, d_x, rows, cols);
+    CUDA_CHECK(cudaMemcpy(h_y_xbt, d_y, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+    k_tcq8_gemv<<<grid, tpb>>>(d_y, d_tcq_sym, d_tcq_st, d_tcq_sc, g_tcq8_vals_d, g_tcq8_next_d, d_xh, rows, cols);
+    CUDA_CHECK(cudaMemcpy(h_y_tcq, d_y, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+    k_q4_spear_gemv<<<grid, tpb>>>(d_y, d_q4_nib, d_q4_sc, d_x, rows, cols);
+    CUDA_CHECK(cudaMemcpy(h_y_q4, d_y, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+    k_h8_fwht64_vec<<<cols / 64, 32>>>(d_x, d_xh8, cols, H8_SEED);
+    k_q2_h8_gemv<<<grid, tpb>>>(d_y, d_h8_codes, d_h8_sc, g_h8_lut_d, d_xh8, rows, cols);
+    CUDA_CHECK(cudaMemcpy(h_y_h8, d_y, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
 
-    double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    double max_err = 0.0;
     for (int r = 0; r < rows; ++r) {
-        double e = fabs((double)y_xbt[r] - (double)y_ref[r]);
+        double e = fabs((double)h_y_xbt[r] - (double)h_y_ref[r]);
         if (e > max_err) max_err = e;
-        dot += (double)y_ref[r] * (double)y_tcq[r];
-        na += (double)y_ref[r] * (double)y_ref[r];
-        nb += (double)y_tcq[r] * (double)y_tcq[r];
     }
-    double tcq_cos = dot / sqrt(na * nb);
+    double tcq_cos = vec_cos(h_y_ref, h_y_tcq, rows);
+    double q4_cos = vec_cos(h_y_ref, h_y_q4, rows);
+    double h8_cos = vec_cos(h_y_ref, h_y_h8, rows);
 
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
     CUDA_CHECK(cudaEventCreate(&ev1));
-    float ms_bf16 = 0.0f, ms_xbt1 = 0.0f, ms_tcq8 = 0.0f;
+    float ms_bf16 = 0.0f, ms_xbt1 = 0.0f, ms_tcq8 = 0.0f, ms_q4 = 0.0f, ms_h8 = 0.0f;
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    for (int i = 0; i < iters; ++i) k_bf16_gemv_ref<<<grid, tpb>>>(y_ref, w_bf16, x, rows, cols);
-    CUDA_CHECK(cudaEventRecord(ev1));
-    CUDA_CHECK(cudaEventSynchronize(ev1));
-    CUDA_CHECK(cudaEventElapsedTime(&ms_bf16, ev0, ev1));
-    ms_bf16 /= (float)iters;
+    for (int i = 0; i < iters; ++i) k_bf16_gemv_ref<<<grid, tpb>>>(d_y, d_w_bf16, d_x, rows, cols);
+    CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_bf16, ev0, ev1)); ms_bf16 /= (float)iters;
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    for (int i = 0; i < iters; ++i) k_xbt1_gemv<<<grid, tpb>>>(y_xbt, sm, nib, exc, lut, n_exc, x, rows, cols);
-    CUDA_CHECK(cudaEventRecord(ev1));
-    CUDA_CHECK(cudaEventSynchronize(ev1));
-    CUDA_CHECK(cudaEventElapsedTime(&ms_xbt1, ev0, ev1));
-    ms_xbt1 /= (float)iters;
+    for (int i = 0; i < iters; ++i) k_xbt1_gemv<<<grid, tpb>>>(d_y, d_sm, d_nib, d_exc, d_xbt_lut, n_exc, d_x, rows, cols);
+    CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_xbt1, ev0, ev1)); ms_xbt1 /= (float)iters;
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    for (int i = 0; i < iters; ++i) k_tcq8_gemv<<<grid, tpb>>>(y_tcq, tcq_sym, tcq_st, tcq_sc, g_tcq8_vals_d, g_tcq8_next_d, xh, rows, cols);
-    CUDA_CHECK(cudaEventRecord(ev1));
-    CUDA_CHECK(cudaEventSynchronize(ev1));
-    CUDA_CHECK(cudaEventElapsedTime(&ms_tcq8, ev0, ev1));
-    ms_tcq8 /= (float)iters;
+    for (int i = 0; i < iters; ++i) k_tcq8_gemv<<<grid, tpb>>>(d_y, d_tcq_sym, d_tcq_st, d_tcq_sc, g_tcq8_vals_d, g_tcq8_next_d, d_xh, rows, cols);
+    CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_tcq8, ev0, ev1)); ms_tcq8 /= (float)iters;
 
-    double bf16_gbs = (double)bf16_bytes / ((double)ms_bf16 * 1e6);
-    double xbt1_eff = (double)bf16_bytes / ((double)ms_xbt1 * 1e6);
-    double tcq8_eff = (double)bf16_bytes / ((double)ms_tcq8 * 1e6);
+    CUDA_CHECK(cudaEventRecord(ev0));
+    for (int i = 0; i < iters; ++i) k_q4_spear_gemv<<<grid, tpb>>>(d_y, d_q4_nib, d_q4_sc, d_x, rows, cols);
+    CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_q4, ev0, ev1)); ms_q4 /= (float)iters;
 
-    printf("[SHAPE %dx%d] BF16=%.3fms (%.1f GB/s) | XBT1=%.3fms (%.1f eff-GB/s, %.2fx, ratio=%.3f, err=%.2e) | TCQ8=%.3fms (%.1f eff-GB/s, %.2fx, ratio=%.3f, cos=%.4f)\n",
-           rows, cols, ms_bf16, bf16_gbs,
-           ms_xbt1, xbt1_eff, ms_bf16 / ms_xbt1, (double)xbt_len / (double)bf16_bytes, max_err,
-           ms_tcq8, tcq8_eff, ms_bf16 / ms_tcq8, (double)tcq_len / (double)bf16_bytes, tcq_cos);
+    CUDA_CHECK(cudaEventRecord(ev0));
+    for (int i = 0; i < iters; ++i) {
+        k_h8_fwht64_vec<<<cols / 64, 32>>>(d_x, d_xh8, cols, H8_SEED);
+        k_q2_h8_gemv<<<grid, tpb>>>(d_y, d_h8_codes, d_h8_sc, g_h8_lut_d, d_xh8, rows, cols);
+    }
+    CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_h8, ev0, ev1)); ms_h8 /= (float)iters;
+
+    printf("[SHAPE %dx%d] BF16=%.3fms (%.1f GB/s) | XBT1=%.3fms (%.1f eff-GB/s, %.2fx, ratio=%.3f, err=%.2e) | TCQ8=%.3fms (%.1f eff-GB/s, %.2fx, ratio=%.3f, cos=%.4f) | Q4-SPEAR=%.3fms (%.1f eff-GB/s, %.2fx, ratio=%.3f, cos=%.4f) | Q2-H8=%.3fms (%.1f eff-GB/s, %.2fx, ratio=%.3f, cos=%.4f)\n",
+           rows, cols,
+           ms_bf16, (double)bf16_bytes / ((double)ms_bf16 * 1e6),
+           ms_xbt1, (double)bf16_bytes / ((double)ms_xbt1 * 1e6), ms_bf16 / ms_xbt1, (double)xbt_len / (double)bf16_bytes, max_err,
+           ms_tcq8, (double)bf16_bytes / ((double)ms_tcq8 * 1e6), ms_bf16 / ms_tcq8, (double)tcq_len / (double)bf16_bytes, tcq_cos,
+           ms_q4,   (double)bf16_bytes / ((double)ms_q4 * 1e6),   ms_bf16 / ms_q4,   (double)q4_len / (double)bf16_bytes,  q4_cos,
+           ms_h8,   (double)bf16_bytes / ((double)ms_h8 * 1e6),   ms_bf16 / ms_h8,   (double)h8_len / (double)bf16_bytes,  h8_cos);
 
     if (verify_all) {
-        if (max_err > 1e-3 || tcq_cos < 0.93) { fprintf(stderr, "PARITY FAIL\n"); exit(1); }
+        if (max_err > 1e-3 || tcq_cos < 0.93 || q4_cos < 0.99 || h8_cos < 0.95) {
+            fprintf(stderr, "PARITY FAIL (err=%.2e tcq=%.4f q4=%.4f h8=%.4f)\n", max_err, tcq_cos, q4_cos, h8_cos);
+            exit(1);
+        }
 
         /* B9: Lean 4 Bernstein cert GPU vs CPU */
-        float *yg = nullptr, *ys = nullptr;
-        CUDA_CHECK(cudaMallocManaged(&yg, (size_t)rows * sizeof(float)));
-        CUDA_CHECK(cudaMallocManaged(&ys, (size_t)rows * sizeof(float)));
-        k_bernstein_cert_act<<<(rows + 255) / 256, 256>>>(yg, ys, x, rows);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        float *d_yg = nullptr, *d_ys = nullptr;
+        float *h_yg = (float *)malloc((size_t)rows * sizeof(float));
+        float *h_ys = (float *)malloc((size_t)rows * sizeof(float));
+        CUDA_CHECK(cudaMalloc(&d_yg, (size_t)rows * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ys, (size_t)rows * sizeof(float)));
+        k_bernstein_cert_act<<<(rows + 255) / 256, 256>>>(d_yg, d_ys, d_x, rows);
+        CUDA_CHECK(cudaMemcpy(h_yg, d_yg, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ys, d_ys, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost));
         float max_act_err = 0.0f;
         for (int i = 0; i < rows; ++i) {
-            float eg = fabsf(yg[i] - cert_gelu_f32(x[i]));
-            float es = fabsf(ys[i] - cert_sigmoid_f32(x[i]));
+            float eg = fabsf(h_yg[i] - cert_gelu_f32(h_x[i]));
+            float es = fabsf(h_ys[i] - cert_sigmoid_f32(h_x[i]));
             if (eg > max_act_err) max_act_err = eg;
             if (es > max_act_err) max_act_err = es;
-            if (ys[i] < 0.0f || ys[i] > 1.0f) { fprintf(stderr, "SIGMOID OOB\n"); exit(1); }
+            if (h_ys[i] < 0.0f || h_ys[i] > 1.0f) { fprintf(stderr, "SIGMOID OOB\n"); exit(1); }
         }
         printf("[PASS] B9 Lean 4 Bernstein GPU==CPU: max_err=%.2e, sigmoid_cert in [0,1]\n", max_act_err);
-        CUDA_CHECK(cudaFree(yg)); CUDA_CHECK(cudaFree(ys));
+        CUDA_CHECK(cudaFree(d_yg)); CUDA_CHECK(cudaFree(d_ys));
+        free(h_yg); free(h_ys);
 
-        /* B4: Lazarus dual-CRC GPU page scan + blind GF(2) heal on unified memory */
+        /* B4: Lazarus dual-CRC GPU page scan + blind GF(2) heal (explicit H2D/D2H, zero_copy=0) */
         int n_pages = (int)((xbt_len + LAZ_PAGE_BYTES - 1u) / LAZ_PAGE_BYTES);
-        uint32_t *rc_arr = nullptr, *ri_arr = nullptr;
-        int *flist = nullptr, *fcnt = nullptr;
-        CUDA_CHECK(cudaMallocManaged(&rc_arr, (size_t)n_pages * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMallocManaged(&ri_arr, (size_t)n_pages * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMallocManaged(&flist, 64 * sizeof(int)));
-        CUDA_CHECK(cudaMallocManaged(&fcnt, sizeof(int)));
+        uint32_t *h_rc = (uint32_t *)malloc((size_t)n_pages * sizeof(uint32_t));
+        uint32_t *h_ri = (uint32_t *)malloc((size_t)n_pages * sizeof(uint32_t));
+        int h_flist[64], h_fcnt = 0;
+        uint32_t *d_rc = nullptr, *d_ri = nullptr;
+        int *d_flist = nullptr, *d_fcnt = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_rc, (size_t)n_pages * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_ri, (size_t)n_pages * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_flist, 64 * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_fcnt, sizeof(int)));
         for (int p = 0; p < n_pages; ++p) {
             size_t off = (size_t)p * LAZ_PAGE_BYTES;
             size_t plen = xbt_len - off; if (plen > LAZ_PAGE_BYTES) plen = LAZ_PAGE_BYTES;
-            rc_arr[p] = host_crc32c(xbt_buf + off, plen);
-            ri_arr[p] = host_crc32i(xbt_buf + off, plen);
+            h_rc[p] = host_crc32c(h_xbt_buf + off, plen);
+            h_ri[p] = host_crc32i(h_xbt_buf + off, plen);
         }
+        CUDA_CHECK(cudaMemcpy(d_rc, h_rc, (size_t)n_pages * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ri, h_ri, (size_t)n_pages * sizeof(uint32_t), cudaMemcpyHostToDevice));
         /* Inject 3 aligned 1/2/4-byte bursts */
-        xbt_buf[12] ^= 0x5Au;
-        if (n_pages > 2) { xbt_buf[LAZ_PAGE_BYTES + 40] ^= 0xAAu; xbt_buf[LAZ_PAGE_BYTES + 41] ^= 0x55u; }
+        h_xbt_buf[12] ^= 0x5Au;
+        if (n_pages > 2) { h_xbt_buf[LAZ_PAGE_BYTES + 40] ^= 0xAAu; h_xbt_buf[LAZ_PAGE_BYTES + 41] ^= 0x55u; }
         if (n_pages > 4) {
             size_t b = 3u * LAZ_PAGE_BYTES + 1024u;
-            xbt_buf[b+0]^=0xDE; xbt_buf[b+1]^=0xAD; xbt_buf[b+2]^=0xBE; xbt_buf[b+3]^=0xEF;
+            h_xbt_buf[b+0]^=0xDE; h_xbt_buf[b+1]^=0xAD; h_xbt_buf[b+2]^=0xBE; h_xbt_buf[b+3]^=0xEF;
         }
-        *fcnt = 0;
+        CUDA_CHECK(cudaMemcpy(d_xbt_buf, h_xbt_buf, xbt_len, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_fcnt, 0, sizeof(int)));
         int pgrid = (n_pages + 127) / 128;
         CUDA_CHECK(cudaEventRecord(ev0));
-        k_lazarus_crc_scan<<<pgrid, 128>>>(xbt_buf, xbt_len, rc_arr, ri_arr, n_pages, flist, fcnt, 64);
-        CUDA_CHECK(cudaEventRecord(ev1));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
+        k_lazarus_crc_scan<<<pgrid, 128>>>(d_xbt_buf, xbt_len, d_rc, d_ri, n_pages, d_flist, d_fcnt, 64);
+        CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaEventSynchronize(ev1));
         float ms_crc = 0.0f;
         CUDA_CHECK(cudaEventElapsedTime(&ms_crc, ev0, ev1));
+        CUDA_CHECK(cudaMemcpy(&h_fcnt, d_fcnt, sizeof(int), cudaMemcpyDeviceToHost));
+        if (h_fcnt > 64) h_fcnt = 64;
+        if (h_fcnt > 0) CUDA_CHECK(cudaMemcpy(h_flist, d_flist, (size_t)h_fcnt * sizeof(int), cudaMemcpyDeviceToHost));
         int healed = 0;
-        for (int fi = 0; fi < *fcnt; ++fi) {
-            int p = flist[fi];
+        for (int fi = 0; fi < h_fcnt; ++fi) {
+            int p = h_flist[fi];
             size_t off = (size_t)p * LAZ_PAGE_BYTES;
             size_t plen = xbt_len - off; if (plen > LAZ_PAGE_BYTES) plen = LAZ_PAGE_BYTES;
-            if (host_lazarus_heal_page(xbt_buf + off, plen, rc_arr[p], ri_arr[p]) == 1) healed++;
+            if (host_lazarus_heal_page(h_xbt_buf + off, plen, h_rc[p], h_ri[p]) == 1) healed++;
         }
-        *fcnt = 0;
-        k_lazarus_crc_scan<<<pgrid, 128>>>(xbt_buf, xbt_len, rc_arr, ri_arr, n_pages, flist, fcnt, 64);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        if (*fcnt != 0 || healed < 1) { fprintf(stderr, "LAZARUS HEAL FAIL\n"); exit(1); }
+        CUDA_CHECK(cudaMemcpy(d_xbt_buf, h_xbt_buf, xbt_len, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_fcnt, 0, sizeof(int)));
+        k_lazarus_crc_scan<<<pgrid, 128>>>(d_xbt_buf, xbt_len, d_rc, d_ri, n_pages, d_flist, d_fcnt, 64);
+        CUDA_CHECK(cudaMemcpy(&h_fcnt, d_fcnt, sizeof(int), cudaMemcpyDeviceToHost));
+        if (h_fcnt != 0 || healed < 1) { fprintf(stderr, "LAZARUS HEAL FAIL\n"); exit(1); }
         /* Negative control: 5-byte burst must fail healing */
-        for (int k = 0; k < 5; ++k) xbt_buf[64 + k] ^= 0x77u;
-        int rc_5b = host_lazarus_heal_page(xbt_buf, xbt_len < LAZ_PAGE_BYTES ? xbt_len : LAZ_PAGE_BYTES, rc_arr[0], ri_arr[0]);
+        for (int k = 0; k < 5; ++k) h_xbt_buf[64 + k] ^= 0x77u;
+        int rc_5b = host_lazarus_heal_page(h_xbt_buf, xbt_len < LAZ_PAGE_BYTES ? xbt_len : LAZ_PAGE_BYTES, h_rc[0], h_ri[0]);
         if (rc_5b != -1) { fprintf(stderr, "5B NEG CTRL FAIL\n"); exit(1); }
-        for (int k = 0; k < 5; ++k) xbt_buf[64 + k] ^= 0x77u;
+        for (int k = 0; k < 5; ++k) h_xbt_buf[64 + k] ^= 0x77u;
         printf("[PASS] B4 Lazarus GPU dual-CRC scan: %.1f GB/s (%d pages), %d/%d bursts healed, 5B rejected\n",
                (double)xbt_len / ((double)ms_crc * 1e6), n_pages, healed, healed);
-        CUDA_CHECK(cudaFree(rc_arr)); CUDA_CHECK(cudaFree(ri_arr));
-        CUDA_CHECK(cudaFree(flist)); CUDA_CHECK(cudaFree(fcnt));
+        CUDA_CHECK(cudaFree(d_rc)); CUDA_CHECK(cudaFree(d_ri));
+        CUDA_CHECK(cudaFree(d_flist)); CUDA_CHECK(cudaFree(d_fcnt));
+        free(h_rc); free(h_ri);
 
         /* B6: Freivalds F_{2^61-1} GPU == CPU */
-        uint64_t *d_tag = nullptr;
-        CUDA_CHECK(cudaMallocManaged(&d_tag, sizeof(uint64_t)));
+        uint64_t *d_tag = nullptr, h_d_tag = 0ULL;
+        CUDA_CHECK(cudaMalloc(&d_tag, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemcpy(d_y, h_y_xbt, (size_t)rows * sizeof(float), cudaMemcpyHostToDevice));
         const uint64_t fseed = 0x58564D4345525431ULL;
-        k_freivalds61_tag<<<1, 1>>>(y_xbt, rows, fseed, d_tag);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        k_freivalds61_tag<<<1, 1>>>(d_y, rows, fseed, d_tag);
+        CUDA_CHECK(cudaMemcpy(&h_d_tag, d_tag, sizeof(uint64_t), cudaMemcpyDeviceToHost));
         uint64_t h_tag = 0ULL, r = (fseed ^ 0x9E3779B97F4A7C15ULL) % M61, pr = 1ULL;
         if (r == 0ULL) r = 1315423911ULL;
         for (int i = 0; i < rows; ++i) {
-            h_tag = addmod61(h_tag, mulmod61((uint64_t)f32_to_u32(y_xbt[i]) + 1ULL, pr));
+            h_tag = addmod61(h_tag, mulmod61((uint64_t)f32_to_u32(h_y_xbt[i]) + 1ULL, pr));
             pr = mulmod61(pr, r);
         }
-        if (h_tag != *d_tag) { fprintf(stderr, "FREIVALDS MISMATCH\n"); exit(1); }
+        if (h_tag != h_d_tag) { fprintf(stderr, "FREIVALDS MISMATCH\n"); exit(1); }
         printf("[PASS] B6 Freivalds F_{2^61-1} GPU==CPU: tag=%016" PRIx64 " (EXACT)\n", h_tag);
         CUDA_CHECK(cudaFree(d_tag));
     }
 
     CUDA_CHECK(cudaEventDestroy(ev0)); CUDA_CHECK(cudaEventDestroy(ev1));
-    CUDA_CHECK(cudaFree(w_bf16)); CUDA_CHECK(cudaFree(x)); CUDA_CHECK(cudaFree(xh));
-    CUDA_CHECK(cudaFree(y_ref)); CUDA_CHECK(cudaFree(y_xbt)); CUDA_CHECK(cudaFree(y_tcq));
-    CUDA_CHECK(cudaFree(xbt_buf)); CUDA_CHECK(cudaFree(tcq_sym));
-    CUDA_CHECK(cudaFree(tcq_st)); CUDA_CHECK(cudaFree(tcq_sc));
+    CUDA_CHECK(cudaFree(d_w_bf16)); CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_xh)); CUDA_CHECK(cudaFree(d_xh8)); CUDA_CHECK(cudaFree(d_y));
+    CUDA_CHECK(cudaFree(d_xbt_buf)); CUDA_CHECK(cudaFree(d_xbt_lut));
+    CUDA_CHECK(cudaFree(d_tcq_sym)); CUDA_CHECK(cudaFree(d_tcq_st)); CUDA_CHECK(cudaFree(d_tcq_sc));
+    CUDA_CHECK(cudaFree(d_q4_nib)); CUDA_CHECK(cudaFree(d_q4_sc));
+    CUDA_CHECK(cudaFree(d_h8_codes)); CUDA_CHECK(cudaFree(d_h8_sc));
+    free(h_w_bf16); free(h_x); free(h_xh);
+    free(h_y_ref); free(h_y_xbt); free(h_y_tcq); free(h_y_q4); free(h_y_h8);
+    free(h_xbt_buf); free(h_tcq_sym); free(h_tcq_st); free(h_tcq_sc);
+    free(h_q4_nib); free(h_q4_sc); free(h_h8_codes); free(h_h8_sc);
 }
 
 int main(void) {
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    int cma = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&cma, cudaDevAttrConcurrentManagedAccess, 0));
-    printf("=== XVM v6 + XVM-CERT CUDA (DGX Spark / Blackwell) ===\n");
-    printf("GPU: %s | sm_%d%d | SMs=%d | mem=%.1f GiB | concurrentManagedAccess=%d\n",
+    printf("=== XVM v6 + XVM-CERT CUDA (DGX Spark / Blackwell, zero_copy=0) ===\n");
+    printf("GPU: %s | sm_%d%d | SMs=%d | mem=%.1f GiB | zero_copy=0\n",
            prop.name, prop.major, prop.minor, prop.multiProcessorCount,
-           (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0), cma);
+           (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
 
     lazarus_init();
     tcq8_init();
+    h8_init();
 
     run_shape(1024, 1024, 100, 1);
     run_shape(4096, 4096, 200, 0);
     run_shape(8192, 8192, 100, 0);
     CUDA_CHECK(cudaFree(g_tcq8_vals_d));
     CUDA_CHECK(cudaFree(g_tcq8_next_d));
+    CUDA_CHECK(cudaFree(g_h8_lut_d));
     printf("XVM-V6-DGX-SPARK: ALL CHECKS PASS\n");
     return 0;
 }

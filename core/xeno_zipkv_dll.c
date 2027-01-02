@@ -226,3 +226,62 @@ XENO_ZKV_API int xeno_zipkv_attend_bnb_nibble12_f32_api(
         q, pages, boxes, n_pages, head_dim, k_cb, v_cb, scale, eps_cert, out, stats_out
     );
 }
+
+XENO_ZKV_API int xeno_fragpack_bf16_encode_api(
+    const uint16_t *in,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    const XenoSplitZipBf16Codebook *cb,
+    uint8_t *codes_out,
+    uint8_t *sm_out,
+    uint32_t *esc_pos_out,
+    uint8_t *esc_exp_out,
+    size_t esc_cap,
+    size_t *esc_count_out
+) {
+    return xeno_fragpack_bf16_encode(
+        in, n_tokens, head_dim, cb, codes_out, sm_out, esc_pos_out, esc_exp_out, esc_cap, esc_count_out
+    );
+}
+
+XENO_ZKV_API int xeno_fragpack_bf16_decode_api(
+    const uint8_t *codes,
+    const uint8_t *sm,
+    const uint32_t *esc_pos,
+    const uint8_t *esc_exp,
+    size_t esc_count,
+    const XenoSplitZipBf16Codebook *cb,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint16_t *out
+) {
+    return xeno_fragpack_bf16_decode(
+        codes, sm, esc_pos, esc_exp, esc_count, cb, n_tokens, head_dim, out
+    );
+}
+
+XENO_ZKV_API int xeno_fragpack_attend_f32_api(
+    const float *q,
+    const uint8_t *k_codes,
+    const uint8_t *k_sm,
+    const uint32_t *k_esc_pos,
+    const uint8_t *k_esc_exp,
+    size_t k_esc_count,
+    const XenoSplitZipBf16Codebook *k_cb,
+    const uint8_t *v_codes,
+    const uint8_t *v_sm,
+    const uint32_t *v_esc_pos,
+    const uint8_t *v_esc_exp,
+    size_t v_esc_count,
+    const XenoSplitZipBf16Codebook *v_cb,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    float scale,
+    float *out
+) {
+    return xeno_fragpack_attend_f32(
+        q, k_codes, k_sm, k_esc_pos, k_esc_exp, k_esc_count, k_cb,
+        v_codes, v_sm, v_esc_pos, v_esc_exp, v_esc_count, v_cb,
+        n_tokens, head_dim, scale, out
+    );
+}
