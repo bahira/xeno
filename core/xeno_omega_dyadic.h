@@ -304,9 +304,137 @@ static inline int xeno_omega_support_cert_topp(
 
 typedef double (*xeno_omega_eval_fn)(uint32_t idx, void *ctx);
 
-/* Lazy exact categorical sampler (zero log(), 100% identical to full CDF draw):
- * finds the unique index j such that cum[j-1] <= u * total < cum[j] for ALL
- * non-negative weights w in [lo, hi], lazily evaluating highest-gap entries. */
+typedef struct {
+    double   gap;
+    uint32_t idx;
+} XenoOmegaGapNode;
+
+static inline void xeno_omega_bit_build(double *bit, const double *arr, uint32_t n) {
+    bit[0] = 0.0;
+    for (uint32_t i = 1u; i <= n; ++i) bit[i] = 0.0;
+    for (uint32_t i = 1u; i <= n; ++i) {
+        double val = (arr[i - 1u] >= 0.0 && isfinite(arr[i - 1u])) ? arr[i - 1u] : 0.0;
+        bit[i] += val;
+        uint32_t p = i + (i & (0u - i));
+        if (p <= n) bit[p] += bit[i];
+    }
+}
+
+static inline void xeno_omega_bit_add(double *bit, uint32_t n, uint32_t idx, double delta) {
+    if (delta == 0.0) return;
+    for (uint32_t i = idx + 1u; i <= n; i += (i & (0u - i))) {
+        bit[i] += delta;
+    }
+}
+
+static inline double xeno_omega_bit_sum(const double *bit, uint32_t k) {
+    double s = 0.0;
+    for (uint32_t i = k; i > 0u; i -= (i & (0u - i))) {
+        s += bit[i];
+    }
+    return s;
+}
+
+/* Largest k in [0, n] such that sum_{i=0}^{k-1} (w_a * a[i] + w_b * b[i]) <= thr. */
+static inline uint32_t xeno_omega_bit_lift_combo(
+    const double *bit_a,
+    const double *bit_b,
+    uint32_t      n,
+    uint32_t      high_bit,
+    double        w_a,
+    double        w_b,
+    double        thr
+) {
+    uint32_t pos = 0u;
+    double acc = 0.0;
+    for (uint32_t step = high_bit; step > 0u; step >>= 1) {
+        uint32_t next = pos + step;
+        if (next <= n) {
+            double v = w_a * bit_a[next] + w_b * bit_b[next];
+            if (v < 0.0) v = 0.0;
+            if (acc + v <= thr) {
+                acc += v;
+                pos = next;
+            }
+        }
+    }
+    return pos;
+}
+
+/* Largest k in [0, n] such that sum_{i=0}^{k-1} arr[i] <= thr. */
+static inline uint32_t xeno_omega_bit_lift_single(
+    const double *bit,
+    uint32_t      n,
+    uint32_t      high_bit,
+    double        thr
+) {
+    uint32_t pos = 0u;
+    double acc = 0.0;
+    for (uint32_t step = high_bit; step > 0u; step >>= 1) {
+        uint32_t next = pos + step;
+        if (next <= n) {
+            double v = bit[next];
+            if (v < 0.0) v = 0.0;
+            if (acc + v <= thr) {
+                acc += v;
+                pos = next;
+            }
+        }
+    }
+    return pos;
+}
+
+static inline void xeno_omega_seg_update(
+    XenoOmegaGapNode *seg,
+    uint32_t          seg_m,
+    uint32_t          idx,
+    double            gap
+) {
+    uint32_t k = seg_m + idx;
+    seg[k].gap = gap;
+    seg[k].idx = idx;
+    for (k >>= 1; k >= 1u; k >>= 1) {
+        XenoOmegaGapNode l = seg[k << 1];
+        XenoOmegaGapNode r = seg[(k << 1) | 1u];
+        seg[k] = (l.gap >= r.gap) ? l : r;
+    }
+}
+
+/* Returns argmax_{i in [ql, qr]} gap[i], or -1 if max gap <= 0.0. */
+static inline int xeno_omega_seg_query(
+    const XenoOmegaGapNode *seg,
+    uint32_t                seg_m,
+    uint32_t                ql,
+    uint32_t                qr,
+    uint32_t                n
+) {
+    XenoOmegaGapNode best = {0.0, n};
+    uint32_t l = seg_m + ql;
+    uint32_t r = seg_m + qr;
+    while (l <= r) {
+        if (l & 1u) {
+            if (seg[l].gap > best.gap ||
+                (seg[l].gap == best.gap && seg[l].gap > 0.0 && seg[l].idx < best.idx)) {
+                best = seg[l];
+            }
+            l++;
+        }
+        if (!(r & 1u)) {
+            if (seg[r].gap > best.gap ||
+                (seg[r].gap == best.gap && seg[r].gap > 0.0 && seg[r].idx < best.idx)) {
+                best = seg[r];
+            }
+            r--;
+        }
+        l >>= 1;
+        r >>= 1;
+    }
+    return (best.gap > 0.0) ? (int)best.idx : -1;
+}
+
+/* Lazy exact categorical sampler v2 (O(log V) Fenwick + iterative max-gap segtree,
+ * zero log(), 100% identical to full CDF draw): finds the unique index j such that
+ * cum[j-1] <= u * total < cum[j] for ALL non-negative weights w in [lo, hi]. */
 static inline int xeno_omega_envelope_sample(
     const double      *lo_in,
     const double      *hi_in,
@@ -320,110 +448,190 @@ static inline int xeno_omega_envelope_sample(
     if (!lo_in || !hi_in || !eval_fn || !out_idx || n == 0u) return -1;
     if (!(u_unit >= 0.0 && u_unit < 1.0)) return -1;
 
-    double *lo = (double *)malloc((size_t)n * sizeof(double));
-    double *hi = (double *)malloc((size_t)n * sizeof(double));
-    double *pre_lo = (double *)malloc(((size_t)n + 1u) * sizeof(double));
-    double *pre_hi = (double *)malloc(((size_t)n + 1u) * sizeof(double));
-    if (!lo || !hi || !pre_lo || !pre_hi) {
-        free(lo); free(hi); free(pre_lo); free(pre_hi);
+    if (n == 1u) {
+        *out_idx = 0u;
+        if (out_evals) *out_evals = 0u;
+        return 0;
+    }
+
+    if (n > (1u << 30)) return -2;
+    uint32_t seg_m = 1u;
+    while (seg_m < n) seg_m <<= 1;
+    uint32_t high_bit = 1u;
+    while ((high_bit << 1) <= n) high_bit <<= 1;
+
+    size_t dbl_cnt = (size_t)n * 4u + 2u;
+    double *dbl_buf = (double *)malloc(dbl_cnt * sizeof(double));
+    XenoOmegaGapNode *seg = (XenoOmegaGapNode *)malloc((size_t)(seg_m << 1) * sizeof(XenoOmegaGapNode));
+    if (!dbl_buf || !seg) {
+        free(dbl_buf);
+        free(seg);
         return -2;
     }
-    memcpy(lo, lo_in, (size_t)n * sizeof(double));
-    memcpy(hi, hi_in, (size_t)n * sizeof(double));
 
+    double *lo = dbl_buf;
+    double *hi = lo + n;
+    double *bit_lo = hi + n;
+    double *bit_hi = bit_lo + ((size_t)n + 1u);
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        double lv = (lo_in[i] >= 0.0 && isfinite(lo_in[i])) ? lo_in[i] : 0.0;
+        double hv = (hi_in[i] >= lv && isfinite(hi_in[i])) ? hi_in[i] : lv;
+        lo[i] = lv;
+        hi[i] = hv;
+        seg[seg_m + i].gap = hv - lv;
+        seg[seg_m + i].idx = i;
+    }
+    for (uint32_t i = n; i < seg_m; ++i) {
+        seg[seg_m + i].gap = 0.0;
+        seg[seg_m + i].idx = n;
+    }
+    seg[0].gap = 0.0;
+    seg[0].idx = n;
+    for (uint32_t k = seg_m - 1u; k >= 1u; --k) {
+        XenoOmegaGapNode l = seg[k << 1];
+        XenoOmegaGapNode r = seg[(k << 1) | 1u];
+        seg[k] = (l.gap >= r.gap) ? l : r;
+    }
+
+    xeno_omega_bit_build(bit_lo, lo, n);
+    xeno_omega_bit_build(bit_hi, hi, n);
+
+    const double one_m_u = 1.0 - u_unit;
     uint32_t evals = 0u;
     int rc = 0;
 
     for (;;) {
-        pre_lo[0] = 0.0;
-        pre_hi[0] = 0.0;
-        for (uint32_t i = 0u; i < n; ++i) {
-            pre_lo[i + 1u] = pre_lo[i] + lo[i];
-            pre_hi[i + 1u] = pre_hi[i] + hi[i];
-        }
-        double tot_lo = pre_lo[n];
-        double tot_hi = pre_hi[n];
+        double tot_lo = xeno_omega_bit_sum(bit_lo, n);
+        double tot_hi = xeno_omega_bit_sum(bit_hi, n);
+        if (tot_lo < 0.0) tot_lo = 0.0;
+        if (tot_hi < tot_lo) tot_hi = tot_lo;
         if (tot_hi <= 0.0) {
             *out_idx = 0u;
             break;
         }
 
-        /* Find unique certified index j and feasible bracket [first_f, last_f]. */
-        int found = -1;
-        uint32_t first_f = n;
-        uint32_t last_f = 0u;
-        for (uint32_t j = 0u; j < n; ++j) {
-            double p_lo_prev = pre_lo[j];
-            double p_hi_prev = pre_hi[j];
-            double s_lo_j = tot_lo - pre_lo[j];
-            double s_hi_j1 = tot_hi - pre_hi[j + 1u];
-            double p_lo_j = pre_lo[j + 1u];
-            double p_hi_j = pre_hi[j + 1u];
-            double s_lo_j1 = tot_lo - pre_lo[j + 1u];
-
-            int left_ok = (p_hi_prev <= u_unit * (p_hi_prev + s_lo_j));
-            int right_ok = (p_lo_j > u_unit * (p_lo_j + s_hi_j1));
-            if (left_ok && right_ok) {
-                found = (int)j;
+        if (u_unit == 0.0) {
+            /* Exact u == 0 draw: first index with strictly positive weight. */
+            uint32_t cand = xeno_omega_bit_lift_single(bit_hi, n, high_bit, 0.0);
+            while (cand > 0u && xeno_omega_bit_sum(bit_hi, cand) > 0.0) cand--;
+            while (cand < n && xeno_omega_bit_sum(bit_hi, cand + 1u) <= 0.0) cand++;
+            if (cand >= n) {
+                *out_idx = 0u;
                 break;
             }
-            int strictly_left = (p_hi_j <= u_unit * (p_hi_j + s_lo_j1));
-            int strictly_right = (j > 0u && p_lo_prev > u_unit * (p_lo_prev + (tot_hi - pre_hi[j])));
-            if (!strictly_left && !strictly_right) {
-                if (j < first_f) first_f = j;
-                if (j > last_f) last_f = j;
+            if (lo[cand] > 0.0 || hi[cand] <= lo[cand]) {
+                *out_idx = cand;
+                break;
             }
-        }
-        if (found >= 0) {
-            *out_idx = (uint32_t)found;
-            break;
+            double v = eval_fn(cand, ctx);
+            if (v < 0.0 || !isfinite(v)) v = 0.0;
+            double old_lo = lo[cand];
+            double old_hi = hi[cand];
+            lo[cand] = v;
+            hi[cand] = v;
+            if ((old_lo > 0.0 && v < 1e-3 * old_lo) || (old_hi > 0.0 && v < 1e-3 * old_hi)) {
+                xeno_omega_bit_build(bit_lo, lo, n);
+                xeno_omega_bit_build(bit_hi, hi, n);
+            } else {
+                xeno_omega_bit_add(bit_lo, n, cand, v - old_lo);
+                xeno_omega_bit_add(bit_hi, n, cand, v - old_hi);
+            }
+            xeno_omega_seg_update(seg, seg_m, cand, 0.0);
+            evals++;
+            continue;
         }
 
-        /* Pick highest-gap index inside feasible bracket first; if all exact,
-         * tighten the largest-gap entry globally so total converges deterministically. */
+        const double slack = 1e-12 * (tot_hi + 1.0);
+        const double thr_l = u_unit * tot_lo;
+        const double thr_r = u_unit * tot_hi;
+
+        /* O(log n) monotonic binary lifts for feasible bracket [first_f, last_f]:
+         *   first_f: smallest j with (1-u)*pre_hi[j+1] + u*pre_lo[j+1] > u*tot_lo
+         *   last_f:  largest  j with (1-u)*pre_lo[j]   + u*pre_hi[j]   <= u*tot_hi */
+        uint32_t first_f = xeno_omega_bit_lift_combo(bit_hi, bit_lo, n, high_bit, one_m_u, u_unit, thr_l);
+        uint32_t k_last = xeno_omega_bit_lift_combo(bit_lo, bit_hi, n, high_bit, one_m_u, u_unit, thr_r);
+        uint32_t last_f = (k_last < n) ? k_last : (n - 1u);
+
+        /* Boundary verification via separate prefix sums (never skip a feasible index). */
+        while (first_f > 0u) {
+            double ph = xeno_omega_bit_sum(bit_hi, first_f);
+            double pl = xeno_omega_bit_sum(bit_lo, first_f);
+            double s_lo = tot_lo - pl;
+            if (s_lo < 0.0) s_lo = 0.0;
+            if (ph + slack <= u_unit * (ph + s_lo)) break;
+            first_f--;
+        }
+        while (last_f + 1u < n) {
+            double pl = xeno_omega_bit_sum(bit_lo, last_f + 1u);
+            double ph = xeno_omega_bit_sum(bit_hi, last_f + 1u);
+            double s_hi = tot_hi - ph;
+            if (s_hi < 0.0) s_hi = 0.0;
+            if (pl > u_unit * (pl + s_hi) + slack) break;
+            last_f++;
+        }
+
+        /* Conservative FP rounding guard before certifying cand = first_f. */
+        if (first_f == last_f && first_f < n) {
+            uint32_t cand = first_f;
+            double p_hi_prev = xeno_omega_bit_sum(bit_hi, cand);
+            double p_lo_prev = xeno_omega_bit_sum(bit_lo, cand);
+            double p_lo_j = p_lo_prev + lo[cand];
+            double p_hi_j = p_hi_prev + hi[cand];
+            double s_lo_j = tot_lo - p_lo_prev;
+            double s_hi_j1 = tot_hi - p_hi_j;
+            if (s_lo_j < 0.0) s_lo_j = 0.0;
+            if (s_hi_j1 < 0.0) s_hi_j1 = 0.0;
+            int left_ok_cons = (p_hi_prev == 0.0) || (p_hi_prev + slack <= u_unit * (p_hi_prev + s_lo_j));
+            int right_ok_cons = (p_lo_j > u_unit * (p_lo_j + s_hi_j1) + slack) ||
+                                (cand == n - 1u && p_lo_j > 0.0);
+            if (left_ok_cons && right_ok_cons) {
+                *out_idx = cand;
+                break;
+            }
+        }
+
+        /* Pick highest-gap index in [first_f, last_f] via segment tree in O(log n),
+         * falling back to global root seg[1] if range gap == 0.0. */
         int pick = -1;
-        double best_gap = 0.0;
         if (first_f <= last_f && first_f < n) {
-            for (uint32_t i = first_f; i <= last_f; ++i) {
-                double g = hi[i] - lo[i];
-                if (g > best_gap) {
-                    best_gap = g;
-                    pick = (int)i;
-                }
-            }
+            pick = xeno_omega_seg_query(seg, seg_m, first_f, last_f, n);
+        }
+        if (pick < 0 && seg[1].gap > 0.0) {
+            pick = (int)seg[1].idx;
         }
         if (pick < 0) {
-            for (uint32_t i = 0u; i < n; ++i) {
-                double g = hi[i] - lo[i];
-                if (g > best_gap) {
-                    best_gap = g;
-                    pick = (int)i;
-                }
-            }
-        }
-        if (pick < 0) {
-            /* Fully evaluated fallback (first j with cum[j] > u * total). */
+            /* All gaps == 0.0: exact final draw via bit_lo (no slack). */
             double thr = u_unit * tot_lo;
-            uint32_t res = n - 1u;
-            for (uint32_t j = 0u; j < n; ++j) {
-                if (pre_lo[j + 1u] > thr) {
-                    res = j;
-                    break;
-                }
-            }
+            uint32_t res = xeno_omega_bit_lift_single(bit_lo, n, high_bit, thr);
+            while (res > 0u && xeno_omega_bit_sum(bit_lo, res) > thr) res--;
+            while (res + 1u < n && xeno_omega_bit_sum(bit_lo, res + 1u) <= thr) res++;
+            if (res >= n) res = n - 1u;
             *out_idx = res;
             break;
         }
 
-        double v = eval_fn((uint32_t)pick, ctx);
+        uint32_t pidx = (uint32_t)pick;
+        double v = eval_fn(pidx, ctx);
         if (v < 0.0 || !isfinite(v)) v = 0.0;
-        lo[pick] = v;
-        hi[pick] = v;
+        double old_lo = lo[pidx];
+        double old_hi = hi[pidx];
+        lo[pidx] = v;
+        hi[pidx] = v;
+        if ((old_lo > 0.0 && v < 1e-3 * old_lo) || (old_hi > 0.0 && v < 1e-3 * old_hi)) {
+            xeno_omega_bit_build(bit_lo, lo, n);
+            xeno_omega_bit_build(bit_hi, hi, n);
+        } else {
+            xeno_omega_bit_add(bit_lo, n, pidx, v - old_lo);
+            xeno_omega_bit_add(bit_hi, n, pidx, v - old_hi);
+        }
+        xeno_omega_seg_update(seg, seg_m, pidx, 0.0);
         evals++;
     }
 
     if (out_evals) *out_evals = evals;
-    free(lo); free(hi); free(pre_lo); free(pre_hi);
+    free(dbl_buf);
+    free(seg);
     return rc;
 }
 

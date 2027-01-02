@@ -153,12 +153,10 @@ static inline XenoThermoHeapItem xeno_thermo_heap_pop(XenoThermoMaxHeap *h) {
 static inline void xeno_thermo_attn_free(XenoThermoAttnIndex *idx) {
     if (!idx) return;
     if (idx->pages) {
-        for (uint32_t p = 0u; p < idx->n_pages; ++p) {
-            free(idx->pages[p].k_min);
-            free(idx->pages[p].k_max);
-            free(idx->pages[p].k_cen);
-            free(idx->pages[p].v_min);
-            free(idx->pages[p].v_max);
+        if (idx->n_pages > 0u) {
+            /* Contiguous slabs rooted at pages[0].k_min and pages[0].v_min. */
+            free(idx->pages[0].k_min);
+            free(idx->pages[0].v_min);
         }
         free(idx->pages);
     }
@@ -180,50 +178,59 @@ static inline int xeno_thermo_attn_build(
         return -1;
     }
     memset(idx, 0, sizeof(*idx));
+    uint32_t n_pages = (n + page_size - 1u) / page_size;
+    size_t k_stride = (size_t)d_k * 3u;
+    size_t v_stride = (size_t)d_v * 2u;
+    if ((size_t)n > (SIZE_MAX / sizeof(float)) / (size_t)d_k ||
+        (size_t)n > (SIZE_MAX / sizeof(float)) / (size_t)d_v ||
+        (size_t)n_pages > (SIZE_MAX / sizeof(float)) / k_stride ||
+        (size_t)n_pages > (SIZE_MAX / sizeof(float)) / v_stride) {
+        return -2;
+    }
+
     idx->n = n;
     idx->d_k = d_k;
     idx->d_v = d_v;
     idx->page_size = page_size;
-    idx->n_pages = (n + page_size - 1u) / page_size;
+    idx->n_pages = n_pages;
 
     idx->K = (float *)malloc((size_t)n * (size_t)d_k * sizeof(float));
     idx->V = (float *)malloc((size_t)n * (size_t)d_v * sizeof(float));
-    idx->pages = (XenoThermoAttnPage *)calloc((size_t)idx->n_pages, sizeof(XenoThermoAttnPage));
-    if (!idx->K || !idx->V || !idx->pages) {
+    idx->pages = (XenoThermoAttnPage *)calloc((size_t)n_pages, sizeof(XenoThermoAttnPage));
+    float *k_slab = (float *)malloc((size_t)n_pages * k_stride * sizeof(float));
+    float *v_slab = (float *)malloc((size_t)n_pages * v_stride * sizeof(float));
+    double *cen_d = (double *)malloc((size_t)d_k * sizeof(double));
+    if (!idx->K || !idx->V || !idx->pages || !k_slab || !v_slab || !cen_d) {
+        free(k_slab);
+        free(v_slab);
+        free(cen_d);
         xeno_thermo_attn_free(idx);
         return -2;
     }
     memcpy(idx->K, K, (size_t)n * (size_t)d_k * sizeof(float));
     memcpy(idx->V, V, (size_t)n * (size_t)d_v * sizeof(float));
 
-    for (uint32_t p = 0u; p < idx->n_pages; ++p) {
+    for (uint32_t p = 0u; p < n_pages; ++p) {
         XenoThermoAttnPage *pg = &idx->pages[p];
         pg->start = p * page_size;
         pg->len = (pg->start + page_size <= n) ? page_size : (n - pg->start);
-        pg->k_min = (float *)malloc((size_t)d_k * sizeof(float));
-        pg->k_max = (float *)malloc((size_t)d_k * sizeof(float));
-        pg->k_cen = (float *)malloc((size_t)d_k * sizeof(float));
-        pg->v_min = (float *)malloc((size_t)d_v * sizeof(float));
-        pg->v_max = (float *)malloc((size_t)d_v * sizeof(float));
-        if (!pg->k_min || !pg->k_max || !pg->k_cen || !pg->v_min || !pg->v_max) {
-            xeno_thermo_attn_free(idx);
-            return -2;
-        }
+        pg->k_min = k_slab + (size_t)p * k_stride;
+        pg->k_max = pg->k_min + d_k;
+        pg->k_cen = pg->k_max + d_k;
+        pg->v_min = v_slab + (size_t)p * v_stride;
+        pg->v_max = pg->v_min + d_v;
+
         for (uint32_t d = 0u; d < d_k; ++d) {
             pg->k_min[d] = FLT_MAX;
             pg->k_max[d] = -FLT_MAX;
             pg->k_cen[d] = 0.0f;
+            cen_d[d] = 0.0;
         }
         for (uint32_t d = 0u; d < d_v; ++d) {
             pg->v_min[d] = FLT_MAX;
             pg->v_max[d] = -FLT_MAX;
         }
         double inv_len = 1.0 / (double)pg->len;
-        double *cen_d = (double *)calloc((size_t)d_k, sizeof(double));
-        if (!cen_d) {
-            xeno_thermo_attn_free(idx);
-            return -2;
-        }
         double v_abs_max = 0.0;
         for (uint32_t t = 0u; t < pg->len; ++t) {
             const float *kt = idx->K + (size_t)(pg->start + t) * (size_t)d_k;
@@ -245,7 +252,6 @@ static inline int xeno_thermo_attn_build(
         for (uint32_t d = 0u; d < d_k; ++d) {
             pg->k_cen[d] = (float)(cen_d[d] * inv_len);
         }
-        free(cen_d);
         double max_r2 = 0.0;
         for (uint32_t t = 0u; t < pg->len; ++t) {
             const float *kt = idx->K + (size_t)(pg->start + t) * (size_t)d_k;
@@ -259,85 +265,34 @@ static inline int xeno_thermo_attn_build(
         pg->k_rad = sqrt(max_r2) * (1.0 + 1e-12) + 1e-12;
         pg->v_abs_max = v_abs_max;
     }
+    free(cen_d);
     return 0;
 }
 
-static inline int xeno_thermo_compute_bounds_log(
-    const uint8_t *expanded,
-    const double  *page_log_zlo,
-    const double  *page_log_zhi,
-    const double  *page_m_ex,
-    const double  *page_z_ex,
-    const double  *page_num_ex,
-    const XenoThermoAttnPage *pages,
-    uint32_t np,
-    uint32_t dv,
-    double   beta,
-    double  *out_m_shift,
-    double  *out_Z_lo,
-    double  *out_Z_hi,
-    double  *out_vec,
-    double  *out_err_bound,
-    double  *out_lnz_gap
+static inline void xeno_thermo_eval_brackets(
+    const double *num_lo,
+    const double *num_hi,
+    double        Z_lo,
+    double       *Z_hi_io,
+    uint32_t      dv,
+    int           has_unexp,
+    double       *out_vec,
+    double       *out_err_bound,
+    double       *out_lnz_gap
 ) {
-    /* Shift in exact log-Z space so the largest active upper bound has exp == 1.0.
-     * Guarantees ZERO overflow and prevents false Z_lo==Z_hi==0 certification! */
-    double log_shift = -DBL_MAX;
-    int has_unexp = 0;
-    for (uint32_t p = 0u; p < np; ++p) {
-        double lp = expanded[p] ? (beta * page_m_ex[p] + log(page_z_ex[p] > 0.0 ? page_z_ex[p] : 1e-300))
-                                : page_log_zhi[p];
-        if (!expanded[p]) has_unexp = 1;
-        if (lp > log_shift) log_shift = lp;
-    }
-
-    double Z_lo = 0.0, Z_hi = 0.0;
-    double *num_lo = (double *)calloc((size_t)dv, sizeof(double));
-    double *num_hi = (double *)calloc((size_t)dv, sizeof(double));
-    if (!num_lo || !num_hi) {
-        free(num_lo); free(num_hi);
-        return -2;
-    }
-
-    for (uint32_t p = 0u; p < np; ++p) {
-        if (expanded[p]) {
-            double fac = exp(beta * page_m_ex[p] - log_shift);
-            double ze = page_z_ex[p] * fac;
-            Z_lo += ze;
-            Z_hi += ze;
-            const double *ne = page_num_ex + (size_t)p * (size_t)dv;
-            for (uint32_t d = 0u; d < dv; ++d) {
-                double nd = ne[d] * fac;
-                num_lo[d] += nd;
-                num_hi[d] += nd;
-            }
-        } else {
-            double zlo = exp(page_log_zlo[p] - log_shift);
-            double zhi = exp(page_log_zhi[p] - log_shift);
-            Z_lo += zlo;
-            Z_hi += zhi;
-            const XenoThermoAttnPage *pg = &pages[p];
-            for (uint32_t d = 0u; d < dv; ++d) {
-                double vmin = (double)pg->v_min[d];
-                double vmax = (double)pg->v_max[d];
-                num_lo[d] += (vmin >= 0.0) ? (zlo * vmin) : (zhi * vmin);
-                num_hi[d] += (vmax >= 0.0) ? (zhi * vmax) : (zlo * vmax);
-            }
-        }
-    }
-
-    *out_m_shift = log_shift;
-    *out_Z_lo = Z_lo;
-    *out_Z_hi = Z_hi;
-
     if (Z_lo <= 0.0) {
         *out_lnz_gap = DBL_MAX;
         *out_err_bound = DBL_MAX;
-        for (uint32_t d = 0u; d < dv; ++d) out_vec[d] = 0.0;
-        free(num_lo); free(num_hi);
-        return has_unexp ? 1 : 0;
+        if (out_vec) {
+            for (uint32_t d = 0u; d < dv; ++d) out_vec[d] = 0.0;
+        }
+        return;
     }
-    if (Z_hi < Z_lo) Z_hi = Z_lo;
+    double Z_hi = *Z_hi_io;
+    if (Z_hi < Z_lo) {
+        Z_hi = Z_lo;
+        *Z_hi_io = Z_hi;
+    }
     *out_lnz_gap = has_unexp ? log(Z_hi / Z_lo) : 0.0;
 
     double max_half = 0.0;
@@ -356,12 +311,93 @@ static inline int xeno_thermo_compute_bounds_log(
             o_lo = mid;
             o_hi = mid;
         }
-        out_vec[d] = 0.5 * (o_lo + o_hi);
+        if (out_vec) out_vec[d] = 0.5 * (o_lo + o_hi);
         double half = has_unexp ? (0.5 * (o_hi - o_lo)) : 0.0;
         if (half > max_half) max_half = half;
     }
     *out_err_bound = max_half;
-    free(num_lo); free(num_hi);
+}
+
+static inline int xeno_thermo_recompute_bounds_exact(
+    const uint8_t            *expanded,
+    const double             *page_log_zlo,
+    const double             *page_log_zhi,
+    const double             *page_m_ex,
+    const double             *page_z_ex,
+    const double             *page_num_ex,
+    const XenoThermoAttnPage *pages,
+    uint32_t                  np,
+    uint32_t                  dv,
+    double                    beta,
+    double                   *num_lo,
+    double                   *num_hi,
+    double                   *c_zlo,
+    double                   *c_zhi,
+    double                   *out_m_shift,
+    double                   *out_Z_lo,
+    double                   *out_Z_hi,
+    double                   *out_vec,
+    double                   *out_err_bound,
+    double                   *out_lnz_gap
+) {
+    /* Zero-malloc exact resync in log-Z space: eliminates accumulated FP drift
+     * and guarantees the largest active upper bound has exp == 1.0. */
+    double log_shift = -DBL_MAX;
+    int has_unexp = 0;
+    for (uint32_t p = 0u; p < np; ++p) {
+        double lp;
+        if (expanded[p]) {
+            lp = beta * page_m_ex[p] + log(page_z_ex[p] > 0.0 ? page_z_ex[p] : 1e-300);
+        } else {
+            lp = page_log_zhi[p];
+            has_unexp = 1;
+        }
+        if (lp > log_shift) log_shift = lp;
+    }
+
+    double Z_lo = 0.0, Z_hi = 0.0;
+    memset(num_lo, 0, (size_t)dv * sizeof(double));
+    memset(num_hi, 0, (size_t)dv * sizeof(double));
+
+    for (uint32_t p = 0u; p < np; ++p) {
+        if (expanded[p]) {
+            double fac = exp(beta * page_m_ex[p] - log_shift);
+            double ze = page_z_ex[p] * fac;
+            Z_lo += ze;
+            Z_hi += ze;
+            c_zlo[p] = 0.0;
+            c_zhi[p] = 0.0;
+            const double *ne = page_num_ex + (size_t)p * (size_t)dv;
+            for (uint32_t d = 0u; d < dv; ++d) {
+                double nd = ne[d] * fac;
+                num_lo[d] += nd;
+                num_hi[d] += nd;
+            }
+        } else {
+            double dlo = page_log_zlo[p] - log_shift;
+            double dhi = page_log_zhi[p] - log_shift;
+            double zlo = (dlo > -745.0) ? exp(dlo) : 0.0;
+            double zhi = (dhi > -745.0) ? exp(dhi) : 0.0;
+            c_zlo[p] = zlo;
+            c_zhi[p] = zhi;
+            Z_lo += zlo;
+            Z_hi += zhi;
+            if (zhi > 0.0) {
+                const XenoThermoAttnPage *pg = &pages[p];
+                for (uint32_t d = 0u; d < dv; ++d) {
+                    double vmin = (double)pg->v_min[d];
+                    double vmax = (double)pg->v_max[d];
+                    num_lo[d] += (vmin >= 0.0) ? (zlo * vmin) : (zhi * vmin);
+                    num_hi[d] += (vmax >= 0.0) ? (zhi * vmax) : (zlo * vmax);
+                }
+            }
+        }
+    }
+
+    *out_m_shift = log_shift;
+    *out_Z_lo = Z_lo;
+    *out_Z_hi = Z_hi;
+    xeno_thermo_eval_brackets(num_lo, num_hi, Z_lo, out_Z_hi, dv, has_unexp, out_vec, out_err_bound, out_lnz_gap);
     return has_unexp ? 1 : 0;
 }
 
@@ -383,24 +419,33 @@ static inline int xeno_thermo_attn_query(
     const uint32_t dv = idx->d_v;
     const uint32_t limit = (max_pages == 0u || max_pages > np) ? np : max_pages;
 
-    double *page_log_zlo = (double *)malloc((size_t)np * sizeof(double));
-    double *page_log_zhi = (double *)malloc((size_t)np * sizeof(double));
-    double *page_m_ex = (double *)calloc((size_t)np, sizeof(double));
-    double *page_z_ex = (double *)calloc((size_t)np, sizeof(double));
-    double *page_num_ex = (double *)calloc((size_t)np * (size_t)dv, sizeof(double));
+    /* Preallocate all scratch buffers once per query (zero in-loop allocation). */
+    size_t dbl_np_cnt = (size_t)np * 6u + (size_t)dv * 2u + (size_t)idx->page_size;
+    double *scratch = (double *)malloc(dbl_np_cnt * sizeof(double));
+    double *page_num_ex = (double *)malloc((size_t)np * (size_t)dv * sizeof(double));
     uint8_t *expanded = (uint8_t *)calloc((size_t)np, 1u);
-    double *scores_buf = (double *)malloc((size_t)idx->page_size * sizeof(double));
     XenoThermoMaxHeap heap;
     heap.data = (XenoThermoHeapItem *)malloc((size_t)np * sizeof(XenoThermoHeapItem));
     heap.size = 0u;
     heap.cap = np;
 
-    if (!page_log_zlo || !page_log_zhi || !page_m_ex || !page_z_ex ||
-        !page_num_ex || !expanded || !scores_buf || !heap.data) {
-        free(page_log_zlo); free(page_log_zhi); free(page_m_ex); free(page_z_ex);
-        free(page_num_ex); free(expanded); free(scores_buf); free(heap.data);
+    if (!scratch || !page_num_ex || !expanded || !heap.data) {
+        free(scratch);
+        free(page_num_ex);
+        free(expanded);
+        free(heap.data);
         return -2;
     }
+
+    double *page_log_zlo = scratch;
+    double *page_log_zhi = page_log_zlo + np;
+    double *page_m_ex = page_log_zhi + np;
+    double *page_z_ex = page_m_ex + np;
+    double *c_zlo = page_z_ex + np;
+    double *c_zhi = c_zlo + np;
+    double *num_lo = c_zhi + np;
+    double *num_hi = num_lo + dv;
+    double *scores_buf = num_hi + dv;
 
     double q_norm2 = 0.0;
     for (uint32_t d = 0u; d < dk; ++d) {
@@ -443,38 +488,69 @@ static inline int xeno_thermo_attn_query(
         if (page_log_zhi[p] > max_log_zhi) max_log_zhi = page_log_zhi[p];
     }
 
-    /* Key max-heap by log-gap proxy: monotonic with z_hi - z_lo, never underflows. */
+    /* Anchor cur_shift at max_p page_log_zhi[p] and initialize bounds in O(P * Dv). */
+    double cur_shift = max_log_zhi;
+    double Z_lo = 0.0, Z_hi = 0.0;
+    memset(num_lo, 0, (size_t)dv * sizeof(double));
+    memset(num_hi, 0, (size_t)dv * sizeof(double));
+
     for (uint32_t p = 0u; p < np; ++p) {
-        double gap = exp(page_log_zhi[p] - max_log_zhi) - exp(page_log_zlo[p] - max_log_zhi);
-        /* Break ties among underflowed pages by page_log_zhi[p] so highest-UB opens first! */
-        double key = (gap > 0.0) ? gap : (0.0);
+        double dlo = page_log_zlo[p] - cur_shift;
+        double dhi = page_log_zhi[p] - cur_shift;
+        double zlo = (dlo > -745.0) ? exp(dlo) : 0.0;
+        double zhi = (dhi > -745.0) ? exp(dhi) : 0.0;
+        c_zlo[p] = zlo;
+        c_zhi[p] = zhi;
+        Z_lo += zlo;
+        Z_hi += zhi;
+        if (zhi > 0.0) {
+            const XenoThermoAttnPage *pg = &idx->pages[p];
+            for (uint32_t d = 0u; d < dv; ++d) {
+                double vmin = (double)pg->v_min[d];
+                double vmax = (double)pg->v_max[d];
+                num_lo[d] += (vmin >= 0.0) ? (zlo * vmin) : (zhi * vmin);
+                num_hi[d] += (vmax >= 0.0) ? (zhi * vmax) : (zlo * vmax);
+            }
+        }
+        /* Key max-heap by shifted gap (monotonic with z_hi - z_lo, never underflows peak). */
+        double gap = zhi - zlo;
+        double key = (gap > 0.0) ? gap : 0.0;
         if (key == 0.0 && page_log_zhi[p] > max_log_zhi - 700.0) key = 1e-300;
         xeno_thermo_heap_push(&heap, p, key);
     }
 
     uint32_t pages_opened = 0u;
     uint32_t tokens_eval = 0u;
-    double log_shift = 0.0, Z_lo = 0.0, Z_hi = 0.0, err_out_bound = DBL_MAX, lnZ_gap = DBL_MAX;
+    uint32_t remaining_unexp = np;
+    double err_out_bound = DBL_MAX, lnZ_gap = DBL_MAX;
     int certified = 0;
 
+    xeno_thermo_eval_brackets(num_lo, num_hi, Z_lo, &Z_hi, dv, 1, out_vec, &err_out_bound, &lnZ_gap);
+
     for (;;) {
-        int has_unexp = xeno_thermo_compute_bounds_log(
-            expanded, page_log_zlo, page_log_zhi,
-            page_m_ex, page_z_ex, page_num_ex,
-            idx->pages, np, dv, beta,
-            &log_shift, &Z_lo, &Z_hi, out_vec, &err_out_bound, &lnZ_gap
-        );
-        if (has_unexp < 0) {
-            free(page_log_zlo); free(page_log_zhi); free(page_m_ex); free(page_z_ex);
-            free(page_num_ex); free(expanded); free(scores_buf); free(heap.data);
-            return -2;
-        }
         if (lnZ_gap <= eps_lnz && err_out_bound <= eps_out) {
-            certified = 1;
-            break;
+            /* Mandatory exact verification gate before certifying. */
+            int still_unexp = xeno_thermo_recompute_bounds_exact(
+                expanded, page_log_zlo, page_log_zhi,
+                page_m_ex, page_z_ex, page_num_ex,
+                idx->pages, np, dv, beta,
+                num_lo, num_hi, c_zlo, c_zhi,
+                &cur_shift, &Z_lo, &Z_hi, out_vec, &err_out_bound, &lnZ_gap
+            );
+            if (!still_unexp || (lnZ_gap <= eps_lnz && err_out_bound <= eps_out)) {
+                certified = 1;
+                break;
+            }
         }
-        if (!has_unexp || pages_opened >= limit) {
-            if (!has_unexp) certified = 1;
+        if (remaining_unexp == 0u || pages_opened >= limit) {
+            int still_unexp = xeno_thermo_recompute_bounds_exact(
+                expanded, page_log_zlo, page_log_zhi,
+                page_m_ex, page_z_ex, page_num_ex,
+                idx->pages, np, dv, beta,
+                num_lo, num_hi, c_zlo, c_zhi,
+                &cur_shift, &Z_lo, &Z_hi, out_vec, &err_out_bound, &lnZ_gap
+            );
+            if (!still_unexp) certified = 1;
             break;
         }
 
@@ -497,15 +573,62 @@ static inline int xeno_thermo_attn_query(
             const float *vt = idx->V + (size_t)(pg->start + t) * (size_t)dv;
             for (uint32_t d = 0u; d < dv; ++d) ne[d] += w * (double)vt[d];
         }
+        double lp_ex = beta * mp + log(z_ex > 0.0 ? z_ex : 1e-300);
+
+        double old_zlo = c_zlo[p];
+        double old_zhi = c_zhi[p];
         page_m_ex[p] = mp;
         page_z_ex[p] = z_ex;
         expanded[p] = 1u;
+        remaining_unexp--;
         pages_opened++;
         tokens_eval += pg->len;
+
+        int need_resync = (Z_lo <= 0.0) || (Z_hi < 1e-6) || (lp_ex > cur_shift) ||
+                          (old_zhi > 0.5 * Z_hi) || (old_zlo > 0.5 * Z_lo) ||
+                          ((pages_opened & 63u) == 0u) || (remaining_unexp == 0u);
+
+        if (need_resync) {
+            (void)xeno_thermo_recompute_bounds_exact(
+                expanded, page_log_zlo, page_log_zhi,
+                page_m_ex, page_z_ex, page_num_ex,
+                idx->pages, np, dv, beta,
+                num_lo, num_hi, c_zlo, c_zhi,
+                &cur_shift, &Z_lo, &Z_hi, out_vec, &err_out_bound, &lnZ_gap
+            );
+        } else {
+            double fac_arg = beta * mp - cur_shift;
+            double fac = (fac_arg > -745.0) ? exp(fac_arg) : 0.0;
+            double ze = z_ex * fac;
+            Z_lo += ze - old_zlo;
+            Z_hi += ze - old_zhi;
+            c_zlo[p] = 0.0;
+            c_zhi[p] = 0.0;
+            for (uint32_t d = 0u; d < dv; ++d) {
+                double vmin = (double)pg->v_min[d];
+                double vmax = (double)pg->v_max[d];
+                double old_nlo = (vmin >= 0.0) ? (old_zlo * vmin) : (old_zhi * vmin);
+                double old_nhi = (vmax >= 0.0) ? (old_zhi * vmax) : (old_zlo * vmax);
+                double nd = ne[d] * fac;
+                num_lo[d] += nd - old_nlo;
+                num_hi[d] += nd - old_nhi;
+            }
+            if (Z_lo <= 0.0 || Z_hi <= 0.0 || Z_hi < Z_lo * (1.0 - 1e-12)) {
+                (void)xeno_thermo_recompute_bounds_exact(
+                    expanded, page_log_zlo, page_log_zhi,
+                    page_m_ex, page_z_ex, page_num_ex,
+                    idx->pages, np, dv, beta,
+                    num_lo, num_hi, c_zlo, c_zhi,
+                    &cur_shift, &Z_lo, &Z_hi, out_vec, &err_out_bound, &lnZ_gap
+                );
+            } else {
+                xeno_thermo_eval_brackets(num_lo, num_hi, Z_lo, &Z_hi, dv, 1, NULL, &err_out_bound, &lnZ_gap);
+            }
+        }
     }
 
-    stats->lnZ_lo = (Z_lo > 0.0) ? (log_shift + log(Z_lo)) : -DBL_MAX;
-    stats->lnZ_hi = (Z_hi > 0.0) ? (log_shift + log(Z_hi)) : -DBL_MAX;
+    stats->lnZ_lo = (Z_lo > 0.0) ? (cur_shift + log(Z_lo)) : -DBL_MAX;
+    stats->lnZ_hi = (Z_hi > 0.0) ? (cur_shift + log(Z_hi)) : -DBL_MAX;
     stats->lnZ_est = (Z_lo > 0.0 && Z_hi > 0.0) ? (0.5 * (stats->lnZ_lo + stats->lnZ_hi)) : stats->lnZ_hi;
     stats->err_out_bound = err_out_bound;
     stats->pages_opened = pages_opened;
@@ -513,8 +636,10 @@ static inline int xeno_thermo_attn_query(
     stats->tokens_eval = tokens_eval;
     stats->certified = certified;
 
-    free(page_log_zlo); free(page_log_zhi); free(page_m_ex); free(page_z_ex);
-    free(page_num_ex); free(expanded); free(scores_buf); free(heap.data);
+    free(scratch);
+    free(page_num_ex);
+    free(expanded);
+    free(heap.data);
     return 0;
 }
 

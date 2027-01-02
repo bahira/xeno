@@ -181,6 +181,7 @@ static void test_s1_thermo_attn(void) {
 
     /* Edge cases: N=1, N=257 (partial last page), huge positive scores (no overflow). */
     const uint32_t edges[2] = {1u, 257u};
+    const double edge_betas[2] = {2.0, 24.0};
     for (int ei = 0; ei < 2; ++ei) {
         uint32_t ne = edges[ei];
         for (uint32_t t = 0; t < ne; ++t) {
@@ -189,16 +190,20 @@ static void test_s1_thermo_attn(void) {
         for (uint32_t d = 0; d < DK; ++d) q[d] = 10.0f;
         XenoThermoAttnIndex idxe;
         CHECK(xeno_thermo_attn_build(&idxe, K, V, ne, DK, DV, 64u) == 0);
-        xeno_thermo_attn_oracle(K, V, ne, DK, DV, q, 2.0, out_ref, &lnz_ref);
-        CHECK(xeno_thermo_attn_query(&idxe, q, 2.0, 1e-4, 1e-3, 0u, out_est, &st) == 0);
-        CHECK(isfinite(st.lnZ_est) && isfinite(st.lnZ_lo) && isfinite(st.lnZ_hi));
-        CHECK(st.lnZ_lo <= lnz_ref + 1e-9 && lnz_ref <= st.lnZ_hi + 1e-9);
-        max_err = 0.0;
-        for (uint32_t d = 0; d < DV; ++d) {
-            double e = fabs(out_est[d] - out_ref[d]);
-            if (e > max_err) max_err = e;
+        for (int bi = 0; bi < 2; ++bi) {
+            double b = edge_betas[bi];
+            xeno_thermo_attn_oracle(K, V, ne, DK, DV, q, b, out_ref, &lnz_ref);
+            CHECK(xeno_thermo_attn_query(&idxe, q, b, 1e-4, 1e-3, 0u, out_est, &st) == 0);
+            CHECK(st.certified == 1);
+            CHECK(isfinite(st.lnZ_est) && isfinite(st.lnZ_lo) && isfinite(st.lnZ_hi));
+            CHECK(st.lnZ_lo <= lnz_ref + 1e-9 && lnz_ref <= st.lnZ_hi + 1e-9);
+            max_err = 0.0;
+            for (uint32_t d = 0; d < DV; ++d) {
+                double e = fabs(out_est[d] - out_ref[d]);
+                if (e > max_err) max_err = e;
+            }
+            CHECK(max_err <= st.err_out_bound + 1e-9);
         }
-        CHECK(max_err <= st.err_out_bound + 1e-9);
         xeno_thermo_attn_free(&idxe);
     }
 
@@ -537,6 +542,108 @@ static void test_s3_omega_dyadic(void) {
            mean_evals, ns, 100.0 * mean_evals / (double)ns);
 
     free(w_true); free(w_lo); free(w_hi);
+
+    /* 5. Adversarial S3 v2 tests: n=1, u=0.0, all-zero, ties, huge collapse. */
+    {
+        double w1[1] = {3.5}, l1[1] = {1.0}, h1[1] = {5.0};
+        uint32_t got = 99u, ev = 99u;
+        CHECK(xeno_omega_envelope_sample(l1, h1, 1u, 0.0, eval_oracle_arr, w1, &got, &ev) == 0);
+        CHECK(got == 0u && ev == 0u);
+        CHECK(xeno_omega_envelope_sample(l1, h1, 1u, 0.999999, eval_oracle_arr, w1, &got, &ev) == 0);
+        CHECK(got == 0u && ev == 0u);
+
+        double wz[4] = {0.0, 0.0, 0.0, 0.0};
+        CHECK(xeno_omega_envelope_sample(wz, wz, 4u, 0.0, eval_oracle_arr, wz, &got, &ev) == 0);
+        CHECK(got == 0u && ev == 0u);
+        CHECK(xeno_omega_envelope_sample(wz, wz, 4u, 0.5, eval_oracle_arr, wz, &got, &ev) == 0);
+        CHECK(got == 0u && ev == 0u);
+
+        /* u=0.0 with leading zeros and uncertain candidate resolving to 0 then >0. */
+        double wu[5] = {0.0, 0.0, 0.0, 2.0, 1.0};
+        double lu[5] = {0.0, 0.0, 0.0, 0.0, 0.5};
+        double hu[5] = {0.0, 1.0, 0.5, 3.0, 1.5};
+        CHECK(xeno_omega_envelope_sample(lu, hu, 5u, 0.0, eval_oracle_arr, wu, &got, &ev) == 0);
+        CHECK(got == 3u);
+
+        /* Exact ties across 8 entries. */
+        double wt[8], lt[8], ht[8];
+        for (uint32_t i = 0u; i < 8u; ++i) { wt[i] = 1.0; lt[i] = 0.8; ht[i] = 1.2; }
+        for (uint32_t s = 0u; s < 32u; ++s) {
+            double u = (double)s / 32.0;
+            CHECK(xeno_omega_envelope_sample(lt, ht, 8u, u, eval_oracle_arr, wt, &got, &ev) == 0);
+            uint32_t ref_j = 7u;
+            double cum = 0.0, thr = u * 8.0;
+            for (uint32_t j = 0u; j < 8u; ++j) { cum += wt[j]; if (cum > thr) { ref_j = j; break; } }
+            CHECK(got == ref_j);
+        }
+
+        /* Extreme upper-bound collapse (1e100 -> 1.0) guards Fenwick cancellation. */
+        double wc[4] = {1.0, 1.0, 1.0, 1.0};
+        double lc[4] = {0.0, 0.0, 0.0, 0.0};
+        double hc[4] = {1e100, 1.0, 1.0, 1.0};
+        CHECK(xeno_omega_envelope_sample(lc, hc, 4u, 0.6, eval_oracle_arr, wc, &got, &ev) == 0);
+        CHECK(got == 2u);
+    }
+
+    /* 6. Exact CDF parity over 256 draws across T={0.25, 0.5, 1.0, 2.0} x V={1, 7, 64, 4096}. */
+    {
+        const double temps[4] = {0.25, 0.5, 1.0, 2.0};
+        const uint32_t vsizes[4] = {1u, 7u, 64u, 4096u};
+        for (int vi = 0; vi < 4; ++vi) {
+            uint32_t vn = vsizes[vi];
+            double *lg = (double *)malloc(vn * sizeof(double));
+            double *wt = (double *)malloc(vn * sizeof(double));
+            double *wl = (double *)malloc(vn * sizeof(double));
+            double *wh = (double *)malloc(vn * sizeof(double));
+            CHECK(lg && wt && wl && wh);
+            if (!lg || !wt || !wl || !wh) { free(lg); free(wt); free(wl); free(wh); continue; }
+            for (uint32_t i = 0u; i < vn; ++i) {
+                if (i == (vn / 3u)) lg[i] = 8.0;
+                else if (i == ((2u * vn) / 3u)) lg[i] = 7.4;
+                else lg[i] = rng_gauss() * 1.1;
+            }
+            for (int ti = 0; ti < 4; ++ti) {
+                double T = temps[ti];
+                double m = -DBL_MAX;
+                for (uint32_t i = 0u; i < vn; ++i) {
+                    double z = lg[i] / T;
+                    if (z > m) m = z;
+                }
+                double tot_v = 0.0;
+                for (uint32_t i = 0u; i < vn; ++i) {
+                    double z = lg[i] / T - m;
+                    double w = exp(z);
+                    wt[i] = w;
+                    tot_v += w;
+                    double sl = (i == (vn / 3u) || i == ((2u * vn) / 3u)) ? 0.30 : 0.05;
+                    wl[i] = exp(z - sl);
+                    wh[i] = exp(z + sl);
+                }
+                int parity_ok = 1;
+                for (int s = 0; s < 256; ++s) {
+                    double u = (s == 0) ? 0.0 : (((double)s + 0.31) / 256.0);
+                    uint32_t got = 0u, ev = 0u;
+                    if (xeno_omega_envelope_sample(wl, wh, vn, u, eval_oracle_arr, wt, &got, &ev) != 0) {
+                        parity_ok = 0;
+                        break;
+                    }
+                    double cum = 0.0, thr = u * tot_v;
+                    uint32_t ref_j = vn - 1u;
+                    for (uint32_t j = 0u; j < vn; ++j) {
+                        cum += wt[j];
+                        if (cum > thr) { ref_j = j; break; }
+                    }
+                    if (got != ref_j) {
+                        parity_ok = 0;
+                        break;
+                    }
+                }
+                CHECK(parity_ok == 1);
+            }
+            free(lg); free(wt); free(wl); free(wh);
+        }
+        printf("[S3] parity 256 draws x T={0.25,0.5,1.0,2.0} x V={1,7,64,4096} OK\n");
+    }
 }
 
 /* ============================================================================
