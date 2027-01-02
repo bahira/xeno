@@ -216,7 +216,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **`M1` `XENO-PTE`** | `osfs/xeno_pte_adapter.h` | **`313.6–402.3 µs`** vs `3 174–6 308 µs` `memcpy` (**`9.6×–15.7×`**) | `sysconf(_SC_PAGESIZE)` aware (4K Linux / 16K macOS ARM64), `Private_Dirty=0 kB`, 5 CRC32C corruptions rejected |
 | **`M2` `XENO-LAZARUS`** | `core/crc32c.h`, `core/xeno_crc32c_heal.h` | **`7.05–8.11 ms`** (16 MiB `heal_4bytes`), MITM 256⁴ **`2.98–3.40 ms`** | End-to-end `LD_PRELOAD XENO_OS_HEAL=1` restores exact SHA-256 |
-| **`M10` `XPv4-ADAPTIVE`** | `xl_v04_bucket_xpv4.h` (`10b5527a...`) | Needles **`20.5×–43.0×`** (`SOA3`); Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | Probes `P<=2` SPs, switches to flat scan when pruning `< 12.5%`; `100%` exact + Freivalds PASS |
+| **`M10` `XPv4-ADAPTIVE`** | `xl_v04_bucket_xpv4.h` (`744a0446...`) | Needles **`20.5×–43.0×`** (`SOA3`); Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | Probes `P<=2` SPs, switches to flat scan when pruning `< 12.5%`; `100%` exact + Freivalds PASS |
 | **`asm v7` Fix** | `osfs/asm/xeno_v7_dec_blk_asm.S` | **`2.9 → 4.7 GB/s`** (**`+62%`**, **`1.62×`**, bit-exact) | `vbroadcasti128` + `.p2align 5` removes YMM false dependency; matches C intrinsics |
 
 Verified file parity: **`osfs/` byte-identical to `bahira/xeno-osfs@3dc5217`** (re-synced `2026-12-25`, SHA-256 checked file by file), and **`3/3`** identical on `xl_v04_bucket_xpv4.h` (`xeno`, `xeno-lang`, `SpearVM`). XVM v6 tests re-run on Windows: `test_xvm_v6_cert` `7/7`, `test_xvm_v6_hardening` PASS.

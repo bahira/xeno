@@ -48,4 +48,14 @@ PYTHONPATH=.:xeno_py python3 -m xeno_frontier.train_lora \
   --output-dir runs/smol135m-v02
 ```
 
+## LoRA Purification & Native `.lora.gguf` v3 (`lora_purify.py`)
+
+Added [`xeno_frontier/lora_purify.py`](lora_purify.py) with tests in [`tests/test_xeno_frontier_lora_purify.py`](../tests/test_xeno_frontier_lora_purify.py) (`22 passed` with `numpy` + `cryptography` in CI):
+
+- `qr_svd_purify_lora()` — QR-SVD rank truncation / soft-shrinkage with protected subspace shielding and optional low-rank Woodbury Fisher preconditioning.
+- `merge_orthogonal_loras()` — sequential Gram-Schmidt orthogonal multi-LoRA merge (`orthonormalize_columns()`).
+- `load_lora_gguf()` / `save_lora_gguf()` — native `.lora.gguf` v3 adapter I/O alongside `load_lora_npz()` / `save_lora_npz()`.
+- `purify_adapter_bundle()` — CLI flags `--damp-layers` and `--sign-key-env` (Ed25519 receipt signing).
+- `spec.py` & `train_lora.py` — `kv_invariant` target preset (`--kv-invariant`) and integrated purification flags (`--purify-rank`, `--purify-soft-shrink`).
+
 See `docs/XENO_FRONTIER.md` for architecture, smoke-run numbers, hardware constraints, and milestones.
