@@ -413,6 +413,7 @@ jobs:
             tests/test_engram_async_py.py tests/test_mia_v170_real_receipt.py \
             tests/test_dyadic_cov_study.py \
             tests/test_cpu_runtime_py.py \
+            tests/test_anchorkv.py tests/test_hkv_tier.py \
             xeno_py/tests/test_xeno_py.py -q --maxfail=1
       - name: Demand-chunk .xnt microbench (bit-exact + accounting)
         if: matrix.python-version == '3.12'
