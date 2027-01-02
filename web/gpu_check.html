@@ -56,9 +56,9 @@ const bg = () => dev.createBindGroup({ layout: bgl, entries: common });
 
 const enc = dev.createCommandEncoder();
 const pass = enc.beginComputePass();
-pass.setPipeline(pipeA); pass.setBindGroup(0, bg(pipeA)); pass.dispatchWorkgroups(nBlocks * 32);
-pass.setPipeline(pipeB); pass.setBindGroup(0, bg(pipeB)); pass.dispatchWorkgroups(nBlocks * 32);
-pass.setPipeline(pipeC); pass.setBindGroup(0, bg(pipeC)); pass.dispatchWorkgroups(nBlocks * 32);
+pass.setPipeline(pipeA); pass.setBindGroup(0, bg(pipeA)); pass.dispatchWorkgroups(32, nBlocks);
+pass.setPipeline(pipeB); pass.setBindGroup(0, bg(pipeB)); pass.dispatchWorkgroups(32, nBlocks);
+pass.setPipeline(pipeC); pass.setBindGroup(0, bg(pipeC)); pass.dispatchWorkgroups(32, nBlocks);
 pass.end();
 const readBuf = dev.createBuffer({ size: dst.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 const readHas = dev.createBuffer({ size: hasExc.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -87,10 +87,11 @@ for (let i = 0; i < nWords; i++) if (gpuWords[i] !== jsWords[i]) {
   if (mism < 3) {
     console.log('mism w', i, gpuWords[i].toString(16), jsWords[i].toString(16));
     const block = (i / 8192) | 0, inBlk = i % 8192, e0 = inBlk * 2, elemBase = block * 16384;
-    const base = nBlocks * 8 + src[2 * block] + src[2 * block + 1] * 65536 * 65536;
+    if (src[2 * block + 1] !== 0) { console.log('  unsupported >= 4 GiB offset hi word'); break; }
+    const base = nBlocks * 8 + src[2 * block];
     const u8 = a => (src[a >> 2] >> ((a & 3) * 8)) & 255;
-    const nExc = u8(base + 16) | (u8(base + 17) << 8) | (u8(base + 18) << 16) | (u8(base + 19) << 24);
-    const eBase = base + (u8(base + 20) | (u8(base + 21) << 8) | (u8(base + 22) << 16) | (u8(base + 23) << 24));
+    const nExc = (u8(base + 16) | (u8(base + 17) << 8) | (u8(base + 18) << 16) | (u8(base + 19) << 24)) >>> 0;
+    const eBase = base + ((u8(base + 20) | (u8(base + 21) << 8) | (u8(base + 22) << 16) | (u8(base + 23) << 24)) >>> 0);
     const found = [];
     for (let k = 0; k < nExc; k++) {
       const a = eBase + k * 3, idx = u8(a) | (u8(a + 1) << 8);
