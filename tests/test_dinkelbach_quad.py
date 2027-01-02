@@ -2,6 +2,7 @@
 """Parity, soundness, and zero-PyTorch tests for xeno_py.dinkelbach."""
 
 import math
+import subprocess
 import sys
 
 import numpy as np
@@ -52,7 +53,18 @@ def _make_clustered(rng: np.random.Generator, n: int, d: int, page_size: int, sp
 
 
 def test_zero_torch_import():
-    assert "torch" not in sys.modules
+    import os
+
+    code = (
+        "import sys, xeno_py; "
+        "from xeno_py import DinkelbachIndex, DinkelbachResult, "
+        "solve_affine_dinkelbach, solve_quadratic_dinkelbach; "
+        "assert 'torch' not in sys.modules"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, f"zero-torch import failed: {proc.stderr}"
     assert hasattr(xeno_py, "DinkelbachIndex")
     assert hasattr(xeno_py, "DinkelbachResult")
     assert hasattr(xeno_py, "solve_affine_dinkelbach")
