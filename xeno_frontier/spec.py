@@ -43,12 +43,47 @@ KV_INVARIANT_DEFAULT_MODULES: tuple[str, ...] = (
     "up_proj",
     "down_proj",
 )
+MOE_FORBIDDEN_MODULE_SUBSTRINGS: tuple[str, ...] = (
+    "router",
+    "moe_gate",
+    "moe.gate",
+    "ffn_gate_inp",
+    "exp_probs_b",
+    "routed_expert",
+    "ffn_gate_exps",
+    "ffn_up_exps",
+    "ffn_down_exps",
+    "mlp.experts",
+    "moe.experts",
+    ".experts.",
+)
+DS41_WO_B_MODULES: tuple[str, ...] = ("wo_b",)
+MOE_SHARED_DOWN_MODULES: tuple[str, ...] = ("shared_expert.down_proj",)
 
 
 def is_kv_invariant_module(name: str) -> bool:
     """Return False if a module name targets attention Q/K/V or KV indexer projections."""
     low = name.lower()
     return not any(tok in low for tok in KV_FORBIDDEN_MODULE_SUBSTRINGS)
+
+
+def is_moe_routing_invariant_module(name: str) -> bool:
+    """Return False if a module name targets an MoE router/gate or routed expert projection.
+
+    Dense SwiGLU ``gate_proj``, attention output projections (``o_proj``, ``wo_b``,
+    ``attn_output_b``), and always-active shared experts (``shared_expert.*``,
+    ``shared_experts.*``, ``ffn_*_shexp``) remain routing-invariant and return True.
+    """
+    low = name.lower().strip()
+    if any(tok in low for tok in MOE_FORBIDDEN_MODULE_SUBSTRINGS):
+        return False
+    stripped = low[:-7] if low.endswith(".weight") else low
+    parts = [p for p in stripped.split(".") if p]
+    if "experts" in parts:
+        return False
+    if parts and parts[-1] == "gate":
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -59,6 +94,7 @@ class AdapterSpec:
     dropout: float = 0.05
     target_modules: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     kv_invariant: bool = False
+    moe_invariant: bool = False
 
     def __post_init__(self) -> None:
         if self.method not in {"lora", "none"}:
@@ -75,6 +111,64 @@ class AdapterSpec:
                 raise ValueError(
                     f"kv_invariant LoRA forbids Q/K/V/indexer modules: {forbidden}"
                 )
+        if self.moe_invariant and self.method == "lora":
+            forbidden_moe = [
+                m for m in self.target_modules if not is_moe_routing_invariant_module(m)
+            ]
+            if forbidden_moe:
+                raise ValueError(
+                    f"moe_invariant LoRA forbids router/routed-expert modules: {forbidden_moe}"
+                )
+
+    @classmethod
+    def from_preset(cls, preset: str, **overrides: Any) -> "AdapterSpec":
+        """Build a validated AdapterSpec from a named preset."""
+        return adapter_preset(preset, **overrides)
+
+
+ADAPTER_PRESETS: dict[str, dict[str, Any]] = {
+    "kv_invariant": {
+        "method": "lora",
+        "rank": 16,
+        "alpha": 32,
+        "dropout": 0.05,
+        "target_modules": KV_INVARIANT_DEFAULT_MODULES,
+        "kv_invariant": True,
+        "moe_invariant": False,
+    },
+    "ds41_wo_b": {
+        "method": "lora",
+        "rank": 2,
+        "alpha": 2,
+        "dropout": 0.0,
+        "target_modules": DS41_WO_B_MODULES,
+        "kv_invariant": True,
+        "moe_invariant": True,
+    },
+    "moe_shared_down": {
+        "method": "lora",
+        "rank": 4,
+        "alpha": 4,
+        "dropout": 0.0,
+        "target_modules": MOE_SHARED_DOWN_MODULES,
+        "kv_invariant": True,
+        "moe_invariant": True,
+    },
+}
+
+
+def adapter_preset(preset: str, **overrides: Any) -> AdapterSpec:
+    """Return a validated AdapterSpec for ``'kv_invariant'``, ``'ds41_wo_b'``, or ``'moe_shared_down'``."""
+    key = preset.strip().lower()
+    if key not in ADAPTER_PRESETS:
+        raise ValueError(
+            f"unknown adapter preset {preset!r}; expected one of {sorted(ADAPTER_PRESETS)}"
+        )
+    params = dict(ADAPTER_PRESETS[key])
+    params.update(overrides)
+    if "target_modules" in params and not isinstance(params["target_modules"], tuple):
+        params["target_modules"] = tuple(params["target_modules"])
+    return AdapterSpec(**params)
 
 
 @dataclass(frozen=True)
@@ -150,15 +244,22 @@ def from_mapping(data: Mapping[str, Any]) -> XenoFrontierSpec:
             backbone_data["expected_architectures"] = tuple(backbone_data["expected_architectures"])
         backbone = BackboneSpec(**backbone_data)
         adapter_data = dict(data.get("adapter", {}))
-        if adapter_data.get("kv_invariant") and "target_modules" not in adapter_data:
-            adapter_data["target_modules"] = KV_INVARIANT_DEFAULT_MODULES
-        elif "target_modules" in adapter_data and not isinstance(adapter_data["target_modules"], tuple):
-            adapter_data["target_modules"] = tuple(adapter_data["target_modules"])
+        preset_name = adapter_data.pop("preset", None)
+        if preset_name is not None:
+            adapter = adapter_preset(str(preset_name), **adapter_data)
+        else:
+            if adapter_data.get("kv_invariant") and "target_modules" not in adapter_data:
+                adapter_data["target_modules"] = KV_INVARIANT_DEFAULT_MODULES
+            elif "target_modules" in adapter_data and not isinstance(
+                adapter_data["target_modules"], tuple
+            ):
+                adapter_data["target_modules"] = tuple(adapter_data["target_modules"])
+            adapter = AdapterSpec(**adapter_data)
         return XenoFrontierSpec(
             name=data.get("name", "XENO-FRONTIER"),
             objective=data.get("objective", "general"),
             backbone=backbone,
-            adapter=AdapterSpec(**adapter_data),
+            adapter=adapter,
             training=TrainingSpec(**data.get("training", {})),
             xeno_features=dict(data.get("xeno_features", {})),
         )
