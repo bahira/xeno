@@ -20,6 +20,7 @@
 #ifndef XENO_DELTANET_H
 #define XENO_DELTANET_H
 
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -880,6 +881,18 @@ static inline void xeno_dn_bole_head_verify_f32(
     }
 }
 
+static inline int xeno_dn_mul_overflow_sz(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int xeno_dn_add_overflow_sz(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return 1;
+    *out = a + b;
+    return 0;
+}
+
 static inline int xeno_deltanet_tree_verify_f32(
     const float   *mixed_qkv,     /* [T * D_conv] */
     const float   *conv_state,    /* [D_conv * L_conv] READ-ONLY */
@@ -909,13 +922,38 @@ static inline int xeno_deltanet_tree_verify_f32(
         !out || !u_factor_out || !k_norm_out || !log_decay_out) {
         return -1;
     }
-    if (Hk == 0u || Hv == 0u || (Hv % Hk) != 0u ||
-        Dk == 0u || Dv == 0u || L_conv == 0u || norm_eps < 0.0f) {
+    if (Hk == 0u || Hv == 0u || Hv > (uint32_t)INT_MAX || (Hv % Hk) != 0u ||
+        Dk == 0u || Dv == 0u || L_conv == 0u ||
+        !isfinite(norm_eps) || norm_eps < 0.0f) {
         return -1;
     }
     if (xeno_dn_validate_tree_parents(parent, T) != 0) {
         return -1;
     }
+
+    size_t key_dim = 0u, val_dim = 0u, two_key = 0u, D_conv = 0u;
+    size_t qkv_elems = 0u, q_head_elems = 0u, o_head_elems = 0u;
+    size_t q_all_elems = 0u, o_all_elems = 0u, rec_elems = 0u, conv_elems = 0u;
+    size_t tmp_elems = 0u, total_elems = 0u, total_bytes = 0u;
+    if (xeno_dn_mul_overflow_sz((size_t)Hk, (size_t)Dk, &key_dim) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, (size_t)Dv, &val_dim) ||
+        xeno_dn_mul_overflow_sz(2u, key_dim, &two_key) ||
+        xeno_dn_add_overflow_sz(two_key, val_dim, &D_conv) ||
+        xeno_dn_mul_overflow_sz(D_conv, (size_t)L_conv, &conv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, D_conv, &qkv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dk, &q_head_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dv, &o_head_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, q_head_elems, &q_all_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, o_head_elems, &o_all_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Dk, (size_t)Dv, &tmp_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, tmp_elems, &rec_elems) ||
+        xeno_dn_add_overflow_sz(qkv_elems, q_all_elems, &tmp_elems) ||
+        xeno_dn_add_overflow_sz(tmp_elems, o_all_elems, &total_elems) ||
+        xeno_dn_mul_overflow_sz(total_elems, sizeof(float), &total_bytes)) {
+        return -1;
+    }
+    (void)conv_elems;
+    (void)rec_elems;
 
     uint64_t anc_bits[XENO_DN_TREE_MAX_NODES];
     anc_bits[0] = 1ULL;
@@ -923,12 +961,11 @@ static inline int xeno_deltanet_tree_verify_f32(
         anc_bits[i] = (1ULL << i) | anc_bits[parent[i]];
     }
 
-    const size_t key_dim = (size_t)Hk * (size_t)Dk;
-    const size_t val_dim = (size_t)Hv * (size_t)Dv;
-    const size_t D_conv = (size_t)2u * key_dim + val_dim;
-
-    float *qkv_act = (float *)malloc((size_t)T * D_conv * sizeof(float));
-    if (!qkv_act) return -2;
+    float *scratch = (float *)malloc(total_bytes);
+    if (!scratch) return -2;
+    float *qkv_act = scratch;
+    float *q_all = qkv_act + qkv_elems;
+    float *o_all = q_all + q_all_elems;
 
     /* Step A: tree-causal depthwise conv1d + SiLU (read-only on conv_state). */
     for (size_t c = 0u; c < D_conv; ++c) {
@@ -958,7 +995,6 @@ static inline int xeno_deltanet_tree_verify_f32(
     /* Step B: parallel closed-form Bole tree verification across Hv heads. */
     const uint32_t group = Hv / Hk;
     const int n_heads = (int)Hv;
-    int oom_err = 0;
 
 #if defined(_OPENMP)
     #pragma omp parallel for schedule(static) if(Hv >= 4u)
@@ -966,34 +1002,23 @@ static inline int xeno_deltanet_tree_verify_f32(
     for (int h = 0; h < n_heads; ++h) {
         const uint32_t hu = (uint32_t)h;
         const uint32_t hk = hu / group;
-        float *q_buf = (float *)malloc((size_t)T * (size_t)Dk * sizeof(float));
-        float *o_raw_buf = (float *)malloc((size_t)T * (size_t)Dv * sizeof(float));
-        if (!q_buf || !o_raw_buf) {
-            free(q_buf);
-            free(o_raw_buf);
-#if defined(_OPENMP)
-            #pragma omp atomic write
-#endif
-            oom_err = 1;
-            continue;
-        }
+        float *q_buf = q_all + (size_t)hu * q_head_elems;
+        float *o_raw_buf = o_all + (size_t)hu * o_head_elems;
         xeno_dn_bole_head_verify_f32(
             qkv_act, D_conv, key_dim, hk, hu,
             a_in, b_in, A_log[hu], dt_bias[hu], z_in, norm_w, norm_eps,
             rec_state + (size_t)hu * (size_t)Dk * (size_t)Dv,
             parent, anc_bits, T, Hv, Dk, Dv,
             out,
-            u_factor_out + (size_t)hu * (size_t)T * (size_t)Dv,
-            k_norm_out + (size_t)hu * (size_t)T * (size_t)Dk,
+            u_factor_out + (size_t)hu * o_head_elems,
+            k_norm_out + (size_t)hu * q_head_elems,
             log_decay_out + (size_t)hu * (size_t)T,
             q_buf, o_raw_buf
         );
-        free(q_buf);
-        free(o_raw_buf);
     }
 
-    free(qkv_act);
-    return oom_err ? -2 : 0;
+    free(scratch);
+    return 0;
 }
 
 static inline int xeno_deltanet_tree_commit_f32(
@@ -1017,7 +1042,7 @@ static inline int xeno_deltanet_tree_commit_f32(
         !parent || !accepted_path || !rec_state) {
         return -1;
     }
-    if (Hk == 0u || Hv == 0u || (Hv % Hk) != 0u ||
+    if (Hk == 0u || Hv == 0u || Hv > (uint32_t)INT_MAX || (Hv % Hk) != 0u ||
         Dk == 0u || Dv == 0u || L_conv == 0u ||
         n_accepted == 0u || n_accepted > T) {
         return -1;
@@ -1035,7 +1060,28 @@ static inline int xeno_deltanet_tree_commit_f32(
         }
     }
 
-    const size_t D_conv = (size_t)2u * (size_t)Hk * (size_t)Dk + (size_t)Hv * (size_t)Dv;
+    size_t key_dim = 0u, val_dim = 0u, two_key = 0u, D_conv = 0u;
+    size_t conv_elems = 0u, qkv_elems = 0u, dk_dv = 0u, rec_elems = 0u;
+    size_t t_dk = 0u, t_dv = 0u, k_elems = 0u, u_elems = 0u;
+    if (xeno_dn_mul_overflow_sz((size_t)Hk, (size_t)Dk, &key_dim) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, (size_t)Dv, &val_dim) ||
+        xeno_dn_mul_overflow_sz(2u, key_dim, &two_key) ||
+        xeno_dn_add_overflow_sz(two_key, val_dim, &D_conv) ||
+        xeno_dn_mul_overflow_sz(D_conv, (size_t)L_conv, &conv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, D_conv, &qkv_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Dk, (size_t)Dv, &dk_dv) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, dk_dv, &rec_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dk, &t_dk) ||
+        xeno_dn_mul_overflow_sz((size_t)T, (size_t)Dv, &t_dv) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, t_dk, &k_elems) ||
+        xeno_dn_mul_overflow_sz((size_t)Hv, t_dv, &u_elems)) {
+        return -1;
+    }
+    (void)conv_elems;
+    (void)qkv_elems;
+    (void)rec_elems;
+    (void)k_elems;
+    (void)u_elems;
 
     /* Shift ONLY accepted path tokens into conv_state chronologically. */
     for (size_t c = 0u; c < D_conv; ++c) {

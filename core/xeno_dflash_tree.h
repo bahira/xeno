@@ -1722,7 +1722,8 @@ static inline int xeno_df_dice_score_candidates(
     if (!draft_logits || !cand_tokens || !probs_out || n_cand == 0u) {
         return -1;
     }
-    if (!isfinite(alpha) || !isfinite(temp) || !isfinite(sigma)) {
+    if (!isfinite(alpha) || !isfinite(temp) || !isfinite(sigma) ||
+        temp < 0.0f || sigma < 0.0f) {
         return -1;
     }
 
@@ -1730,7 +1731,9 @@ static inline int xeno_df_dice_score_candidates(
     double *scores = stack_sc;
     int heap_alloc = 0;
     if (n_cand > 128u) {
-        scores = (double *)malloc((size_t)n_cand * sizeof(double));
+        size_t nc = (size_t)n_cand;
+        if (nc > SIZE_MAX / sizeof(double)) return -1;
+        scores = (double *)malloc(nc * sizeof(double));
         if (!scores) return -1;
         heap_alloc = 1;
     }
@@ -1738,12 +1741,23 @@ static inline int xeno_df_dice_score_candidates(
     double sig_eff = (double)sigma;
     if (sig_eff < 1e-6) sig_eff = 1e-6;
     double t_eff = (temp > 0.0f) ? (double)temp : 0.0;
-    double max_sc = -DBL_MAX;
+    double max_sc = -INFINITY;
 
     for (uint32_t i = 0u; i < n_cand; ++i) {
         double g = (t_eff > 0.0) ? xeno_df_dice_gumbel(seed, abs_pos, (uint64_t)cand_tokens[i]) : 0.0;
-        double dl = isfinite(draft_logits[i]) ? (double)draft_logits[i] : -1e9;
-        double sc = ((double)alpha * dl + t_eff * g) / sig_eff;
+        double dl = (double)draft_logits[i];
+        double sc;
+        if (isnan(dl)) {
+            sc = -INFINITY;
+        } else if (isinf(dl)) {
+            if ((double)alpha == 0.0) {
+                sc = (t_eff > 0.0) ? (t_eff * g / sig_eff) : 0.0;
+            } else {
+                sc = ((dl > 0.0) == (alpha > 0.0f)) ? INFINITY : -INFINITY;
+            }
+        } else {
+            sc = ((double)alpha * dl + ((t_eff > 0.0) ? (t_eff * g) : 0.0)) / sig_eff;
+        }
         scores[i] = sc;
         if (i == 0u || sc > max_sc) {
             max_sc = sc;
@@ -1751,13 +1765,23 @@ static inline int xeno_df_dice_score_candidates(
     }
 
     double denom = 0.0;
-    for (uint32_t i = 0u; i < n_cand; ++i) {
-        double w = exp(scores[i] - max_sc);
-        scores[i] = w;
-        denom += w;
+    if (isinf(max_sc) && max_sc > 0.0) {
+        for (uint32_t i = 0u; i < n_cand; ++i) {
+            double w = (isinf(scores[i]) && scores[i] > 0.0) ? 1.0 : 0.0;
+            scores[i] = w;
+            denom += w;
+        }
+    } else if (!isfinite(max_sc)) {
+        for (uint32_t i = 0u; i < n_cand; ++i) scores[i] = 0.0;
+    } else {
+        for (uint32_t i = 0u; i < n_cand; ++i) {
+            double w = exp(scores[i] - max_sc);
+            scores[i] = w;
+            denom += w;
+        }
     }
 
-    double inv_denom = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    double inv_denom = (isfinite(denom) && denom > 0.0) ? (1.0 / denom) : 0.0;
     for (uint32_t i = 0u; i < n_cand; ++i) {
         probs_out[i] = (float)(scores[i] * inv_denom);
     }
@@ -1770,7 +1794,7 @@ static inline int xeno_df_dice_score_candidates(
  * Exact same-draw Gumbel-Max tree verifier (DICE Appendix E).
  * At each node cur (logical output position base_pos + tree->depth[cur]), computes:
  *   want = argmax_v (target_logits[cur, v] / temp + xeno_df_dice_gumbel(seed, pos, v))
- * (or greedy argmax when temp <= 0.0f; tie-break smallest token id v).
+ * (or greedy argmax when temp == 0.0f; tie-break smallest token id v).
  * Output sequence is 100% identical to autoregressive Gumbel-Max decoding under
  * (seed, base_pos) regardless of draft tree topology.
  * Returns emitted token count (>= 1), or 0 on invalid arguments.
@@ -1787,8 +1811,24 @@ static inline uint32_t xeno_df_verify_dice_gumbel(
 ) {
     if (!tree || !target_logits || !out_tokens ||
         vocab_size == 0u || tree->n_nodes == 0u || tree->n_nodes > XENO_DF_MAX_NODES ||
-        !isfinite(temp)) {
+        !isfinite(temp) || temp < 0.0f) {
         return 0u;
+    }
+    {
+        size_t vs = (size_t)vocab_size;
+        size_t nn = (size_t)tree->n_nodes;
+        if (vs > SIZE_MAX / sizeof(float) || nn > SIZE_MAX / (vs * sizeof(float))) {
+            return 0u;
+        }
+    }
+    if (tree->parent[0] != -1 || (uint64_t)tree->depth[0] > UINT64_MAX - base_pos) {
+        return 0u;
+    }
+    for (uint32_t c = 1u; c < tree->n_nodes; ++c) {
+        if (tree->parent[c] < 0 || tree->parent[c] >= (int32_t)c ||
+            (uint64_t)tree->depth[c] > UINT64_MAX - base_pos) {
+            return 0u;
+        }
     }
 
     uint32_t cur = 0u;
@@ -1801,17 +1841,26 @@ static inline uint32_t xeno_df_verify_dice_gumbel(
         const float *row = target_logits + (size_t)cur * (size_t)vocab_size;
         uint64_t pos = base_pos + (uint64_t)tree->depth[cur];
         uint32_t want = 0u;
-        double best_sc = -DBL_MAX;
+        double best_sc = -INFINITY;
         int has_best = 0;
 
         for (uint32_t v = 0u; v < vocab_size; ++v) {
             double lv = (double)row[v];
-            if (!isfinite(lv)) {
-                if (isnan(lv) || lv < 0.0) lv = -1e300;
+            double sc;
+            if (isnan(lv)) {
+                sc = -INFINITY;
+            } else if (isinf(lv)) {
+                sc = (lv > 0.0) ? INFINITY : -INFINITY;
+            } else if (temp > 0.0f) {
+                double scaled = lv / (double)temp;
+                if (!isfinite(scaled)) {
+                    sc = (scaled > 0.0) ? INFINITY : -INFINITY;
+                } else {
+                    sc = scaled + xeno_df_dice_gumbel(seed, pos, (uint64_t)v);
+                }
+            } else {
+                sc = lv;
             }
-            double sc = (temp > 0.0f)
-                ? (lv / (double)temp + xeno_df_dice_gumbel(seed, pos, (uint64_t)v))
-                : lv;
             if (!has_best || sc > best_sc) {
                 best_sc = sc;
                 want = v;

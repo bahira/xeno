@@ -694,16 +694,27 @@ static int test_bole_tree_verify_and_commit(void) {
     CHECK(max_s_err < 1e-4, "bole commit rec_state parity exceeded 1e-4");
     CHECK(memcmp(conv_tree, conv_seq, D_conv * L * sizeof(float)) == 0, "bole commit conv_state mismatch");
 
-    /* Invalid parent cycle/order & bad path guards. */
+    /* Invalid parent cycle/order, bad path, non-finite norm_eps, and overflow guards. */
     int32_t bad_par[4] = {-1, 2, 1, 0};
     int32_t bad_path[2] = {0, 5};
     CHECK(xeno_deltanet_tree_verify_f32(
         mixed, conv0, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
         rec0, bad_par, 4u, Hk, Hv, Dk, Dv, L, out_tree, u_fac, k_fac, ld_fac) == -1,
         "bad parent guard failed");
+    CHECK(xeno_deltanet_tree_verify_f32(
+        mixed, conv0, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, (float)NAN,
+        rec0, parent, T, Hk, Hv, Dk, Dv, L, out_tree, u_fac, k_fac, ld_fac) == -1,
+        "NaN norm_eps guard failed");
+    CHECK(xeno_deltanet_tree_verify_f32(
+        mixed, conv0, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
+        rec0, parent, T, 1u, UINT32_MAX, UINT32_MAX, 4u, L, out_tree, u_fac, k_fac, ld_fac) == -1,
+        "verify overflow guard failed");
     CHECK(xeno_deltanet_tree_commit_f32(
         mixed, conv_tree, k_fac, u_fac, ld_fac, parent, bad_path, 2u,
         T, Hk, Hv, Dk, Dv, L, rec_tree) == -1, "bad path guard failed");
+    CHECK(xeno_deltanet_tree_commit_f32(
+        mixed, conv_tree, k_fac, u_fac, ld_fac, parent, acc_path, 6u,
+        T, 1u, UINT32_MAX, UINT32_MAX, 4u, L, rec_tree) == -1, "commit overflow guard failed");
 
     printf("[OK] bole_tree T=%u Dv=%u: max_o=%.3e max_s=%.3e leak=0\n", T, Dv, max_o_err, max_s_err);
 

@@ -1036,6 +1036,59 @@ static void test_dice_gumbel_and_verify(void) {
            tvd, sync_accepted, base_accepted, desync_accepted);
 }
 
+static void test_dice_negative_edges(void) {
+    const float inf_logits[4] = {(float)INFINITY, 5.0f, -1.0f, (float)NAN};
+    const uint32_t cids[4] = {1u, 2u, 3u, 4u};
+    float probs[4];
+
+    /* Negative temp/sigma rejected. */
+    XENO_DF_CHECK(xeno_df_dice_score_candidates(inf_logits, cids, 4u, 1ULL, 0ULL, 1.0f, -1.0f, 1.0f, probs) == -1);
+    XENO_DF_CHECK(xeno_df_dice_score_candidates(inf_logits, cids, 4u, 1ULL, 0ULL, 1.0f, 1.0f, -1.0f, probs) == -1);
+    XENO_DF_CHECK(xeno_df_dice_score_candidates(inf_logits, cids, 4u, 1ULL, 0ULL, 1.0f, (float)NAN, 1.0f, probs) == -1);
+
+    /* +inf preserved (wins over 5.0f), NaN masked to 0.0f. */
+    XENO_DF_CHECK(xeno_df_dice_score_candidates(inf_logits, cids, 4u, 1ULL, 0ULL, 1.0f, 1.0f, 1.0f, probs) == 0);
+    XENO_DF_CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f && probs[3] == 0.0f);
+
+    /* alpha == 0 with +inf does not yield NaN. */
+    XENO_DF_CHECK(xeno_df_dice_score_candidates(inf_logits, cids, 4u, 1ULL, 0ULL, 0.0f, 1.0f, 1.0f, probs) == 0);
+    for (uint32_t i = 0u; i < 4u; ++i) XENO_DF_CHECK(isfinite(probs[i]));
+
+    /* Verify guards: temp=-1, base_pos+depth wrap, bad parent[c] >= c, vocab overflow. */
+    XenoDFTree t;
+    const uint32_t sid[1] = {1u};
+    const float sp[1] = {0.9f};
+    const int32_t spar[1] = {-1};
+    XENO_DF_CHECK(xeno_df_build_tree(sid, sp, spar, 1u, 1u, &t) == 0);
+    float rows[8] = {0.0f, 1.0f, (float)INFINITY, (float)NAN, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t out_toks[8], out_path[8];
+
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, 4u, -1.0f, 1ULL, 0ULL, out_toks, out_path) == 0u);
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, 4u, 1.0f, 1ULL, UINT64_MAX, out_toks, out_path) == 0u);
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, 0u, 1.0f, 1ULL, 0ULL, out_toks, out_path) == 0u);
+    {
+        XenoDFTree bad_n = t;
+        bad_n.n_nodes = XENO_DF_MAX_NODES + 1u;
+        XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&bad_n, rows, 4u, 1.0f, 1ULL, 0ULL, out_toks, out_path) == 0u);
+    }
+#if SIZE_MAX == UINT32_MAX
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, UINT32_MAX, 1.0f, 1ULL, 0ULL, out_toks, out_path) == 0u);
+#endif
+
+    /* +inf wins even with temp=1e-38f, finite rows with temp=1e-38f stay finite and emit >= 1. */
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, 4u, 1e-38f, 1ULL, 0ULL, out_toks, out_path) >= 1u);
+    XENO_DF_CHECK(out_toks[0] == 2u);
+    rows[2] = -2.0f;
+    rows[3] = 3.0e38f;
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, 4u, 1e-38f, 1ULL, 0ULL, out_toks, out_path) >= 1u);
+    XENO_DF_CHECK(out_toks[0] == 3u);
+
+    /* Corrupt parent[1] >= 1 rejected. */
+    t.parent[1] = 1;
+    XENO_DF_CHECK(xeno_df_verify_dice_gumbel(&t, rows, 4u, 1.0f, 1ULL, 0ULL, out_toks, out_path) == 0u);
+    printf("[14] dice_negative_edges: PASS\n");
+}
+
 int main(void) {
     printf("=== xeno_dflash_tree (%s) ===\n", XENO_DF_USE_AVX2 ? "AVX2" : "SCALAR");
     test_optimal_tree_k();
@@ -1051,6 +1104,7 @@ int main(void) {
     test_adaptive_spec_budget();
     test_survival_stop_q_age_and_regime_temp();
     test_dice_gumbel_and_verify();
+    test_dice_negative_edges();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

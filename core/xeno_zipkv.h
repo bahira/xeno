@@ -1665,6 +1665,29 @@ static inline size_t xeno_fragpack_index(
     return (size_t)d0 * (size_t)n_tokens + (size_t)t * (size_t)dw + (size_t)lane;
 }
 
+static inline int xeno_fragpack_calc_n(uint32_t n_tokens, uint32_t head_dim, size_t *out_n) {
+    if (head_dim != 0u && (size_t)n_tokens > SIZE_MAX / (size_t)head_dim) return -1;
+    size_t n = (size_t)n_tokens * (size_t)head_dim;
+    if (n > (size_t)UINT32_MAX) return -1;
+    *out_n = n;
+    return 0;
+}
+
+static inline int xeno_fragpack_validate_esc(
+    const uint32_t *esc_pos,
+    const uint8_t *esc_exp,
+    size_t esc_count,
+    size_t n
+) {
+    if (esc_count == 0u) return 0;
+    if (!esc_pos || !esc_exp || esc_count > n) return -1;
+    for (size_t i = 0u; i < esc_count; ++i) {
+        if ((size_t)esc_pos[i] >= n) return -1;
+        if (i > 0u && esc_pos[i] <= esc_pos[i - 1u]) return -1;
+    }
+    return 0;
+}
+
 static inline int xeno_fragpack_bf16_encode(
     const uint16_t *in,
     uint32_t n_tokens,
@@ -1678,10 +1701,12 @@ static inline int xeno_fragpack_bf16_encode(
     size_t *esc_count_out
 ) {
     if (!cb || !esc_count_out) return -1;
-    size_t n = (size_t)n_tokens * (size_t)head_dim;
+    size_t n = 0u;
+    if (xeno_fragpack_calc_n(n_tokens, head_dim, &n) != 0) return -1;
     if (n > 0u && (!in || !codes_out || !sm_out)) return -1;
+    if (esc_cap > 0u && (!esc_pos_out || !esc_exp_out)) return -1;
 
-    size_t code_bytes = (n + 1u) >> 1;
+    size_t code_bytes = (n >> 1) + (n & 1u);
     if (code_bytes > 0u) memset(codes_out, 0, code_bytes);
 
     size_t esc = 0u;
@@ -1702,7 +1727,7 @@ static inline int xeno_fragpack_bf16_encode(
                 }
                 sm_out[fp_idx] = (uint8_t)(((u >> 8) & 0x80u) | (u & 0x7Fu));
                 if (c == XENO_SPLITZIP_BF16_ESC) {
-                    if (esc < esc_cap && esc_pos_out && esc_exp_out) {
+                    if (esc < esc_cap) {
                         esc_pos_out[esc] = (uint32_t)fp_idx;
                         esc_exp_out[esc] = e;
                     }
@@ -1728,9 +1753,10 @@ static inline int xeno_fragpack_bf16_decode(
     uint16_t *out
 ) {
     if (!cb) return -1;
-    size_t n = (size_t)n_tokens * (size_t)head_dim;
+    size_t n = 0u;
+    if (xeno_fragpack_calc_n(n_tokens, head_dim, &n) != 0) return -1;
     if (n > 0u && (!codes || !sm || !out)) return -1;
-    if (esc_count > 0u && (!esc_pos || !esc_exp)) return -1;
+    if (xeno_fragpack_validate_esc(esc_pos, esc_exp, esc_count, n) != 0) return -1;
 
     size_t cur = 0u;
     size_t fp_idx = 0u;
@@ -1744,7 +1770,6 @@ static inline int xeno_fragpack_bf16_decode(
                 uint8_t c = (fp_idx & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
                 uint8_t s = sm[fp_idx];
                 uint16_t e = (uint16_t)cb->code_to_exp[c];
-                while (cur < esc_count && (size_t)esc_pos[cur] < fp_idx) ++cur;
                 if (cur < esc_count && (size_t)esc_pos[cur] == fp_idx) {
                     e = (uint16_t)esc_exp[cur];
                     ++cur;
@@ -1772,8 +1797,8 @@ static inline float xeno_fragpack_decode_elem_f32(
     uint8_t s = sm[fp_idx];
     uint16_t e = (uint16_t)cb->code_to_exp[c];
     size_t cur = *esc_cursor;
-    while (cur < esc_count && (size_t)esc_pos[cur] < fp_idx) ++cur;
-    if (cur < esc_count && (size_t)esc_pos[cur] == fp_idx) {
+    while (esc_pos && esc_exp && cur < esc_count && (size_t)esc_pos[cur] < fp_idx) ++cur;
+    if (esc_pos && esc_exp && cur < esc_count && (size_t)esc_pos[cur] == fp_idx) {
         e = (uint16_t)esc_exp[cur];
         ++cur;
     }
@@ -1808,17 +1833,31 @@ static inline int xeno_fragpack_attend_f32(
     float *out
 ) {
     if (!q || !k_cb || !v_cb || !out || head_dim == 0u) return -1;
+    if (!isfinite(scale) || scale < 0.0f) return -1;
     if (n_tokens == 0u) {
         memset(out, 0, (size_t)head_dim * sizeof(float));
         return 0;
     }
+    size_t n = 0u;
+    if (xeno_fragpack_calc_n(n_tokens, head_dim, &n) != 0) return -1;
     if (!k_codes || !k_sm || !v_codes || !v_sm) return -1;
-    if (k_esc_count > 0u && (!k_esc_pos || !k_esc_exp)) return -1;
-    if (v_esc_count > 0u && (!v_esc_pos || !v_esc_exp)) return -1;
+    if (xeno_fragpack_validate_esc(k_esc_pos, k_esc_exp, k_esc_count, n) != 0) return -1;
+    if (xeno_fragpack_validate_esc(v_esc_pos, v_esc_exp, v_esc_count, n) != 0) return -1;
 
     float sc_eff = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)head_dim));
-    double *scores = (double *)calloc((size_t)n_tokens, sizeof(double));
-    if (!scores) return -2;
+    double stack_scores[128];
+    double *scores = stack_scores;
+    int heap_scores = 0;
+    if (n_tokens > 128u) {
+        size_t max_tok = SIZE_MAX / sizeof(double);
+        size_t nt = (size_t)n_tokens;
+        if (nt > max_tok) return -1;
+        scores = (double *)calloc(nt, sizeof(double));
+        if (!scores) return -2;
+        heap_scores = 1;
+    } else {
+        for (uint32_t t = 0u; t < n_tokens; ++t) scores[t] = 0.0;
+    }
 
     /* Pass 1: accumulate Q.K[t] strip-by-strip directly from FragPack K lanes. */
     size_t k_cur = 0u;
@@ -1839,17 +1878,31 @@ static inline int xeno_fragpack_attend_f32(
         }
     }
 
-    double m_max = -DBL_MAX;
+    double m_max = -INFINITY;
     for (uint32_t t = 0u; t < n_tokens; ++t) {
         scores[t] *= (double)sc_eff;
-        if (scores[t] > m_max) m_max = scores[t];
+        if (isnan(scores[t])) {
+            if (heap_scores) free(scores);
+            return -1;
+        }
+        if (t == 0u || scores[t] > m_max) m_max = scores[t];
     }
     double denom = 0.0;
-    for (uint32_t t = 0u; t < n_tokens; ++t) {
-        scores[t] = exp(scores[t] - m_max);
-        denom += scores[t];
+    if (isinf(m_max) && m_max > 0.0) {
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            double w = (isinf(scores[t]) && scores[t] > 0.0) ? 1.0 : 0.0;
+            scores[t] = w;
+            denom += w;
+        }
+    } else if (!isfinite(m_max)) {
+        for (uint32_t t = 0u; t < n_tokens; ++t) scores[t] = 0.0;
+    } else {
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            scores[t] = exp(scores[t] - m_max);
+            denom += scores[t];
+        }
     }
-    double inv_denom = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    double inv_denom = (isfinite(denom) && denom > 0.0) ? (1.0 / denom) : 0.0;
     for (uint32_t t = 0u; t < n_tokens; ++t) {
         scores[t] *= inv_denom;
     }
@@ -1876,7 +1929,7 @@ static inline int xeno_fragpack_attend_f32(
         }
     }
 
-    free(scores);
+    if (heap_scores) free(scores);
     return 0;
 }
 
