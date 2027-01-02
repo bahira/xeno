@@ -35,7 +35,7 @@ ALL_TARGETS := \
 	libxeno_xnf8_cuda.so \
 	xvm_v6_dgx_spark
 
-all: $(ALL_TARGETS)
+all: bench_dsv41_csa2_q2h8_cuda $(filter-out bench_dsv41_csa2_q2h8_cuda,$(ALL_TARGETS))
 
 libxeno_dp4a_exact.so: xeno_dp4a_exact.cu
 	$(NVCC) $(NVCC_FLAGS) --shared -Xcompiler -fPIC $< -o $@
@@ -140,6 +140,6 @@ ptxas-audit:
 	done
 
 clean:
-	rm -f $(ALL_TARGETS)
+	rm -f bench_dsv41_csa2_q2h8_cuda $(filter-out bench_dsv41_csa2_q2h8_cuda,$(ALL_TARGETS))
 
 .PHONY: all clean ptxas-csa2-q2h8 ptxas-audit
