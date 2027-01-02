@@ -1636,6 +1636,250 @@ static inline int xeno_zipkv_attend_bnb_nibble12_f32(
     return 0;
 }
 
+/* ============================================================================
+ * 5. LoomKV FragPack (arXiv:2611.32954v1, clean-room MIT)
+ *    Lane-ordered lossless BF16 KV layout (XENO_FRAGPACK_LANES = 8) &
+ *    zero-materialization fused decode attention directly from compressed lanes.
+ *
+ * Bijection for tile [n_tokens, head_dim] into flat fragment stream:
+ *   For each 8-dim strip d0 = g * 8 (width dw = min(8, head_dim - d0)) and
+ *   token t in [0, n_tokens):
+ *     fp_idx = (size_t)d0 * (size_t)n_tokens + (size_t)t * (size_t)dw + (size_t)lane
+ *   Every SIMD lane group streams strictly sequentially with zero padding.
+ *   Bit-exact (memcmp == 0) across all uint16_t bit patterns.
+ * ========================================================================== */
+
+#define XENO_FRAGPACK_LANES 8u
+
+static inline size_t xeno_fragpack_index(
+    uint32_t t,
+    uint32_t d,
+    uint32_t n_tokens,
+    uint32_t head_dim
+) {
+    uint32_t g = d / XENO_FRAGPACK_LANES;
+    uint32_t d0 = g * XENO_FRAGPACK_LANES;
+    uint32_t rem = head_dim - d0;
+    uint32_t dw = (rem < XENO_FRAGPACK_LANES) ? rem : XENO_FRAGPACK_LANES;
+    uint32_t lane = d - d0;
+    return (size_t)d0 * (size_t)n_tokens + (size_t)t * (size_t)dw + (size_t)lane;
+}
+
+static inline int xeno_fragpack_bf16_encode(
+    const uint16_t *in,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    const XenoSplitZipBf16Codebook *cb,
+    uint8_t *codes_out,     /* size >= (n_tokens * head_dim + 1) / 2 */
+    uint8_t *sm_out,        /* size >= n_tokens * head_dim */
+    uint32_t *esc_pos_out,  /* size >= esc_cap (may be NULL if esc_cap == 0) */
+    uint8_t *esc_exp_out,   /* size >= esc_cap */
+    size_t esc_cap,
+    size_t *esc_count_out
+) {
+    if (!cb || !esc_count_out) return -1;
+    size_t n = (size_t)n_tokens * (size_t)head_dim;
+    if (n > 0u && (!in || !codes_out || !sm_out)) return -1;
+
+    size_t code_bytes = (n + 1u) >> 1;
+    if (code_bytes > 0u) memset(codes_out, 0, code_bytes);
+
+    size_t esc = 0u;
+    size_t fp_idx = 0u;
+    for (uint32_t d0 = 0u; d0 < head_dim; d0 += XENO_FRAGPACK_LANES) {
+        uint32_t rem = head_dim - d0;
+        uint32_t dw = (rem < XENO_FRAGPACK_LANES) ? rem : XENO_FRAGPACK_LANES;
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            const uint16_t *row = in + (size_t)t * (size_t)head_dim + (size_t)d0;
+            for (uint32_t lane = 0u; lane < dw; ++lane) {
+                uint16_t u = row[lane];
+                uint8_t e = (uint8_t)((u >> 7) & 0xFFu);
+                uint8_t c = cb->exp_to_code[e];
+                if ((fp_idx & 1u) == 0u) {
+                    codes_out[fp_idx >> 1] = (uint8_t)(c & 0x0Fu);
+                } else {
+                    codes_out[fp_idx >> 1] |= (uint8_t)((c & 0x0Fu) << 4);
+                }
+                sm_out[fp_idx] = (uint8_t)(((u >> 8) & 0x80u) | (u & 0x7Fu));
+                if (c == XENO_SPLITZIP_BF16_ESC) {
+                    if (esc < esc_cap && esc_pos_out && esc_exp_out) {
+                        esc_pos_out[esc] = (uint32_t)fp_idx;
+                        esc_exp_out[esc] = e;
+                    }
+                    ++esc;
+                }
+                ++fp_idx;
+            }
+        }
+    }
+    *esc_count_out = esc;
+    return (esc <= esc_cap) ? 0 : -1;
+}
+
+static inline int xeno_fragpack_bf16_decode(
+    const uint8_t *codes,
+    const uint8_t *sm,
+    const uint32_t *esc_pos,
+    const uint8_t *esc_exp,
+    size_t esc_count,
+    const XenoSplitZipBf16Codebook *cb,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint16_t *out
+) {
+    if (!cb) return -1;
+    size_t n = (size_t)n_tokens * (size_t)head_dim;
+    if (n > 0u && (!codes || !sm || !out)) return -1;
+    if (esc_count > 0u && (!esc_pos || !esc_exp)) return -1;
+
+    size_t cur = 0u;
+    size_t fp_idx = 0u;
+    for (uint32_t d0 = 0u; d0 < head_dim; d0 += XENO_FRAGPACK_LANES) {
+        uint32_t rem = head_dim - d0;
+        uint32_t dw = (rem < XENO_FRAGPACK_LANES) ? rem : XENO_FRAGPACK_LANES;
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            uint16_t *row = out + (size_t)t * (size_t)head_dim + (size_t)d0;
+            for (uint32_t lane = 0u; lane < dw; ++lane) {
+                uint8_t byte = codes[fp_idx >> 1];
+                uint8_t c = (fp_idx & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+                uint8_t s = sm[fp_idx];
+                uint16_t e = (uint16_t)cb->code_to_exp[c];
+                while (cur < esc_count && (size_t)esc_pos[cur] < fp_idx) ++cur;
+                if (cur < esc_count && (size_t)esc_pos[cur] == fp_idx) {
+                    e = (uint16_t)esc_exp[cur];
+                    ++cur;
+                }
+                row[lane] = (uint16_t)((((uint16_t)(s & 0x80u)) << 8) | (e << 7) | (s & 0x7Fu));
+                ++fp_idx;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline float xeno_fragpack_decode_elem_f32(
+    const uint8_t *codes,
+    const uint8_t *sm,
+    const uint32_t *esc_pos,
+    const uint8_t *esc_exp,
+    size_t esc_count,
+    size_t *esc_cursor,
+    const XenoSplitZipBf16Codebook *cb,
+    size_t fp_idx
+) {
+    uint8_t byte = codes[fp_idx >> 1];
+    uint8_t c = (fp_idx & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+    uint8_t s = sm[fp_idx];
+    uint16_t e = (uint16_t)cb->code_to_exp[c];
+    size_t cur = *esc_cursor;
+    while (cur < esc_count && (size_t)esc_pos[cur] < fp_idx) ++cur;
+    if (cur < esc_count && (size_t)esc_pos[cur] == fp_idx) {
+        e = (uint16_t)esc_exp[cur];
+        ++cur;
+    }
+    *esc_cursor = cur;
+    uint16_t u = (uint16_t)((((uint16_t)(s & 0x80u)) << 8) | (e << 7) | (s & 0x7Fu));
+    return xeno_zipkv_bf16_to_f32(u);
+}
+
+/*
+ * Zero-materialization fused decode attention over FragPack K/V tiles.
+ * Computes scores Q.K^T directly by streaming 8-lane compressed K strips into
+ * accumulators, performs exact max-shifted softmax weights in double precision,
+ * and accumulates P.V directly from compressed V strips (no [T, D] KV buffer).
+ */
+static inline int xeno_fragpack_attend_f32(
+    const float *q,
+    const uint8_t *k_codes,
+    const uint8_t *k_sm,
+    const uint32_t *k_esc_pos,
+    const uint8_t *k_esc_exp,
+    size_t k_esc_count,
+    const XenoSplitZipBf16Codebook *k_cb,
+    const uint8_t *v_codes,
+    const uint8_t *v_sm,
+    const uint32_t *v_esc_pos,
+    const uint8_t *v_esc_exp,
+    size_t v_esc_count,
+    const XenoSplitZipBf16Codebook *v_cb,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    float scale,
+    float *out
+) {
+    if (!q || !k_cb || !v_cb || !out || head_dim == 0u) return -1;
+    if (n_tokens == 0u) {
+        memset(out, 0, (size_t)head_dim * sizeof(float));
+        return 0;
+    }
+    if (!k_codes || !k_sm || !v_codes || !v_sm) return -1;
+    if (k_esc_count > 0u && (!k_esc_pos || !k_esc_exp)) return -1;
+    if (v_esc_count > 0u && (!v_esc_pos || !v_esc_exp)) return -1;
+
+    float sc_eff = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)head_dim));
+    double *scores = (double *)calloc((size_t)n_tokens, sizeof(double));
+    if (!scores) return -2;
+
+    /* Pass 1: accumulate Q.K[t] strip-by-strip directly from FragPack K lanes. */
+    size_t k_cur = 0u;
+    size_t fp_idx = 0u;
+    for (uint32_t d0 = 0u; d0 < head_dim; d0 += XENO_FRAGPACK_LANES) {
+        uint32_t rem = head_dim - d0;
+        uint32_t dw = (rem < XENO_FRAGPACK_LANES) ? rem : XENO_FRAGPACK_LANES;
+        const float *q_strip = q + (size_t)d0;
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            double partial = 0.0;
+            for (uint32_t lane = 0u; lane < dw; ++lane) {
+                float kv = xeno_fragpack_decode_elem_f32(
+                    k_codes, k_sm, k_esc_pos, k_esc_exp, k_esc_count, &k_cur, k_cb, fp_idx++
+                );
+                partial += (double)q_strip[lane] * (double)kv;
+            }
+            scores[t] += partial;
+        }
+    }
+
+    double m_max = -DBL_MAX;
+    for (uint32_t t = 0u; t < n_tokens; ++t) {
+        scores[t] *= (double)sc_eff;
+        if (scores[t] > m_max) m_max = scores[t];
+    }
+    double denom = 0.0;
+    for (uint32_t t = 0u; t < n_tokens; ++t) {
+        scores[t] = exp(scores[t] - m_max);
+        denom += scores[t];
+    }
+    double inv_denom = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    for (uint32_t t = 0u; t < n_tokens; ++t) {
+        scores[t] *= inv_denom;
+    }
+
+    /* Pass 2: accumulate P.V strip-by-strip directly into output registers. */
+    size_t v_cur = 0u;
+    fp_idx = 0u;
+    for (uint32_t d0 = 0u; d0 < head_dim; d0 += XENO_FRAGPACK_LANES) {
+        uint32_t rem = head_dim - d0;
+        uint32_t dw = (rem < XENO_FRAGPACK_LANES) ? rem : XENO_FRAGPACK_LANES;
+        double acc[XENO_FRAGPACK_LANES];
+        for (uint32_t lane = 0u; lane < dw; ++lane) acc[lane] = 0.0;
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            double wt = scores[t];
+            for (uint32_t lane = 0u; lane < dw; ++lane) {
+                float vv = xeno_fragpack_decode_elem_f32(
+                    v_codes, v_sm, v_esc_pos, v_esc_exp, v_esc_count, &v_cur, v_cb, fp_idx++
+                );
+                acc[lane] += wt * (double)vv;
+            }
+        }
+        for (uint32_t lane = 0u; lane < dw; ++lane) {
+            out[d0 + lane] = (float)acc[lane];
+        }
+    }
+
+    free(scores);
+    return 0;
+}
+
 #if defined(__cplusplus)
 }
 #endif

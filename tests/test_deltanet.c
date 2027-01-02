@@ -558,12 +558,169 @@ static int test_state_edit_parity_and_guards(void) {
     return 0;
 }
 
+static int test_bole_tree_verify_and_commit(void) {
+    const uint32_t T = 16u, Hk = 2u, Hv = 4u, Dk = 32u, Dv = 35u, L = 4u; /* Dv=35 exercises tail */
+    const int32_t parent[16] = {-1, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 6, 8, 9, 9, 13};
+    const size_t D_conv = (size_t)2u * Hk * Dk + (size_t)Hv * Dv;
+    const size_t val_dim = (size_t)Hv * Dv;
+    const size_t rec_n = (size_t)Hv * Dk * Dv;
+
+    float *mixed = (float *)malloc((size_t)T * D_conv * sizeof(float));
+    float *conv0 = (float *)malloc(D_conv * L * sizeof(float));
+    float *conv_tree = (float *)malloc(D_conv * L * sizeof(float));
+    float *conv_seq = (float *)malloc(D_conv * L * sizeof(float));
+    float *conv_w = (float *)malloc(D_conv * L * sizeof(float));
+    float *a_in = (float *)malloc((size_t)T * Hv * sizeof(float));
+    float *b_in = (float *)malloc((size_t)T * Hv * sizeof(float));
+    float *A_log = (float *)malloc((size_t)Hv * sizeof(float));
+    float *dt_bias = (float *)malloc((size_t)Hv * sizeof(float));
+    float *z_in = (float *)malloc((size_t)T * val_dim * sizeof(float));
+    float *norm_w = (float *)malloc((size_t)Dv * sizeof(float));
+    float *rec0 = (float *)malloc(rec_n * sizeof(float));
+    float *rec_tree = (float *)malloc(rec_n * sizeof(float));
+    float *rec_seq = (float *)malloc(rec_n * sizeof(float));
+    float *out_tree = (float *)malloc((size_t)T * val_dim * sizeof(float));
+    float *out_mut = (float *)malloc((size_t)T * val_dim * sizeof(float));
+    float *out_seq_node = (float *)malloc(val_dim * sizeof(float));
+    float *u_fac = (float *)malloc((size_t)Hv * T * Dv * sizeof(float));
+    float *k_fac = (float *)malloc((size_t)Hv * T * Dk * sizeof(float));
+    float *ld_fac = (float *)malloc((size_t)Hv * T * sizeof(float));
+    CHECK(mixed && conv0 && conv_tree && conv_seq && conv_w && a_in && b_in &&
+          A_log && dt_bias && z_in && norm_w && rec0 && rec_tree && rec_seq &&
+          out_tree && out_mut && out_seq_node && u_fac && k_fac && ld_fac,
+          "bole malloc failed");
+
+    uint64_t rng = 0xB01E2027ULL;
+    for (size_t i = 0; i < D_conv * L; ++i) {
+        conv0[i] = randf(&rng, 0.35f);
+        conv_w[i] = randf(&rng, 0.2f);
+    }
+    for (uint32_t h = 0; h < Hv; ++h) {
+        A_log[h] = randf(&rng, 0.4f) - 1.0f;
+        dt_bias[h] = randf(&rng, 0.3f);
+    }
+    for (uint32_t j = 0; j < Dv; ++j) norm_w[j] = 1.0f + randf(&rng, 0.2f);
+    for (size_t i = 0; i < rec_n; ++i) rec0[i] = randf(&rng, 0.15f);
+    for (size_t i = 0; i < (size_t)T * D_conv; ++i) mixed[i] = randf(&rng, 0.6f);
+    for (size_t i = 0; i < (size_t)T * val_dim; ++i) z_in[i] = randf(&rng, 0.8f);
+    for (size_t i = 0; i < (size_t)T * Hv; ++i) {
+        a_in[i] = randf(&rng, 0.7f);
+        b_in[i] = randf(&rng, 0.7f);
+    }
+
+    memcpy(conv_tree, conv0, D_conv * L * sizeof(float));
+    memcpy(rec_tree, rec0, rec_n * sizeof(float));
+    CHECK(xeno_deltanet_tree_verify_f32(
+        mixed, conv_tree, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
+        rec_tree, parent, T, Hk, Hv, Dk, Dv, L, out_tree, u_fac, k_fac, ld_fac) == 0,
+        "bole tree verify failed");
+    /* Verify read-only contract: neither conv_state nor rec_state changed during verify. */
+    CHECK(memcmp(conv_tree, conv0, D_conv * L * sizeof(float)) == 0, "verify mutated conv_state");
+    CHECK(memcmp(rec_tree, rec0, rec_n * sizeof(float)) == 0, "verify mutated rec_state");
+
+    /* Exact parity vs sequential decode_step along EVERY node's root-to-node path. */
+    double max_o_err = 0.0;
+    for (uint32_t leaf = 0u; leaf < T; ++leaf) {
+        uint32_t path[16];
+        uint32_t plen = 0u;
+        int32_t cur = (int32_t)leaf;
+        while (cur >= 0) {
+            path[plen++] = (uint32_t)cur;
+            cur = parent[cur];
+        }
+        memcpy(conv_seq, conv0, D_conv * L * sizeof(float));
+        memcpy(rec_seq, rec0, rec_n * sizeof(float));
+        for (uint32_t s = plen; s > 0u; --s) {
+            uint32_t node = path[s - 1u];
+            CHECK(xeno_deltanet_decode_step_f32(
+                mixed + (size_t)node * D_conv, conv_seq, conv_w,
+                a_in + (size_t)node * Hv, b_in + (size_t)node * Hv,
+                A_log, dt_bias, z_in + (size_t)node * val_dim, norm_w, 1e-6f,
+                rec_seq, out_seq_node, Hk, Hv, Dk, Dv, L) == 0, "bole seq step failed");
+        }
+        for (size_t d = 0; d < val_dim; ++d) {
+            double e = fabs((double)out_tree[(size_t)leaf * val_dim + d] - (double)out_seq_node[d]);
+            if (e > max_o_err) max_o_err = e;
+        }
+    }
+    CHECK(max_o_err < 1e-4, "bole tree verify parity exceeded 1e-4");
+
+    /* Sibling-isolation check: mutate node 4 -> non-descendants must have 0.0 leak. */
+    float *mixed_mut = (float *)malloc((size_t)T * D_conv * sizeof(float));
+    CHECK(mixed_mut != NULL, "bole mut malloc failed");
+    memcpy(mixed_mut, mixed, (size_t)T * D_conv * sizeof(float));
+    for (size_t c = 0; c < D_conv; ++c) mixed_mut[(size_t)4u * D_conv + c] += 50.0f;
+    CHECK(xeno_deltanet_tree_verify_f32(
+        mixed_mut, conv_tree, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
+        rec_tree, parent, T, Hk, Hv, Dk, Dv, L, out_mut, u_fac, k_fac, ld_fac) == 0,
+        "bole mut verify failed");
+    for (uint32_t i = 0u; i < T; ++i) {
+        int is_desc = 0;
+        int32_t cur = (int32_t)i;
+        while (cur >= 0) { if (cur == 4) { is_desc = 1; break; } cur = parent[cur]; }
+        if (!is_desc) {
+            CHECK(memcmp(out_mut + (size_t)i * val_dim,
+                         out_tree + (size_t)i * val_dim,
+                         val_dim * sizeof(float)) == 0, "bole sibling leak detected");
+        }
+    }
+    free(mixed_mut);
+
+    /* Re-run verify on unmutated mixed so factor arrays match accepted path, then commit. */
+    CHECK(xeno_deltanet_tree_verify_f32(
+        mixed, conv_tree, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
+        rec_tree, parent, T, Hk, Hv, Dk, Dv, L, out_tree, u_fac, k_fac, ld_fac) == 0,
+        "bole re-verify failed");
+    const int32_t acc_path[6] = {0, 1, 4, 9, 13, 15};
+    CHECK(xeno_deltanet_tree_commit_f32(
+        mixed, conv_tree, k_fac, u_fac, ld_fac, parent, acc_path, 6u,
+        T, Hk, Hv, Dk, Dv, L, rec_tree) == 0, "bole commit failed");
+
+    memcpy(conv_seq, conv0, D_conv * L * sizeof(float));
+    memcpy(rec_seq, rec0, rec_n * sizeof(float));
+    for (uint32_t m = 0u; m < 6u; ++m) {
+        uint32_t node = (uint32_t)acc_path[m];
+        CHECK(xeno_deltanet_decode_step_f32(
+            mixed + (size_t)node * D_conv, conv_seq, conv_w,
+            a_in + (size_t)node * Hv, b_in + (size_t)node * Hv,
+            A_log, dt_bias, z_in + (size_t)node * val_dim, norm_w, 1e-6f,
+            rec_seq, out_seq_node, Hk, Hv, Dk, Dv, L) == 0, "bole commit ref failed");
+    }
+    double max_s_err = 0.0;
+    for (size_t i = 0; i < rec_n; ++i) {
+        double e = fabs((double)rec_tree[i] - (double)rec_seq[i]);
+        if (e > max_s_err) max_s_err = e;
+    }
+    CHECK(max_s_err < 1e-4, "bole commit rec_state parity exceeded 1e-4");
+    CHECK(memcmp(conv_tree, conv_seq, D_conv * L * sizeof(float)) == 0, "bole commit conv_state mismatch");
+
+    /* Invalid parent cycle/order & bad path guards. */
+    int32_t bad_par[4] = {-1, 2, 1, 0};
+    int32_t bad_path[2] = {0, 5};
+    CHECK(xeno_deltanet_tree_verify_f32(
+        mixed, conv0, conv_w, a_in, b_in, A_log, dt_bias, z_in, norm_w, 1e-6f,
+        rec0, bad_par, 4u, Hk, Hv, Dk, Dv, L, out_tree, u_fac, k_fac, ld_fac) == -1,
+        "bad parent guard failed");
+    CHECK(xeno_deltanet_tree_commit_f32(
+        mixed, conv_tree, k_fac, u_fac, ld_fac, parent, bad_path, 2u,
+        T, Hk, Hv, Dk, Dv, L, rec_tree) == -1, "bad path guard failed");
+
+    printf("[OK] bole_tree T=%u Dv=%u: max_o=%.3e max_s=%.3e leak=0\n", T, Dv, max_o_err, max_s_err);
+
+    free(mixed); free(conv0); free(conv_tree); free(conv_seq); free(conv_w);
+    free(a_in); free(b_in); free(A_log); free(dt_bias); free(z_in); free(norm_w);
+    free(rec0); free(rec_tree); free(rec_seq); free(out_tree); free(out_mut);
+    free(out_seq_node); free(u_fac); free(k_fac); free(ld_fac);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (test_geometry("qwen35_08b_16x128", 16u, 16u, 128u, 128u, 4u, 4, 0x11223344ULL)) return 1;
     if (test_geometry("grouped_4x8x64", 4u, 8u, 64u, 64u, 4u, 4, 0x55667788ULL)) return 1;
     if (test_verify_chunk_parity()) return 1;
     if (test_state_xor_bit_exact()) return 1;
     if (test_state_edit_parity_and_guards()) return 1;
+    if (test_bole_tree_verify_and_commit()) return 1;
     if (test_rmsnorm_1pw()) return 1;
     if (test_arg_guards()) return 1;
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {

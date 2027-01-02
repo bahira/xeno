@@ -36,6 +36,10 @@ __all__ = [
     "build_zipkv_page_box",
     "zipkv_attend_nibble12",
     "zipkv_attend_bnb_nibble12",
+    "FragPackBf16Tile",
+    "fragpack_bf16_encode",
+    "fragpack_bf16_decode",
+    "fragpack_attend_f32",
     "load_zipkv_lib",
 ]
 
@@ -306,6 +310,24 @@ def load_zipkv_lib():
         ctypes.c_float, ctypes.c_float, pf32, ctypes.POINTER(_CZipKvBnbStats),
     ]
     lib.xeno_zipkv_attend_bnb_nibble12_f32_api.restype = ctypes.c_int
+
+    lib.xeno_fragpack_bf16_encode_api.argtypes = [
+        pu16, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_CSplitZipBf16Codebook),
+        pu8, pu8, pu32, pu8, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.xeno_fragpack_bf16_encode_api.restype = ctypes.c_int
+    lib.xeno_fragpack_bf16_decode_api.argtypes = [
+        pu8, pu8, pu32, pu8, ctypes.c_size_t, ctypes.POINTER(_CSplitZipBf16Codebook),
+        ctypes.c_uint32, ctypes.c_uint32, pu16,
+    ]
+    lib.xeno_fragpack_bf16_decode_api.restype = ctypes.c_int
+    lib.xeno_fragpack_attend_f32_api.argtypes = [
+        pf32,
+        pu8, pu8, pu32, pu8, ctypes.c_size_t, ctypes.POINTER(_CSplitZipBf16Codebook),
+        pu8, pu8, pu32, pu8, ctypes.c_size_t, ctypes.POINTER(_CSplitZipBf16Codebook),
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float, pf32,
+    ]
+    lib.xeno_fragpack_attend_f32_api.restype = ctypes.c_int
 
     _LIB_CACHE = lib
     return lib
@@ -857,3 +879,123 @@ def zipkv_attend_bnb_nibble12(
         pruned_mass_ub=float(c_stats.pruned_mass_ub),
     )
     return out, stats
+
+
+@dataclass(frozen=True)
+class FragPackBf16Tile:
+    """LoomKV lane-ordered lossless BF16 KV tile (frag_lanes=8)."""
+
+    codes: np.ndarray
+    sm: np.ndarray
+    esc_pos: np.ndarray
+    esc_exp: np.ndarray
+    n_tokens: int
+    head_dim: int
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.codes.nbytes + self.sm.nbytes + self.esc_pos.nbytes + self.esc_exp.nbytes)
+
+    @property
+    def raw_bytes(self) -> int:
+        return int(self.n_tokens) * int(self.head_dim) * 2
+
+
+def fragpack_bf16_encode(tile_u16: np.ndarray, codec: SplitZipBf16Codec) -> FragPackBf16Tile:
+    """Encode a 2D ``(n_tokens, head_dim)`` uint16 BF16 tile into FragPack lane order."""
+    lib = load_zipkv_lib()
+    arr = np.ascontiguousarray(tile_u16, dtype=np.uint16)
+    if arr.ndim != 2:
+        raise ValueError(f"expected 2D (n_tokens, head_dim) uint16 array, got {arr.shape}")
+    n_tok, head_dim = int(arr.shape[0]), int(arr.shape[1])
+    n = n_tok * head_dim
+    codes = np.empty((n + 1) >> 1, dtype=np.uint8)
+    sm = np.empty(n, dtype=np.uint8)
+    esc_pos = np.empty(max(1, n), dtype=np.uint32)
+    esc_exp = np.empty(max(1, n), dtype=np.uint8)
+    esc_cnt = ctypes.c_size_t(0)
+    rc = lib.xeno_fragpack_bf16_encode_api(
+        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)) if n else None,
+        n_tok,
+        head_dim,
+        ctypes.byref(codec._cb),
+        codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if codes.size else None,
+        sm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if sm.size else None,
+        esc_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        esc_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        esc_pos.size,
+        ctypes.byref(esc_cnt),
+    )
+    if rc != 0:
+        raise RuntimeError(f"xeno_fragpack_bf16_encode_api failed (rc={rc})")
+    cnt = int(esc_cnt.value)
+    return FragPackBf16Tile(
+        codes=codes,
+        sm=sm,
+        esc_pos=esc_pos[:cnt].copy(),
+        esc_exp=esc_exp[:cnt].copy(),
+        n_tokens=n_tok,
+        head_dim=head_dim,
+    )
+
+
+def fragpack_bf16_decode(tile: FragPackBf16Tile, codec: SplitZipBf16Codec) -> np.ndarray:
+    """Bit-exact decode of a ``FragPackBf16Tile`` back to ``(n_tokens, head_dim)`` uint16."""
+    lib = load_zipkv_lib()
+    out = np.empty((tile.n_tokens, tile.head_dim), dtype=np.uint16)
+    rc = lib.xeno_fragpack_bf16_decode_api(
+        tile.codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if tile.codes.size else None,
+        tile.sm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if tile.sm.size else None,
+        tile.esc_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if tile.esc_pos.size else None,
+        tile.esc_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if tile.esc_exp.size else None,
+        tile.esc_pos.size,
+        ctypes.byref(codec._cb),
+        tile.n_tokens,
+        tile.head_dim,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)) if out.size else None,
+    )
+    if rc != 0:
+        raise RuntimeError(f"xeno_fragpack_bf16_decode_api failed (rc={rc})")
+    return out
+
+
+def fragpack_attend_f32(
+    q: np.ndarray,
+    k_tile: FragPackBf16Tile,
+    v_tile: FragPackBf16Tile,
+    k_codec: SplitZipBf16Codec,
+    v_codec: SplitZipBf16Codec,
+    *,
+    scale: float = 0.0,
+) -> np.ndarray:
+    """Zero-materialization fused decode attention directly from FragPack lanes."""
+    lib = load_zipkv_lib()
+    qf = np.ascontiguousarray(q, dtype=np.float32).ravel()
+    if k_tile.n_tokens != v_tile.n_tokens or k_tile.head_dim != v_tile.head_dim:
+        raise ValueError("k_tile and v_tile dimensions must match")
+    if qf.size != k_tile.head_dim:
+        raise ValueError(f"q size {qf.size} != head_dim {k_tile.head_dim}")
+    out = np.empty(k_tile.head_dim, dtype=np.float32)
+    rc = lib.xeno_fragpack_attend_f32_api(
+        qf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        k_tile.codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if k_tile.codes.size else None,
+        k_tile.sm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if k_tile.sm.size else None,
+        k_tile.esc_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if k_tile.esc_pos.size else None,
+        k_tile.esc_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if k_tile.esc_exp.size else None,
+        k_tile.esc_pos.size,
+        ctypes.byref(k_codec._cb),
+        v_tile.codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if v_tile.codes.size else None,
+        v_tile.sm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if v_tile.sm.size else None,
+        v_tile.esc_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if v_tile.esc_pos.size else None,
+        v_tile.esc_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if v_tile.esc_exp.size else None,
+        v_tile.esc_pos.size,
+        ctypes.byref(v_codec._cb),
+        k_tile.n_tokens,
+        k_tile.head_dim,
+        ctypes.c_float(scale),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    if rc != 0:
+        raise RuntimeError(f"xeno_fragpack_attend_f32_api failed (rc={rc})")
+    return out
+

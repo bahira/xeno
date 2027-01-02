@@ -206,3 +206,43 @@ def test_synergy_imports_with_lastkv_hkv_deltanet():
     assert TomographyAllocator is not None
     assert callable(deltanet_decode_step)
     assert callable(deltanet_verify_chunk)
+
+
+def test_fragpack_bf16_roundtrip_and_fused_attention():
+    from xeno_py.zipkv import (
+        fragpack_attend_f32,
+        fragpack_bf16_decode,
+        fragpack_bf16_encode,
+    )
+
+    rng = np.random.default_rng(4242)
+    n_tok, head_dim = 23, 40  # Non-multiple of 8 tokens tests tail handling too.
+    k_u16 = _make_llm_bf16(rng, (n_tok, head_dim), outlier_rate=0.05)
+    # Inject hostile BF16 patterns into roundtrip tile.
+    rt_u16 = k_u16.copy()
+    rt_u16[0, :5] = np.array([0x8000, 0x7F80, 0xFF80, 0x7FC5, 0x0001], dtype=np.uint16)
+
+    k_codec = SplitZipBf16Codec(rt_u16)
+    rt_tile = fragpack_bf16_encode(rt_u16, k_codec)
+    assert np.array_equal(fragpack_bf16_decode(rt_tile, k_codec), rt_u16)
+
+    # Zero-materialization fused decode attention vs FP64 reference (typical finite LLM range).
+    k_fin_u16 = _make_llm_bf16(rng, (n_tok, head_dim), outlier_rate=0.0)
+    v_fin_u16 = _make_llm_bf16(rng, (n_tok, head_dim), outlier_rate=0.0)
+    k_fin_codec = SplitZipBf16Codec(k_fin_u16)
+    v_fin_codec = SplitZipBf16Codec(v_fin_u16)
+    kt = fragpack_bf16_encode(k_fin_u16, k_fin_codec)
+    vt = fragpack_bf16_encode(v_fin_u16, v_fin_codec)
+    q = rng.standard_normal(head_dim).astype(np.float32)
+    scale = 1.0 / np.sqrt(float(head_dim))
+    got = fragpack_attend_f32(q, kt, vt, k_fin_codec, v_fin_codec, scale=scale)
+
+    k_f64 = _bf16_u16_to_f32(k_fin_u16).astype(np.float64)
+    v_f64 = _bf16_u16_to_f32(v_fin_u16).astype(np.float64)
+    scores = (k_f64 @ q.astype(np.float64)) * scale
+    scores -= scores.max()
+    w = np.exp(scores)
+    w /= w.sum()
+    ref = (w[:, None] * v_f64).sum(axis=0).astype(np.float32)
+    assert np.max(np.abs(got - ref)) < 1e-5
+

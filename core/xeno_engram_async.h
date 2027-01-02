@@ -1013,6 +1013,111 @@ static inline void xeno_engram_async_destroy(XenoEngramAsyncPool *pool) {
     memset(pool, 0, sizeof(*pool));
 }
 
+/* ============================================================================
+ * Off-Critical-Path Async Compressed-Length Completion Ring
+ * (LoomKV §VII, arXiv:2611.32954v1, clean-room MIT)
+ *
+ * Records variable-length compressed tier-store completions off the load path
+ * so urgent reads never stall waiting on compressed-length readback.
+ * Fixed capacity, zero heap allocation, POSIX mutex / Win32 direct.
+ * ========================================================================== */
+
+#define XENO_EA_LEN_RING_CAP 256u
+
+typedef struct XenoAsyncLengthRecord {
+    uint64_t record_id;
+    uint64_t disk_offset;
+    uint32_t raw_bytes;
+    uint32_t compressed_bytes;
+    uint32_t crc32c;
+    int      status;
+} XenoAsyncLengthRecord;
+
+typedef struct XenoAsyncLengthRing {
+    XenoAsyncLengthRecord slots[XENO_EA_LEN_RING_CAP];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    uint64_t total_pushed;
+    uint64_t total_popped;
+    uint64_t total_raw_bytes;
+    uint64_t total_compressed_bytes;
+    int      initialized;
+#if !defined(_WIN32)
+    pthread_mutex_t mu;
+#endif
+} XenoAsyncLengthRing;
+
+static inline int xeno_async_length_ring_init(XenoAsyncLengthRing *ring) {
+    if (!ring) return XENO_EA_ERR_ARG;
+    memset(ring, 0, sizeof(*ring));
+#if !defined(_WIN32)
+    if (pthread_mutex_init(&ring->mu, NULL) != 0) {
+        return XENO_EA_ERR_SYS;
+    }
+#endif
+    ring->initialized = 1;
+    return XENO_EA_OK;
+}
+
+static inline void xeno_async_length_ring_destroy(XenoAsyncLengthRing *ring) {
+    if (!ring || !ring->initialized) return;
+#if !defined(_WIN32)
+    pthread_mutex_destroy(&ring->mu);
+#endif
+    memset(ring, 0, sizeof(*ring));
+}
+
+static inline int xeno_async_length_ring_push(
+    XenoAsyncLengthRing *ring,
+    const XenoAsyncLengthRecord *rec
+) {
+    if (!ring || !ring->initialized || !rec) return XENO_EA_ERR_ARG;
+#if !defined(_WIN32)
+    pthread_mutex_lock(&ring->mu);
+#endif
+    if (ring->count >= XENO_EA_LEN_RING_CAP) {
+#if !defined(_WIN32)
+        pthread_mutex_unlock(&ring->mu);
+#endif
+        return XENO_EA_ERR_FULL;
+    }
+    ring->slots[ring->tail] = *rec;
+    ring->tail = (ring->tail + 1u) % XENO_EA_LEN_RING_CAP;
+    ring->count++;
+    ring->total_pushed++;
+    ring->total_raw_bytes += (uint64_t)rec->raw_bytes;
+    ring->total_compressed_bytes += (uint64_t)rec->compressed_bytes;
+#if !defined(_WIN32)
+    pthread_mutex_unlock(&ring->mu);
+#endif
+    return XENO_EA_OK;
+}
+
+static inline int xeno_async_length_ring_pop(
+    XenoAsyncLengthRing *ring,
+    XenoAsyncLengthRecord *out
+) {
+    if (!ring || !ring->initialized || !out) return XENO_EA_ERR_ARG;
+#if !defined(_WIN32)
+    pthread_mutex_lock(&ring->mu);
+#endif
+    if (ring->count == 0u) {
+#if !defined(_WIN32)
+        pthread_mutex_unlock(&ring->mu);
+#endif
+        return XENO_EA_ERR_NOT_FOUND;
+    }
+    *out = ring->slots[ring->head];
+    ring->head = (ring->head + 1u) % XENO_EA_LEN_RING_CAP;
+    ring->count--;
+    ring->total_popped++;
+#if !defined(_WIN32)
+    pthread_mutex_unlock(&ring->mu);
+#endif
+    return XENO_EA_OK;
+}
+
 #ifdef __cplusplus
 }
 #endif

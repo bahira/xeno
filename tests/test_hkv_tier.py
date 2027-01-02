@@ -199,3 +199,53 @@ def test_zero_pytorch_import() -> None:
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_async_l4_store_pipeline_and_rotating_buffers(tmp_path: Path) -> None:
+    from xeno_py.hkv_tier import AsyncL4StorePipeline
+
+    n_blocks = 6
+    blk_sz = 16
+    d_h = 32
+    keys, vals = _make_clustered(n_blocks * blk_sz, d_h, 8, seed=321)
+    pos = np.arange(n_blocks * blk_sz, dtype=np.int32)
+
+    with DirectIOL4Archive(d_h, tmp_path / "async_l4", block_size=blk_sz, mode="int8") as arch:
+        with AsyncL4StorePipeline(arch, max_queue=16, n_load_buffers=4) as pipe:
+            tickets = []
+            for b in range(n_blocks):
+                s = b * blk_sz
+                e = s + blk_sz
+                tickets.append(pipe.submit_block_async(keys[s:e], vals[s:e], pos[s:e]))
+            # Concurrent query succeeds without blocking on background compression.
+            q_pos, _, _, _, _ = arch.query_exact_topk(keys[0], k=2, use_decode_cache=False)
+            assert q_pos.ndim == 1
+            pipe.flush_async()
+            for t in tickets:
+                assert t.done
+                assert t.error is None
+                assert t.block_id >= 0
+                assert t.compressed_bytes > 0
+
+            # Rotating 4-slot load buffer ring across 6 blocks (> ring size).
+            loaded = [pipe.load_block_rotating(b) for b in range(n_blocks)]
+            assert len(loaded) == n_blocks
+            for b, (kb, vb, pb) in enumerate(loaded):
+                assert kb.shape == (blk_sz, d_h)
+                assert vb.shape == (blk_sz, d_h)
+                assert np.array_equal(pb, pos[b * blk_sz : (b + 1) * blk_sz])
+
+            st = pipe.stats()
+            assert st["submitted"] == n_blocks
+            assert st["completed"] == n_blocks
+            assert st["committed_blocks"] == n_blocks
+            assert st["load_buffer_slots"] == 4
+
+        # Flip 1 byte in block 2 to verify CRC32C tamper detection.
+        target_off = arch._blk_meta[2][0] + 12
+        raw = bytearray(arch.blk_path.read_bytes())
+        raw[target_off] ^= 0x01
+        arch.blk_path.write_bytes(bytes(raw))
+        with pytest.raises(ValueError, match="CRC32C"):
+            arch.query_exact_topk(keys[2 * blk_sz], k=4, use_decode_cache=False)
+

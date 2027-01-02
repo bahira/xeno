@@ -308,6 +308,35 @@ int main(void) {
     xeno_engram_async_destroy(pool);
     xeno_engram_async_destroy(pool);
 
+    /* 5. LoomKV off-critical-path async compressed-length completion ring. */
+    {
+        XenoAsyncLengthRing lring;
+        XenoAsyncLengthRecord in_rec, out_rec;
+        CHECK(xeno_async_length_ring_init(NULL) == XENO_EA_ERR_ARG, "lring NULL init");
+        CHECK(xeno_async_length_ring_init(&lring) == XENO_EA_OK, "lring init");
+        CHECK(xeno_async_length_ring_pop(&lring, &out_rec) == XENO_EA_ERR_NOT_FOUND, "lring empty pop");
+        for (uint32_t i = 0u; i < XENO_EA_LEN_RING_CAP; ++i) {
+            in_rec.record_id = (uint64_t)(100u + i);
+            in_rec.disk_offset = (uint64_t)i * 4096ULL;
+            in_rec.raw_bytes = 8192u;
+            in_rec.compressed_bytes = 5600u + (i & 63u);
+            in_rec.crc32c = 0xA0000000u ^ i;
+            in_rec.status = 0;
+            CHECK(xeno_async_length_ring_push(&lring, &in_rec) == XENO_EA_OK, "lring fill push");
+        }
+        CHECK(xeno_async_length_ring_push(&lring, &in_rec) == XENO_EA_ERR_FULL, "lring full rejected");
+        for (uint32_t i = 0u; i < XENO_EA_LEN_RING_CAP; ++i) {
+            CHECK(xeno_async_length_ring_pop(&lring, &out_rec) == XENO_EA_OK, "lring drain pop");
+            CHECK(out_rec.record_id == (uint64_t)(100u + i), "lring FIFO order");
+            CHECK(out_rec.compressed_bytes == 5600u + (i & 63u), "lring compressed_bytes exact");
+        }
+        CHECK(lring.total_pushed == (uint64_t)XENO_EA_LEN_RING_CAP, "lring total_pushed");
+        CHECK(lring.total_popped == (uint64_t)XENO_EA_LEN_RING_CAP, "lring total_popped");
+        CHECK(lring.total_raw_bytes == (uint64_t)XENO_EA_LEN_RING_CAP * 8192ULL, "lring raw sum");
+        xeno_async_length_ring_destroy(&lring);
+        xeno_async_length_ring_destroy(&lring);
+    }
+
     printf("PASS test_engram_async: checks=%d backend=%s(%u) io_uring_hdr=%d lanes=2 urgent_batches=%llu pref_batches=%llu completed=%llu failed=%llu preemptions=%llu max_in_flight=%llu\n",
            g_checks,
            xeno_engram_async_backend_name((int)stats.backend_kind),

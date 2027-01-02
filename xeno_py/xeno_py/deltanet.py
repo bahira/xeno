@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import platform
 import shutil
@@ -37,6 +38,8 @@ __all__ = [
     "DeltaNetStateVault",
     "rmsnorm_1pw",
     "patch_qwen35_deltanet",
+    "deltanet_tree_verify",
+    "deltanet_tree_commit",
     "load_deltanet_lib",
 ]
 
@@ -155,6 +158,19 @@ def load_deltanet_lib():
         ctypes.c_int,
     ]
     lib.xeno_deltanet_state_edit_f32_api.restype = ctypes.c_int
+    pi32 = ctypes.POINTER(ctypes.c_int32)
+    lib.xeno_deltanet_tree_verify_f32_api.argtypes = [
+        pf, pf, pf, pf, pf, pf, pf, pf, pf, ctypes.c_float, pf, pi32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, pf, pf, pf, pf,
+    ]
+    lib.xeno_deltanet_tree_verify_f32_api.restype = ctypes.c_int
+    lib.xeno_deltanet_tree_commit_f32_api.argtypes = [
+        pf, pf, pf, pf, pf, pi32, pi32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, pf,
+    ]
+    lib.xeno_deltanet_tree_commit_f32_api.restype = ctypes.c_int
     _LIB_CACHE = lib
     return lib
 
@@ -954,3 +970,234 @@ def patch_qwen35_deltanet(
             mod.forward = types.MethodType(_dn_fwd, mod)
             n_dn += 1
     return n_dn, n_rms
+
+
+def _validate_tree_parents_py(parent: np.ndarray, t_nodes: int) -> None:
+    if parent.ndim != 1 or parent.shape[0] != t_nodes or t_nodes <= 0 or t_nodes > 64:
+        raise ValueError(f"parent must be 1D of length in [1, 64], got {parent.shape}")
+    if int(parent[0]) != -1:
+        raise ValueError(f"parent[0] must be -1, got {parent[0]}")
+    for i in range(1, t_nodes):
+        pi = int(parent[i])
+        if pi < 0 or pi >= i:
+            raise ValueError(f"invalid parent[{i}]={pi} (must satisfy 0 <= parent < {i})")
+
+
+def _silu_np(x: np.ndarray) -> np.ndarray:
+    xf = x.astype(np.float64)
+    return (xf / (1.0 + np.exp(-xf))).astype(np.float32)
+
+
+def deltanet_tree_verify(
+    mixed_qkv: np.ndarray,
+    conv_state: np.ndarray,
+    conv_w: np.ndarray,
+    a_in: np.ndarray,
+    b_in: np.ndarray,
+    A_log: np.ndarray,
+    dt_bias: np.ndarray,
+    z_in: np.ndarray,
+    norm_w: np.ndarray,
+    rec_state: np.ndarray,
+    parent: Sequence[int] | np.ndarray,
+    *,
+    Hk: int,
+    Hv: int,
+    Dk: int,
+    Dv: int,
+    L_conv: int,
+    norm_eps: float = 1e-6,
+    use_native: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bole closed-form parallel GatedDeltaNet tree verify (read-only on states).
+
+    Returns ``(out, u_factor, k_norm, log_decay)`` where ``out`` has shape
+    ``(T, Hv * Dv)``, ``u_factor`` has shape ``(Hv, T, Dv)``, ``k_norm`` has
+    shape ``(Hv, T, Dk)``, and ``log_decay`` has shape ``(Hv, T)``.
+    """
+    par = np.ascontiguousarray(parent, dtype=np.int32)
+    t_nodes = int(par.shape[0])
+    _validate_tree_parents_py(par, t_nodes)
+    key_dim = Hk * Dk
+    val_dim = Hv * Dv
+    d_conv = 2 * key_dim + val_dim
+
+    mq = np.ascontiguousarray(mixed_qkv, dtype=np.float32).reshape(t_nodes, d_conv)
+    cst = np.ascontiguousarray(conv_state, dtype=np.float32).reshape(d_conv, L_conv)
+    cw = np.ascontiguousarray(conv_w, dtype=np.float32).reshape(d_conv, L_conv)
+    aa = np.ascontiguousarray(a_in, dtype=np.float32).reshape(t_nodes, Hv)
+    bb = np.ascontiguousarray(b_in, dtype=np.float32).reshape(t_nodes, Hv)
+    al = np.ascontiguousarray(A_log, dtype=np.float32).reshape(Hv)
+    dtb = np.ascontiguousarray(dt_bias, dtype=np.float32).reshape(Hv)
+    zz = np.ascontiguousarray(z_in, dtype=np.float32).reshape(t_nodes, val_dim)
+    nw = np.ascontiguousarray(norm_w, dtype=np.float32).reshape(Dv)
+    rec = np.ascontiguousarray(rec_state, dtype=np.float32).reshape(Hv, Dk, Dv)
+
+    out = np.empty((t_nodes, val_dim), dtype=np.float32)
+    u_fac = np.empty((Hv, t_nodes, Dv), dtype=np.float32)
+    k_norm = np.empty((Hv, t_nodes, Dk), dtype=np.float32)
+    ld_out = np.empty((Hv, t_nodes), dtype=np.float32)
+
+    lib = load_deltanet_lib() if use_native else None
+    if lib is not None:
+        pf = ctypes.POINTER(ctypes.c_float)
+        pi32 = ctypes.POINTER(ctypes.c_int32)
+        rc = lib.xeno_deltanet_tree_verify_f32_api(
+            mq.ctypes.data_as(pf), cst.ctypes.data_as(pf), cw.ctypes.data_as(pf),
+            aa.ctypes.data_as(pf), bb.ctypes.data_as(pf), al.ctypes.data_as(pf),
+            dtb.ctypes.data_as(pf), zz.ctypes.data_as(pf), nw.ctypes.data_as(pf),
+            ctypes.c_float(norm_eps), rec.ctypes.data_as(pf), par.ctypes.data_as(pi32),
+            t_nodes, Hk, Hv, Dk, Dv, L_conv,
+            out.ctypes.data_as(pf), u_fac.ctypes.data_as(pf),
+            k_norm.ctypes.data_as(pf), ld_out.ctypes.data_as(pf),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_deltanet_tree_verify_f32_api failed (rc={rc})")
+        return out, u_fac, k_norm, ld_out
+
+    # Pure-NumPy fallback
+    qkv_act = np.empty((t_nodes, d_conv), dtype=np.float32)
+    for i in range(t_nodes):
+        acc = np.zeros(d_conv, dtype=np.float64)
+        cur = i
+        past = 0
+        for lag in range(L_conv):
+            if cur >= 0:
+                xv = mq[cur].astype(np.float64)
+                cur = int(par[cur])
+            else:
+                past += 1
+                xv = cst[:, L_conv - past].astype(np.float64) if past <= L_conv else 0.0
+            acc += xv * cw[:, L_conv - 1 - lag].astype(np.float64)
+        qkv_act[i] = _silu_np(acc)
+
+    anc = np.zeros((t_nodes, t_nodes), dtype=bool)
+    anc[0, 0] = True
+    for i in range(1, t_nodes):
+        anc[i] = anc[int(par[i])]
+        anc[i, i] = True
+
+    inv_sqrt_dk = 1.0 / math.sqrt(float(Dk))
+    group = Hv // Hk
+    for h in range(Hv):
+        hk = h // group
+        S_pre = rec[h].astype(np.float64)
+        gamma = np.zeros(t_nodes, dtype=np.float64)
+        beta_arr = np.zeros(t_nodes, dtype=np.float64)
+        q_buf = np.zeros((t_nodes, Dk), dtype=np.float64)
+        k_buf = np.zeros((t_nodes, Dk), dtype=np.float64)
+        u_buf = np.zeros((t_nodes, Dv), dtype=np.float64)
+        neg_exp_a = -math.exp(float(al[h]))
+        for i in range(t_nodes):
+            qr = qkv_act[i, hk * Dk : (hk + 1) * Dk].astype(np.float64)
+            kr = qkv_act[i, key_dim + hk * Dk : key_dim + (hk + 1) * Dk].astype(np.float64)
+            q_buf[i] = qr * (inv_sqrt_dk / math.sqrt(float(np.dot(qr, qr)) + 1e-6))
+            k_buf[i] = kr / math.sqrt(float(np.dot(kr, kr)) + 1e-6)
+            beta_arr[i] = 1.0 / (1.0 + math.exp(-float(bb[i, h])))
+            x_sp = float(aa[i, h]) + float(dtb[h])
+            sp = x_sp if x_sp > 20.0 else math.log1p(math.exp(x_sp))
+            ld = neg_exp_a * sp
+            ld_out[h, i] = np.float32(ld)
+            gamma[i] = (gamma[int(par[i])] + ld) if int(par[i]) >= 0 else ld
+
+        k_norm[h] = k_buf.astype(np.float32)
+        for i in range(t_nodes):
+            vr = qkv_act[i, 2 * key_dim + h * Dv : 2 * key_dim + (h + 1) * Dv].astype(np.float64)
+            gi = gamma[i]
+            p_pre = math.exp(gi)
+            bi = beta_arr[i]
+            ui = bi * (vr - p_pre * (S_pre.T @ k_buf[i]))
+            for j in range(i):
+                if anc[i, j]:
+                    diff = min(0.0, gi - gamma[j])
+                    g_ij = bi * math.exp(diff) * float(np.dot(k_buf[i], k_buf[j]))
+                    ui -= g_ij * u_buf[j]
+            u_buf[i] = ui
+            oi = p_pre * (S_pre.T @ q_buf[i])
+            for j in range(i + 1):
+                if anc[i, j]:
+                    diff = min(0.0, gi - gamma[j])
+                    oi += math.exp(diff) * float(np.dot(q_buf[i], k_buf[j])) * u_buf[j]
+            inv_rms = 1.0 / math.sqrt(float(np.mean(oi * oi)) + norm_eps)
+            zr = zz[i, h * Dv : (h + 1) * Dv].astype(np.float64)
+            silu_z = zr / (1.0 + np.exp(-zr))
+            out[i, h * Dv : (h + 1) * Dv] = ((oi * inv_rms) * nw.astype(np.float64) * silu_z).astype(np.float32)
+        u_fac[h] = u_buf.astype(np.float32)
+    return out, u_fac, k_norm, ld_out
+
+
+def deltanet_tree_commit(
+    mixed_qkv: np.ndarray,
+    conv_state: np.ndarray,
+    k_norm: np.ndarray,
+    u_factor: np.ndarray,
+    log_decay: np.ndarray,
+    parent: Sequence[int] | np.ndarray,
+    accepted_path: Sequence[int] | np.ndarray,
+    rec_state: np.ndarray,
+    *,
+    Hk: int,
+    Hv: int,
+    Dk: int,
+    Dv: int,
+    L_conv: int,
+    use_native: bool = True,
+) -> None:
+    """Commit ONLY ``accepted_path`` into ``conv_state`` and ``rec_state`` in-place."""
+    par = np.ascontiguousarray(parent, dtype=np.int32)
+    path = np.ascontiguousarray(accepted_path, dtype=np.int32)
+    t_nodes = int(par.shape[0])
+    n_acc = int(path.shape[0])
+    _validate_tree_parents_py(par, t_nodes)
+    if n_acc <= 0 or n_acc > t_nodes or int(path[0]) != 0:
+        raise ValueError("accepted_path must start at root 0 and have length in [1, T]")
+    for m in range(1, n_acc):
+        node = int(path[m])
+        if node <= 0 or node >= t_nodes or int(par[node]) != int(path[m - 1]):
+            raise ValueError(f"accepted_path is not a valid root-to-node path at index {m}")
+
+    d_conv = 2 * Hk * Dk + Hv * Dv
+    mq = np.ascontiguousarray(mixed_qkv, dtype=np.float32).reshape(t_nodes, d_conv)
+    kh = np.ascontiguousarray(k_norm, dtype=np.float32).reshape(Hv, t_nodes, Dk)
+    uh = np.ascontiguousarray(u_factor, dtype=np.float32).reshape(Hv, t_nodes, Dv)
+    ld = np.ascontiguousarray(log_decay, dtype=np.float32).reshape(Hv, t_nodes)
+
+    if conv_state.dtype != np.float32 or not conv_state.flags["C_CONTIGUOUS"]:
+        raise ValueError("conv_state must be C-contiguous float32 for in-place commit")
+    if rec_state.dtype != np.float32 or not rec_state.flags["C_CONTIGUOUS"]:
+        raise ValueError("rec_state must be C-contiguous float32 for in-place commit")
+
+    lib = load_deltanet_lib() if use_native else None
+    if lib is not None:
+        pf = ctypes.POINTER(ctypes.c_float)
+        pi32 = ctypes.POINTER(ctypes.c_int32)
+        rc = lib.xeno_deltanet_tree_commit_f32_api(
+            mq.ctypes.data_as(pf), conv_state.ctypes.data_as(pf),
+            kh.ctypes.data_as(pf), uh.ctypes.data_as(pf), ld.ctypes.data_as(pf),
+            par.ctypes.data_as(pi32), path.ctypes.data_as(pi32),
+            n_acc, t_nodes, Hk, Hv, Dk, Dv, L_conv,
+            rec_state.ctypes.data_as(pf),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xeno_deltanet_tree_commit_f32_api failed (rc={rc})")
+        return
+
+    cst_view = conv_state.reshape(d_conv, L_conv)
+    for node in path.tolist():
+        if L_conv > 1:
+            cst_view[:, :-1] = cst_view[:, 1:]
+        cst_view[:, -1] = mq[node]
+
+    rec_view = rec_state.reshape(Hv, Dk, Dv)
+    for h in range(Hv):
+        g_acc = 0.0
+        gamma_p = []
+        for node in path.tolist():
+            g_acc += float(ld[h, node])
+            gamma_p.append(g_acc)
+        s_new = rec_view[h].astype(np.float64) * math.exp(g_acc)
+        for m, node in enumerate(path.tolist()):
+            w = math.exp(min(0.0, g_acc - gamma_p[m]))
+            s_new += w * np.outer(kh[h, node].astype(np.float64), uh[h, node].astype(np.float64))
+        rec_view[h] = s_new.astype(np.float32)
+
