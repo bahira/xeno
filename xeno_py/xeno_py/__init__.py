@@ -110,6 +110,12 @@ from .zipkv import (
     fragpack_bf16_decode,
     fragpack_attend_f32,
 )
+from .dinkelbach import (
+    DinkelbachIndex,
+    DinkelbachResult,
+    solve_affine_dinkelbach,
+    solve_quadratic_dinkelbach,
+)
 from . import native
 # xeno_inf est le pont PyTorch (couche lineaire compressee) : on le charge
 # paresseusement via PEP 562 (__getattr__) afin que `import xeno_py` et
@@ -385,6 +391,10 @@ __all__ = [
     "fragpack_bf16_encode",
     "fragpack_bf16_decode",
     "fragpack_attend_f32",
+    "DinkelbachIndex",
+    "DinkelbachResult",
+    "solve_affine_dinkelbach",
+    "solve_quadratic_dinkelbach",
     "lib",
     "native",
     "kv_gauge",

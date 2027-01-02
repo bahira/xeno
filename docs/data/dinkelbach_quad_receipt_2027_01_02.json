@@ -1,0 +1,153 @@
+{
+  "schema": "xeno.dinkelbach_quad.v1",
+  "date": "2027-01-02",
+  "base_commit": "358450d",
+  "header": "core/xeno_dinkelbach_quad.h",
+  "python_wrapper": "xeno_py/xeno_py/dinkelbach.py",
+  "tests": {
+    "c_test": "tests/test_dinkelbach_quad.c",
+    "py_test": "tests/test_dinkelbach_quad.py",
+    "cmake_release_werror": {
+      "passed": true,
+      "checks": 419,
+      "fails": 0,
+      "avx2": true,
+      "ctest": "1/1 xeno_dinkelbach_quad Passed (1.06s)"
+    },
+    "scalar_ndebug_c99": {
+      "passed": true,
+      "checks": 371,
+      "fails": 0,
+      "avx2": false,
+      "flags": "-DXENO_FORCE_SCALAR=1 -DNDEBUG -O3 -ffp-contract=off -Wall -Wextra -Werror -std=c99"
+    },
+    "asan_ubsan_c99": {
+      "passed": true,
+      "checks": 371,
+      "fails": 0,
+      "avx2": false,
+      "flags": "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -ffp-contract=off -Wall -Wextra -Werror -std=c99"
+    },
+    "pytest_zero_torch": {
+      "passed": true,
+      "items": 5,
+      "torch_in_sys_modules": false
+    }
+  },
+  "benchmarks_c99_avx2": [
+    {
+      "name": "affine_rocs_isotropic",
+      "mode": "affine",
+      "dist": "isotropic",
+      "n": 65536,
+      "d": 64,
+      "r": 0,
+      "oracle_ms": 8.9069,
+      "dink_ms": 7.6467,
+      "speedup_x": 1.165,
+      "iters": 2,
+      "pages_opened": 2048,
+      "pages_total": 1024,
+      "bound_violations": 0,
+      "argmax_match": true,
+      "lambda_star": 1.06772837734
+    },
+    {
+      "name": "affine_rocs_clustered",
+      "mode": "affine",
+      "dist": "clustered",
+      "n": 65536,
+      "d": 64,
+      "r": 0,
+      "oracle_ms": 7.9557,
+      "dink_ms": 0.3256,
+      "speedup_x": 24.437,
+      "iters": 2,
+      "pages_opened": 18,
+      "pages_total": 1024,
+      "bound_violations": 0,
+      "argmax_match": true,
+      "lambda_star": 1.13340994362
+    },
+    {
+      "name": "quad_identity_isotropic",
+      "mode": "quad_identity",
+      "dist": "isotropic",
+      "n": 65536,
+      "d": 64,
+      "r": 64,
+      "oracle_ms": 13.6415,
+      "dink_ms": 7.3823,
+      "speedup_x": 1.848,
+      "iters": 2,
+      "pages_opened": 2048,
+      "pages_total": 1024,
+      "bound_violations": 0,
+      "argmax_match": true,
+      "lambda_star": 0.552733499942
+    },
+    {
+      "name": "quad_identity_clustered",
+      "mode": "quad_identity",
+      "dist": "clustered",
+      "n": 65536,
+      "d": 64,
+      "r": 64,
+      "oracle_ms": 12.1727,
+      "dink_ms": 0.1858,
+      "speedup_x": 65.502,
+      "iters": 2,
+      "pages_opened": 24,
+      "pages_total": 1024,
+      "bound_violations": 0,
+      "argmax_match": true,
+      "lambda_star": 0.238004656498
+    },
+    {
+      "name": "quad_dense_m_isotropic",
+      "mode": "quad_dense_m",
+      "dist": "isotropic",
+      "n": 65536,
+      "d": 64,
+      "r": 16,
+      "oracle_ms": 94.9008,
+      "dink_ms": 175.6956,
+      "speedup_x": 0.54,
+      "iters": 2,
+      "pages_opened": 2048,
+      "pages_total": 1024,
+      "bound_violations": 0,
+      "argmax_match": true,
+      "lambda_star": 8.88118972205
+    },
+    {
+      "name": "quad_dense_m_clustered",
+      "mode": "quad_dense_m",
+      "dist": "clustered",
+      "n": 65536,
+      "d": 64,
+      "r": 16,
+      "oracle_ms": 98.8167,
+      "dink_ms": 6.5408,
+      "speedup_x": 15.108,
+      "iters": 3,
+      "pages_opened": 77,
+      "pages_total": 1024,
+      "bound_violations": 0,
+      "argmax_match": true,
+      "lambda_star": 2.55860333088
+    }
+  ],
+  "neg_lambda_check": {
+    "name": "quad_identity_neg_lambda_clustered",
+    "n": 65536,
+    "d": 64,
+    "iters": 2,
+    "pages_opened": 5,
+    "pages_total": 1024,
+    "bound_violations": 0,
+    "argmax_match": true,
+    "lambda_star": -4.26520342407
+  },
+  "receipt_sha256": "fb49196b8e5cbac9ea24d7163af0693b5a7b950a1ae9db28ff097235d10613ba"
+}
