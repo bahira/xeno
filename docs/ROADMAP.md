@@ -6,7 +6,7 @@ This roadmap follows the project's one rule (`CONTRIBUTING.md`): **every number 
 - **[built]** — the code exists and passes tests, but no external comparison has been run.
 - **[not measured]** — planned work. No number is claimed, and none should be quoted until it is in a `RESULTS_*.md`.
 
-Current release: `0.9.1` (`CHANGELOG.md`, `pyproject.toml`).
+Current release: `1.0.1` (`pyproject.toml`; latest tagged notes in `CHANGELOG.md`).
 
 ---
 
@@ -43,7 +43,7 @@ Current release: `0.9.1` (`CHANGELOG.md`, `pyproject.toml`).
 ### P1 - Robustness
 
 - **ASAN/UBSAN in CI** - **[measured]** Already runs on Linux for the XPv4 and CTest suites (`README.md`).
-- **macOS / ARM64 CI** - **[built]** Multi-OS wheel matrix added via `cibuildwheel` (`publish-pypi.yml`); native NEON SIMD remains unimplemented (arm64 uses the bit-exact C99 scalar fallback).
+- **macOS / ARM64 CI** - **[built]** Multi-OS wheel matrix added via `cibuildwheel` (`publish-pypi.yml`); `__ARM_NEON` / `__aarch64__` SIMD paths are implemented in `core/xeno_core.h`, `core/bf16/xeno_bf16_v3.c`, and `core/xpv4/xl_v04_bucket_xpv4.h`, verified against `-DXENO_FORCE_SCALAR=1` via `tests/test_neon_parity.c` in `.github/workflows/ci.yml` (`arm64-neon`, `macos-arm64`). Other headers use the bit-exact C99 scalar fallback.
 
 ### P2 - Community and trust docs
 
@@ -73,6 +73,6 @@ Current release: `0.9.1` (`CHANGELOG.md`, `pyproject.toml`).
 
 ## Known limits
 
-- `x86_64` AVX2/AVX-512 is the optimized path; `arm64` uses a bit-exact C99 scalar fallback (NEON is not implemented).
+- `x86_64` AVX2/AVX-512 is the primary optimized path; `arm64` has `__ARM_NEON` / `__aarch64__` SIMD paths in `core/xeno_core.h`, `core/bf16/xeno_bf16_v3.c`, and `core/xpv4/xl_v04_bucket_xpv4.h` (CI-tested via `tests/test_neon_parity.c` in `arm64-neon` and `macos-arm64` jobs), while remaining headers fall back to bit-exact C99 scalar code.
 - CUDA kernels are validated on `sm_75` (Tesla T4, incl. Full-Stack v3/v4 + MAX-SPEED + ULTRA-SPEED v2 Turbo E2E Graph) and on **`GB10 sm_121`** (standalone C++/CUDA suites `GO=25 NO-GO=9 FAIL=0` + PyTorch E2E `Qwen2.5-0.5B-Instruct` `CUDAGraph`, `10/10` invariants PASS, [`docs/data/gb10_e2e_qwen_receipt_2026_12_26.json`](data/gb10_e2e_qwen_receipt_2026_12_26.json)); `Hopper` / `Ada` remain unmeasured. On GB10 `sm_121`, native Flash/cuDNN SDPA + `24 MiB` L2 beats `ZipKV` micro `per_hq_vec`/`shared` (`0.187×–0.744×`), while Full-Stack v4 Graph still reaches `1.097×–1.352×` (`-73.8 to -1,133.8 MB` VRAM). Current 1-stage `Vocab-Horizon` (`1.6%–1.83%` pruned) adds overhead vs cuBLAS FP16 `lm_head` (`0.725×`/`0.527×` B=1, `0.096×`/`0.069×` B=8), `Holder-KV` `cutoff=20.0` prunes `0.0%`, and shared-`Hkv` micro trails SDPA on batched/`Llama-8B-GQA` (`0.29×–0.60×`).
 - Open hardware-blocked issues: `#10` (Windows ProjFS requires admin + `projectedfslib.h`) and `#11` (WGSL Top7 GEMV on a real WebGPU device).
