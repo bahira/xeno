@@ -249,3 +249,59 @@ def test_async_l4_store_pipeline_and_rotating_buffers(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="CRC32C"):
             arch.query_exact_topk(keys[2 * blk_sz], k=4, use_decode_cache=False)
 
+
+def test_async_l4_load_unblocked_during_slow_pwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import xeno_py.hkv_tier as hkv_mod
+    from xeno_py.hkv_tier import AsyncL4StorePipeline
+
+    blk_sz = 16
+    d_h = 32
+    keys, vals = _make_clustered(2 * blk_sz, d_h, 4, seed=404)
+    pos = np.arange(2 * blk_sz, dtype=np.int32)
+
+    orig_pwrite = hkv_mod._pwrite_all
+    block1_entered = threading.Event()
+    release_block1 = threading.Event()
+    write_calls = 0
+    write_lock = threading.Lock()
+
+    def slow_pwrite(fd: int, data: bytes, offset: int) -> None:
+        nonlocal write_calls
+        with write_lock:
+            write_calls += 1
+            call_idx = write_calls
+        # Calls 1,2 are block 0 (blk + box); call 3 is block 1 blk write.
+        if call_idx == 3:
+            block1_entered.set()
+            assert release_block1.wait(timeout=5.0), "timed out waiting to release stalled write"
+        orig_pwrite(fd, data, offset)
+
+    monkeypatch.setattr(hkv_mod, "_pwrite_all", slow_pwrite)
+
+    with DirectIOL4Archive(d_h, tmp_path / "async_l4_slow", block_size=blk_sz, mode="int8") as arch:
+        pipe = AsyncL4StorePipeline(arch, max_queue=8, n_load_buffers=2)
+        try:
+            t0 = pipe.submit_block_async(keys[:blk_sz], vals[:blk_sz], pos[:blk_sz])
+            pipe.flush_async()
+            assert t0.done and t0.error is None and t0.block_id == 0
+
+            t1 = pipe.submit_block_async(keys[blk_sz:], vals[blk_sz:], pos[blk_sz:])
+            assert block1_entered.wait(timeout=5.0)
+
+            # Urgent rotating load & stats MUST complete while block 1 pwrite is stalled.
+            _kb, _vb, pb = pipe.load_block_rotating(0)
+            assert np.array_equal(pb, pos[:blk_sz])
+            st = pipe.stats()
+            assert st["committed_blocks"] == 1
+            assert st["submitted"] == 2
+        finally:
+            release_block1.set()
+            pipe.close()
+
+        assert t1.done and t1.error is None and t1.block_id == 1
+        with pytest.raises(RuntimeError, match="closed"):
+            pipe.submit_block_async(keys[:blk_sz], vals[:blk_sz], pos[:blk_sz])
+        pipe.close()

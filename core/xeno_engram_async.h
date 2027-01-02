@@ -42,6 +42,11 @@
   #include <errno.h>
   #include <pthread.h>
   #include <time.h>
+#else
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
 #endif
 
 #include "xeno_fp8.h"
@@ -1019,7 +1024,7 @@ static inline void xeno_engram_async_destroy(XenoEngramAsyncPool *pool) {
  *
  * Records variable-length compressed tier-store completions off the load path
  * so urgent reads never stall waiting on compressed-length readback.
- * Fixed capacity, zero heap allocation, POSIX mutex / Win32 direct.
+ * Fixed capacity, zero heap allocation, POSIX mutex / Win32 SRWLOCK.
  * ========================================================================== */
 
 #define XENO_EA_LEN_RING_CAP 256u
@@ -1045,6 +1050,8 @@ typedef struct XenoAsyncLengthRing {
     int      initialized;
 #if !defined(_WIN32)
     pthread_mutex_t mu;
+#else
+    SRWLOCK mu;
 #endif
 } XenoAsyncLengthRing;
 
@@ -1055,6 +1062,8 @@ static inline int xeno_async_length_ring_init(XenoAsyncLengthRing *ring) {
     if (pthread_mutex_init(&ring->mu, NULL) != 0) {
         return XENO_EA_ERR_SYS;
     }
+#else
+    InitializeSRWLock(&ring->mu);
 #endif
     ring->initialized = 1;
     return XENO_EA_OK;
@@ -1075,10 +1084,14 @@ static inline int xeno_async_length_ring_push(
     if (!ring || !ring->initialized || !rec) return XENO_EA_ERR_ARG;
 #if !defined(_WIN32)
     pthread_mutex_lock(&ring->mu);
+#else
+    AcquireSRWLockExclusive(&ring->mu);
 #endif
     if (ring->count >= XENO_EA_LEN_RING_CAP) {
 #if !defined(_WIN32)
         pthread_mutex_unlock(&ring->mu);
+#else
+        ReleaseSRWLockExclusive(&ring->mu);
 #endif
         return XENO_EA_ERR_FULL;
     }
@@ -1090,6 +1103,8 @@ static inline int xeno_async_length_ring_push(
     ring->total_compressed_bytes += (uint64_t)rec->compressed_bytes;
 #if !defined(_WIN32)
     pthread_mutex_unlock(&ring->mu);
+#else
+    ReleaseSRWLockExclusive(&ring->mu);
 #endif
     return XENO_EA_OK;
 }
@@ -1101,10 +1116,14 @@ static inline int xeno_async_length_ring_pop(
     if (!ring || !ring->initialized || !out) return XENO_EA_ERR_ARG;
 #if !defined(_WIN32)
     pthread_mutex_lock(&ring->mu);
+#else
+    AcquireSRWLockExclusive(&ring->mu);
 #endif
     if (ring->count == 0u) {
 #if !defined(_WIN32)
         pthread_mutex_unlock(&ring->mu);
+#else
+        ReleaseSRWLockExclusive(&ring->mu);
 #endif
         return XENO_EA_ERR_NOT_FOUND;
     }
@@ -1114,6 +1133,8 @@ static inline int xeno_async_length_ring_pop(
     ring->total_popped++;
 #if !defined(_WIN32)
     pthread_mutex_unlock(&ring->mu);
+#else
+    ReleaseSRWLockExclusive(&ring->mu);
 #endif
     return XENO_EA_OK;
 }
